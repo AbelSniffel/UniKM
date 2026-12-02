@@ -7,7 +7,7 @@ import 'package:intl/intl.dart';
 final dayMonthYearFormat = DateFormat('dd/MM/yyyy');
 
 /// Format a byte count as a human-readable string (e.g. '1.5 MB').
-/// 
+///
 /// Returns 'Unknown size' if [bytes] is null.
 String formatFileSize(int? bytes) {
   if (bytes == null) return 'Unknown size';

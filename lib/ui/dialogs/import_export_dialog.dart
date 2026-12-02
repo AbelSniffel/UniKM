@@ -834,9 +834,6 @@ class _ImportDialogState extends ConsumerState<ImportDialog> {
       'database',
       tagSpecs: tags.values.toList(),
     );
-    for (final path in cache.values) {
-      PaintingBinding.instance.imageCache.evict(FileImage(File(path)));
-    }
   }
 
   Future<String> _normalizeImportedCoverImagePath(
