@@ -66,6 +66,11 @@ class const PreviewCard({
   backgroundBuilder,
   final VoidCallback? onTap,
   final VoidCallback? onDoubleTap,
+
+  /// A large icon in the bottom-right corner, which lights up to show the
+  /// card is selected, in place of the corner dot: a pale tint of the accent
+  /// glowing in the same colour, which stands out even where the accent
+  /// matches the background under it.
   final IconData? icon,
 
   /// Null lets a menu grid provide the height.
@@ -154,6 +159,8 @@ class _PreviewCardState extends State<PreviewCard> {
     // rounds that corner in line with the border and only its top-right
     // corner is its own.
     final scrim = theme.background.withValues(alpha: 0.6);
+    // A selected icon's colour and glow: a pale tint of the accent.
+    final litIcon = Color.lerp(theme.accent, Colors.white, 0.6)!;
     final label = onSelection(
       (t) => Container(
         key: const ValueKey('preview-card-label'),
@@ -209,12 +216,26 @@ class _PreviewCardState extends State<PreviewCard> {
                     Positioned(
                       right: 2,
                       bottom: 0,
-                      child: Icon(
-                        widget.icon,
-                        size: widget.height == null ? 32 : 45,
-                        color:
+                      child: onSelection(
+                        (t) => Icon(
+                          widget.icon,
+                          key: const ValueKey('preview-card-icon'),
+                          size: widget.height == null ? 32 : 45,
+                          color: Color.lerp(
                             widget.backgroundIconColor ??
-                            theme.surface.withValues(alpha: 0.25),
+                                theme.surface.withValues(alpha: 0.25),
+                            litIcon,
+                            t,
+                          ),
+                          shadows: t == 0
+                              ? null
+                              : [
+                                  Shadow(
+                                    color: litIcon.withValues(alpha: 0.9 * t),
+                                    blurRadius: 12,
+                                  ),
+                                ],
+                        ),
                       ),
                     ),
                   Positioned(
@@ -262,30 +283,32 @@ class _PreviewCardState extends State<PreviewCard> {
               ),
             ),
             // The settings cards' mini dot, inset from the corner, pops in
-            // on the selected card. Its outline matches the ring's inner gap.
-            Positioned(
-              top: 0,
-              right: 0,
-              child: IgnorePointer(
-                child: onSelection(
-                  (t) => t == 0
-                      ? const SizedBox.shrink()
-                      : Opacity(
-                          opacity: t,
-                          child: Transform.scale(
-                            scale: 0.4 + 0.6 * t,
-                            child: SettingsCardMiniDot(
-                              key: const ValueKey('preview-selection-check'),
-                              value: true,
-                              enabled: true,
-                              outlineColor: theme.surface,
-                              glow: false,
+            // on the selected card, unless its icon lights up instead. Its
+            // outline matches the ring's inner gap.
+            if (widget.icon == null)
+              Positioned(
+                top: 0,
+                right: 0,
+                child: IgnorePointer(
+                  child: onSelection(
+                    (t) => t == 0
+                        ? const SizedBox.shrink()
+                        : Opacity(
+                            opacity: t,
+                            child: Transform.scale(
+                              scale: 0.4 + 0.6 * t,
+                              child: SettingsCardMiniDot(
+                                key: const ValueKey('preview-selection-check'),
+                                value: true,
+                                enabled: true,
+                                outlineColor: theme.surface,
+                                glow: false,
+                              ),
                             ),
                           ),
-                        ),
+                  ),
                 ),
               ),
-            ),
             Positioned.fill(child: IgnorePointer(child: selection)),
           ],
         ),

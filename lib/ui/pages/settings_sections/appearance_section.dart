@@ -370,9 +370,11 @@ class _BackgroundPatternSectionState
   Widget build(BuildContext context) {
     final theme = context.appTheme;
     final currentTheme = ref.watch(themeProvider);
-    final pattern = ref.watch(backgroundPatternProvider);
     final saved = ref.watch(savedBackgroundPatternProvider);
     final seasonal = ref.watch(seasonalPatternProvider);
+    // While a season's pattern stands in for the chosen one, it shows as
+    // chosen and the rest can't be picked until seasonal patterns are off.
+    final season = ref.watch(activeSeasonalPatternProvider);
     final showSeasonal = ref.watch(showSeasonalPatternsProvider);
     final strength = ref.watch(patternStrengthProvider);
     final angle = ref.watch(patternAngleProvider);
@@ -501,27 +503,35 @@ class _BackgroundPatternSectionState
           PreviewCardWrap(
             children: [
               for (final style in NavPanelOverlayStyle.values)
-                // Seasonal ones only once Dev Tools lists them, or while
-                // still chosen from before.
+                // Seasonal ones only once Dev Tools lists them, while still
+                // chosen from before, or while their season shows.
                 if (showSeasonal ||
                     style == saved ||
+                    style == season ||
                     !kSeasonalPatterns.contains(style))
-                  // While a popover highlights some styles, the rest fade back.
+                  // While a popover highlights some styles, or a season's
+                  // pattern stands in, the rest fade back.
                   AnimatedOpacity(
                     key: ValueKey(style),
                     opacity:
-                        _highlighted.isEmpty || _highlighted.contains(style)
+                        (season == null || season == style) &&
+                            (_highlighted.isEmpty ||
+                                _highlighted.contains(style))
                         ? 1
                         : 0.35,
                     duration: const Duration(milliseconds: 250),
                     curve: Curves.easeOut,
                     child: PreviewCard(
-                      name: style.displayName,
-                      isSelected: saved == style,
-                      onTap: () => settingsNotifier.set(
-                        SettingsKeys.navPanelOverlayStyle,
-                        style,
-                      ),
+                      name: style == season
+                          ? '${style.displayName} (seasonal)'
+                          : style.displayName,
+                      isSelected: (season ?? saved) == style,
+                      onTap: season != null
+                          ? null
+                          : () => settingsNotifier.set(
+                              SettingsKeys.navPanelOverlayStyle,
+                              style,
+                            ),
                       backgroundBuilder: (context, _) => ColoredBox(
                         color: currentTheme.navBackground,
                         child: CustomPaint(
@@ -542,8 +552,8 @@ class _BackgroundPatternSectionState
           SettingsToggleCard(
             label: seasonalSpec.label,
             // Names the pattern standing in for the chosen one.
-            description: seasonal && pattern != saved
-                ? 'Showing ${pattern.displayName} this month'
+            description: season != null
+                ? 'Showing ${season.displayName} this month'
                 : seasonalSpec.description,
             icon: seasonalSpec.icon,
             value: seasonal,

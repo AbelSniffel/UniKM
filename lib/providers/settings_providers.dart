@@ -220,13 +220,21 @@ NavPanelOverlayStyle? seasonalPatternFor(int month) => switch (month) {
   _ => null,
 };
 
+/// The season's pattern while seasonal patterns are on and this month has
+/// one, standing in for the chosen pattern; null otherwise.
+final activeSeasonalPatternProvider = Provider<NavPanelOverlayStyle?>(
+  (ref) => ref.watch(seasonalPatternProvider)
+      ? seasonalPatternFor(ref.watch(currentMonthProvider))
+      : null,
+);
+
 /// The background pattern every theme shows: the chosen one, or the
 /// season's while seasonal patterns are on.
-final backgroundPatternProvider = Provider<NavPanelOverlayStyle>((ref) {
-  final saved = ref.watch(savedBackgroundPatternProvider);
-  if (!ref.watch(seasonalPatternProvider)) return saved;
-  return seasonalPatternFor(ref.watch(currentMonthProvider)) ?? saved;
-});
+final backgroundPatternProvider = Provider<NavPanelOverlayStyle>(
+  (ref) =>
+      ref.watch(activeSeasonalPatternProvider) ??
+      ref.watch(savedBackgroundPatternProvider),
+);
 
 /// The background pattern strength slider's range, as multipliers.
 const kMinPatternStrength = 0.25;
