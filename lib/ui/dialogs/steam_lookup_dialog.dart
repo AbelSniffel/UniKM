@@ -273,14 +273,22 @@ Future<void> performSteamBatchLookup(
     );
 
     // A later game with the same title reuses this result instead of the
-    // network.
-    final batchCacheKey = cleanTitleForSearch(game.title);
-    final result =
-        cached ??
-        freshResultCache[batchCacheKey] ??
-        await container
-            .read(steamServiceProvider)
-            .searchGame(game.title, forceRefresh: true);
+    // network. The whole title: editions of a game are different apps.
+    final batchCacheKey = game.title.trim().toLowerCase();
+    final SteamSearchResult? result;
+    try {
+      result =
+          cached ??
+          freshResultCache[batchCacheKey] ??
+          await container
+              .read(steamServiceProvider)
+              .searchGame(game.title, forceRefresh: true);
+    } on SteamUnreachableException {
+      AppLog.w('[SteamBatchFetch]   Steam unreachable');
+      batchNotifier.setError(gameId);
+      failed++;
+      continue;
+    }
     if (result != null) freshResultCache[batchCacheKey] = result;
 
     // Check cancellation after fetch

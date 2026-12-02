@@ -26,7 +26,9 @@ Source: "build\windows\x64\runner\Release\*"; DestDir: "{app}"; Flags: recursesu
 Type: filesandordirs; Name: "{app}\*"
 
 [Icons]
-Name: "{group}\UniKM"; Filename: "{app}\unikm.exe"
+; Windows shows toasts only for an app ID that a Start menu shortcut
+; registers; deadline_notification_service.dart sends them as "UniKM".
+Name: "{group}\UniKM"; Filename: "{app}\unikm.exe"; AppUserModelID: "UniKM"
 Name: "{userdesktop}\UniKM"; Filename: "{app}\unikm.exe"; Tasks: desktopicon
 
 [Run]

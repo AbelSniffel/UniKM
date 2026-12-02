@@ -203,66 +203,64 @@ class SyncFirewall({FirewallProcessRunner? runProcess}) {
 
   Future<LinuxFirewallCheckResult?> checkLinuxFirewallAccess() async {
     if (kIsWeb || !Platform.isLinux) return null;
-    Future<String> stdoutOf(String tool, List<String> arguments) async =>
-        ((await _runProcess(tool, arguments, runInShell: true)).stdout
-                as String)
-            .trim()
-            .toLowerCase();
+    // A tool's exit code and lower-case output, or null when it is not
+    // installed: through the shell a missing tool exits 127.
+    Future<(int, String)?> run(String tool, List<String> arguments) async {
+      try {
+        final result = await _runProcess(tool, arguments, runInShell: true);
+        if (result.exitCode == 127) return null;
+        return (
+          result.exitCode,
+          (result.stdout as String).trim().toLowerCase(),
+        );
+      } on ProcessException {
+        return null;
+      }
+    }
+
     final udp = '${SyncPorts.discovery}';
     final tcp = '${SyncPorts.transfer}';
 
-    // Try ufw first (most common on Ubuntu/Debian)
-    try {
-      final status = await stdoutOf('ufw', ['status']);
-      if (status.contains('active')) {
-        final udpAllowed = status.contains(udp);
-        final tcpAllowed = status.contains(tcp);
-        return LinuxFirewallCheckResult(
-          available: true,
-          active: true,
-          udpPortAllowed: udpAllowed,
-          tcpPortAllowed: tcpAllowed,
-        );
+    // ufw (Ubuntu, Debian). Without root it fails and prints nothing, so the
+    // next tool is asked.
+    if (await run('ufw', ['status']) case (0, final status)) {
+      if (!RegExp(r'^status: active$', multiLine: true).hasMatch(status)) {
+        return const LinuxFirewallCheckResult(available: true);
       }
-      // ufw is installed but not active
-      return const LinuxFirewallCheckResult(available: true);
-    } catch (_) {}
+      return LinuxFirewallCheckResult(
+        available: true,
+        active: true,
+        udpPortAllowed: status.contains(udp),
+        tcpPortAllowed: status.contains(tcp),
+      );
+    }
 
-    // Try firewalld (common on Fedora/RHEL/CentOS)
-    try {
-      if (await stdoutOf('firewall-cmd', ['--state']) == 'running') {
-        // Check if ports are open
-        final udpOpen =
-            await stdoutOf('firewall-cmd', ['--query-port=$udp/udp']) == 'yes';
-        final tcpOpen =
-            await stdoutOf('firewall-cmd', ['--query-port=$tcp/tcp']) == 'yes';
-        return LinuxFirewallCheckResult(
-          available: true,
-          active: true,
-          udpPortAllowed: udpOpen,
-          tcpPortAllowed: tcpOpen,
-        );
+    // firewalld (Fedora, RHEL, CentOS).
+    if (await run('firewall-cmd', ['--state']) case (_, final state)) {
+      if (state != 'running') {
+        return const LinuxFirewallCheckResult(available: true);
       }
-      return const LinuxFirewallCheckResult(available: true);
-    } catch (_) {}
+      Future<bool> open(String port) async =>
+          (await run('firewall-cmd', ['--query-port=$port']))?.$2 == 'yes';
+      return LinuxFirewallCheckResult(
+        available: true,
+        active: true,
+        udpPortAllowed: await open('$udp/udp'),
+        tcpPortAllowed: await open('$tcp/tcp'),
+      );
+    }
 
-    // Try iptables as fallback
-    try {
-      final result = await _runProcess('iptables', [
-        '-L',
-        '-n',
-      ], runInShell: true);
-      final output = (result.stdout as String).trim().toLowerCase();
-      if (result.exitCode == 0 && output.isNotEmpty) {
-        final hasRule = output.contains(udp) || output.contains(tcp);
-        return LinuxFirewallCheckResult(
-          available: true,
-          active: true,
-          udpPortAllowed: hasRule,
-          tcpPortAllowed: hasRule,
-        );
-      }
-    } catch (_) {}
+    // iptables, as a last resort.
+    if (await run('iptables', ['-L', '-n']) case (0, final rules)
+        when rules.isNotEmpty) {
+      final hasRule = rules.contains(udp) || rules.contains(tcp);
+      return LinuxFirewallCheckResult(
+        available: true,
+        active: true,
+        udpPortAllowed: hasRule,
+        tcpPortAllowed: hasRule,
+      );
+    }
 
     return const LinuxFirewallCheckResult(available: false);
   }

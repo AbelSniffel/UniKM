@@ -221,8 +221,8 @@ class _DeviceSyncDialogState extends ConsumerState<_DeviceSyncDialog> {
     _notifier = ref.read(deviceSyncProvider.notifier);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      final snapshot = ref.read(deviceSyncProvider).asData?.value;
-      if (snapshot?.enabled == true) _notifier.startDiscovery();
+      // Scans wait while sync is off and start when it is turned on.
+      _notifier.startDiscovery();
     });
   }
 
@@ -672,7 +672,14 @@ class const _SyncContent({
                 );
 
             await pairingFuture
-                .then((result) => pairingCompleter.complete())
+                .then((ended) {
+                  pairingCompleter.complete();
+                  // Declined, cancelled or timed out.
+                  if (ended == null) return;
+                  ended.timedOut
+                      ? NotificationManager.instance.error(ended.status)
+                      : NotificationManager.instance.info(ended.status);
+                })
                 .catchError((error) {
                   pairingCompleter.completeError(error);
                   throw error;

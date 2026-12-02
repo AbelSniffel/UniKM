@@ -49,9 +49,6 @@ class _GameTileState extends ConsumerState<GameTile>
   GameFetchStatus? _fetchStatus;
   Timer? _spinnerFade;
 
-  /// The cover that failed to load; the grid card shows its title instead.
-  String? _failedCover;
-
   /// A chip a finger pressed, and the one whose tooltip a long press there
   /// shows, as a chip's own Tooltip shows it on touch screens.
   GameTileSlot? _pressedChip, _touchTooltip;
@@ -177,7 +174,9 @@ class _GameTileState extends ConsumerState<GameTile>
       gamesProvider.select((s) => s.selectedGameIds.contains(game.id)),
     );
     final viewed = ref.watch(
-      viewedNewGameIdsProvider.select((ids) => ids.contains(game.id)),
+      viewedNewGamesProvider.select(
+        (keys) => keys.contains(viewedNewGameKey(game)),
+      ),
     );
     final fetchStatus = ref.watch(
       batchFetchProvider.select((s) => s.getStatus(game.id)),
@@ -189,6 +188,7 @@ class _GameTileState extends ConsumerState<GameTile>
       });
     }
     _fetchStatus = fetchStatus;
+    final day = ref.watch(currentDayProvider);
     final slim = widget.design == GameTileDesign.slim;
     final showNew = GameCardBadges.showsNew(game, viewed: viewed);
     final showPlatform =
@@ -208,6 +208,7 @@ class _GameTileState extends ConsumerState<GameTile>
         GameTileSlot.deadline: GameCardBadges.deadlineInfo(
           theme,
           game.deadlineDate,
+          today: day,
         ).tooltip,
       if (showRatings && game.reviewCount > 0)
         GameTileSlot.rating: GameCardBadges.ratingInfo(theme, game).tooltip,
@@ -226,6 +227,7 @@ class _GameTileState extends ConsumerState<GameTile>
       data: (
         design: widget.design,
         game: game,
+        day: day,
         theme: theme,
         text: (
           style: defaults.style,
@@ -246,9 +248,6 @@ class _GameTileState extends ConsumerState<GameTile>
         showRatings: showRatings,
         showDeadline: settings.showDeadline,
         fetchStatus: fetchStatus,
-        // A cover names the game itself, so the title shows only without
-        // one, and always then, so no card is left blank.
-        titleVisible: !game.hasCoverImage || _failedCover == game.coverImage,
         images: createLocalImageConfiguration(context),
         showTags: settings.showTags,
         tagsVisible: !settings.showTagsOnHoverOnly || _hovered,
@@ -257,9 +256,6 @@ class _GameTileState extends ConsumerState<GameTile>
       onPointer: _onPointer,
       onEnter: _onEnter,
       onExit: _onExit,
-      onCoverError: () {
-        if (mounted) setState(() => _failedCover = _game.coverImage);
-      },
       // Its reveal waits for its cover.
       coverListener: revealPlain ? null : this,
       reveal: revealPlain ? null : revealAnimation,

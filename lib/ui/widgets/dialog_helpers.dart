@@ -74,12 +74,6 @@ class const DialogInteractionScope({
   final bool enableEscapeDismiss = true,
   final bool enableEnterToPrimary = true,
 }) extends StatelessWidget {
-  /// Enter belongs to a focused multiline text field.
-  bool _shouldHandlePrimaryAction() {
-    final focused = FocusManager.instance.primaryFocus?.context?.widget;
-    return focused is! EditableText || (focused.maxLines ?? 2) <= 1;
-  }
-
   @override
   Widget build(BuildContext context) => Shortcuts(
     shortcuts: const <ShortcutActivator, Intent>{
@@ -97,20 +91,28 @@ class const DialogInteractionScope({
             return null;
           },
         ),
-        ActivateIntent: CallbackAction<ActivateIntent>(
-          onInvoke: (intent) {
-            if (enableEnterToPrimary &&
-                onPrimaryAction != null &&
-                _shouldHandlePrimaryAction()) {
-              onPrimaryAction!.call();
-            }
-            return null;
-          },
+        ActivateIntent: _EnterAction(
+          enableEnterToPrimary ? onPrimaryAction : null,
         ),
       },
-      child: Focus(autofocus: true, child: child),
+      // A scope, so a field inside that asks for autofocus gets it.
+      child: FocusScope(autofocus: true, child: child),
     ),
   );
+}
+
+/// Enter runs [onEnter], except in a focused multiline text field: there the
+/// action is off, so the key reaches the field and starts a new line.
+class _EnterAction(final VoidCallback? onEnter) extends Action<ActivateIntent> {
+  @override
+  bool isEnabled(ActivateIntent intent) {
+    final field = FocusManager.instance.primaryFocus?.context
+        ?.findAncestorStateOfType<EditableTextState>();
+    return field == null || (field.widget.maxLines ?? 2) <= 1;
+  }
+
+  @override
+  void invoke(ActivateIntent intent) => onEnter?.call();
 }
 
 // ---------------------------------------------------------------------------

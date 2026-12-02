@@ -52,8 +52,7 @@ class const GameCoverImage({
 
   /// The provider of the cover at [raw], a URL, an asset or a file, decoded
   /// [cacheWidth] pixels wide, as a [GameCoverImage] shows it.
-  static ImageProvider provider(String raw, int cacheWidth) =>
-      raw.startsWith('http')
+  static ImageProvider provider(String raw, int cacheWidth) => isWeb(raw)
       ? ResizeImage.resizeIfNeeded(
           cacheWidth,
           null,
@@ -68,12 +67,21 @@ class const GameCoverImage({
       return ResizeImage.resizeIfNeeded(cacheWidth, null, AssetImage(raw));
     }
     final uri = Uri.tryParse(raw);
-    final file =
-        uri != null && uri.hasScheme && !_windowsPathPattern.hasMatch(raw)
-        ? File.fromUri(uri)
-        : File(raw);
+    File file;
+    try {
+      file = uri != null && uri.hasScheme && !_windowsPathPattern.hasMatch(raw)
+          ? File.fromUri(uri)
+          : File(raw);
+    } on UnsupportedError {
+      // A URI that names no local file, such as file://host/…: it fails to
+      // load and shows as no cover.
+      file = File(raw);
+    }
     return ResizeImage.resizeIfNeeded(cacheWidth, null, FileImage(file));
   }
+
+  /// Whether [raw] is a web address, in any letter case.
+  static bool isWeb(String raw) => raw.toLowerCase().startsWith('http');
 }
 
 class _GameCoverImageState extends State<GameCoverImage> {
@@ -163,7 +171,7 @@ class _GameCoverImageState extends State<GameCoverImage> {
     final raw = widget.coverImage?.trim() ?? '';
     if (raw.isEmpty) return _buildPlaceholder();
 
-    if (raw.startsWith('http')) {
+    if (GameCoverImage.isWeb(raw)) {
       return CachedNetworkImage(
         key: ValueKey(raw),
         imageUrl: raw,

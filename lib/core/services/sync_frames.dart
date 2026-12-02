@@ -339,11 +339,7 @@ class SyncChannel(
       final counter = _receivedFrames++;
       final key = _keyBytes ??= await _key.extractBytes();
       final direction = 1 - _direction;
-      final data = body.length < _isolateBytes
-          ? await _openNow(type, flags, body, counter, direction, key)
-          : await Isolate.run(
-              () => _openNow(type, flags, body, counter, direction, key),
-            );
+      final data = await _open(type, flags, body, counter, direction, key);
       if (type == _keepAlive) {
         onKeepAlive?.call();
         continue;
@@ -383,6 +379,20 @@ class SyncChannel(
     frame.setAll(6 + box.cipherText.length, box.mac.bytes);
     return frame;
   }
+
+  /// [_openNow], on a worker isolate for large bodies. Static, so the worker's
+  /// closure captures only these arguments, never a caller's callbacks (which
+  /// can reach sockets an isolate message cannot carry).
+  static Future<Object> _open(
+    int type,
+    int flags,
+    Uint8List body,
+    int counter,
+    int direction,
+    List<int> key,
+  ) => body.length < _isolateBytes
+      ? _openNow(type, flags, body, counter, direction, key)
+      : Isolate.run(() => _openNow(type, flags, body, counter, direction, key));
 
   /// Decrypts a frame body; JSON is decoded here so large messages are parsed
   /// on the worker isolate too.

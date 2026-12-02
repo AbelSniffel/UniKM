@@ -862,8 +862,13 @@ class _ChangeDatabaseDialogState extends ConsumerState<_ChangeDatabaseDialog>
         widget.container.read(databaseSwitchCallbackProvider) == null) {
       return;
     }
+    final kept = await PlatformFileActions.keepPickedFile(
+      selectedPath,
+      subdirectory: 'databases',
+    );
+    if (!mounted) return;
     Navigator.pop(context);
-    await _switchTo(selectedPath);
+    await _switchTo(kept);
   }
 
   Future<void> _removeRecentDatabasePath(String baseDbPath) async {

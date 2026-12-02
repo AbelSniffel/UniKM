@@ -168,9 +168,10 @@ class _AnimatedGradientBarState extends ConsumerState<AnimatedGradientBar>
     _frameBudgetAccumulator += dt;
     _unpublishedTime += dt;
     final frameInterval = 1.0 / widget.maxFps;
-    // Ticker timestamps have microsecond precision. Keep fractional budget
-    // across frames so rounded 60 Hz ticks and faster displays stay regular.
-    const roundingTolerance = 0.000001;
+    // Keep fractional budget across frames so rounded 60 Hz ticks and faster
+    // displays stay regular. Vsync timestamps jitter by microseconds, so a
+    // frame up to 1 ms early still counts as on time.
+    const roundingTolerance = 0.001;
     if (_frameBudgetAccumulator + roundingTolerance < frameInterval) return;
     final intervals =
         ((_frameBudgetAccumulator + roundingTolerance) / frameInterval).floor();
@@ -190,7 +191,9 @@ class _AnimatedGradientBarState extends ConsumerState<AnimatedGradientBar>
     final speed = _speeds[widget.animationStyle] ?? 0.0;
     final visible = !widget.autoPauseWhenNotVisible || _onScreen;
     final tickerMode = TickerMode.valuesOf(context);
+    // "Remove animations" and Reduce Motion leave it on its first frame.
     return _foreground &&
+        !MediaQuery.disableAnimationsOf(context) &&
         speed > 0.0 &&
         widget.isPlaying &&
         visible &&

@@ -38,8 +38,16 @@ class SteamApi {
 
 void _log(String message) => AppLog.i(message, name: 'SteamService');
 
+/// A search none of whose requests Steam answered, as when offline.
+class const SteamUnreachableException() implements Exception {
+  @override
+  String toString() => 'Could not reach Steam';
+}
+
 /// Disk cache helpers
-final _cacheKeyStripPattern = RegExp(r'[^a-z0-9]');
+// Letters and digits of any script stay, so titles such as "ペルソナ5" and
+// "ドラゴンクエスト5" keep their own entries; ASCII titles keep their old keys.
+final _cacheKeyStripPattern = RegExp(r'[^\p{L}\p{N}]', unicode: true);
 
 String _normalizeCacheKey(String title) =>
     title.toLowerCase().replaceAll(_cacheKeyStripPattern, '');
@@ -483,6 +491,9 @@ class SteamService({Dio? dio, Directory? imagesDirectory}) {
     // Generate search variants
     final variants = _generateSearchVariants(title);
     final searchSourcesTried = <SteamSearchSource>{};
+    // Whether Steam answered any search, so failing to reach it is not
+    // reported as "no match".
+    var answered = false;
 
     for (final variant in variants) {
       // Preserve Store-first search and Community fallback for each variant.
@@ -491,10 +502,17 @@ class SteamService({Dio? dio, Directory? imagesDirectory}) {
         SteamSearchSource.community,
       ]) {
         searchSourcesTried.add(source);
-        final items = await switch (source) {
-          SteamSearchSource.store => _searchStoreApi(variant),
-          SteamSearchSource.community => _searchCommunityApi(variant),
-        };
+        final List<Map<String, dynamic>> items;
+        try {
+          items = await switch (source) {
+            SteamSearchSource.store => _searchStoreApi(variant),
+            SteamSearchSource.community => _searchCommunityApi(variant),
+          };
+          answered = true;
+        } on DioException catch (e) {
+          _log('${source.name} search failed for "$variant": $e');
+          continue;
+        }
         final result = await _fetchBestMatchResult(
           title,
           items,
@@ -508,6 +526,7 @@ class SteamService({Dio? dio, Directory? imagesDirectory}) {
       }
     }
 
+    if (!answered) throw const SteamUnreachableException();
     return null;
   }
 
@@ -753,6 +772,8 @@ class SteamService({Dio? dio, Directory? imagesDirectory}) {
         final items = data['items'] as List<dynamic>?;
         return items?.cast<Map<String, dynamic>>() ?? [];
       }
+    } on DioException {
+      rethrow;
     } catch (e) {
       _log('Store API search failed for "$term": $e');
     }
@@ -774,6 +795,8 @@ class SteamService({Dio? dio, Directory? imagesDirectory}) {
           return map;
         }).toList();
       }
+    } on DioException {
+      rethrow;
     } catch (e) {
       _log('Community API search failed for "$term": $e');
     }

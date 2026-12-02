@@ -1,5 +1,8 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/rendering.dart';
+import 'package:flutter/scheduler.dart';
 
 /// A center-out notification wave that tints the surface and foreground together.
 class const ButtonNotificationPulse({
@@ -15,9 +18,18 @@ class const ButtonNotificationPulse({
 }
 
 class _ButtonNotificationPulseState extends State<ButtonNotificationPulse>
-    with SingleTickerProviderStateMixin {
+    implements TickerProvider {
   AnimationController? _controller;
+  Ticker? _ticker;
   bool _reducedMotion = false;
+
+  /// The rest of each cycle, after the wave has faded: the ticker is muted,
+  /// so no frames are drawn, while its clock runs on, so the next wave
+  /// starts on time.
+  Timer? _rest;
+
+  @override
+  Ticker createTicker(TickerCallback onTick) => _ticker = Ticker(onTick);
 
   @override
   void didChangeDependencies() {
@@ -39,16 +51,31 @@ class _ButtonNotificationPulseState extends State<ButtonNotificationPulse>
       final controller = _controller ??= AnimationController(
         vsync: this,
         duration: const Duration(milliseconds: 2500),
-      );
+      )..addListener(_restAfterWave);
       if (!controller.isAnimating) controller.repeat();
     } else {
+      _rest?.cancel();
+      _ticker?.muted = false;
       _controller?.stop();
       _controller?.value = 0;
     }
   }
 
+  void _restAfterWave() {
+    final controller = _controller!;
+    if (controller.value < _PulseDecoration.visibleUntil || _ticker!.muted) {
+      return;
+    }
+    _ticker!.muted = true;
+    _rest = Timer(
+      controller.duration! * (1 - controller.value),
+      () => _ticker?.muted = false,
+    );
+  }
+
   @override
   void dispose() {
+    _rest?.cancel();
     _controller?.dispose();
     super.dispose();
   }
@@ -79,9 +106,12 @@ class const _PulseDecoration({
   BoxPainter createBoxPainter([VoidCallback? onChanged]) =>
       _PulsePainter(this, onChanged);
 
+  /// The part of its cycle in which a wave shows.
+  static const visibleUntil = 0.54;
+
   double get opacity {
     if (reducedMotion) return 1;
-    if (progress.value >= 0.54) return 0;
+    if (progress.value >= visibleUntil) return 0;
     // Expand for 900 ms, fade for 450 ms, then rest until the 2.5-second repeat.
     final phase = progress.value / 0.36;
     return (phase / 0.1).clamp(0.0, 1.0) *

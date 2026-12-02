@@ -1,6 +1,9 @@
 /// Settings providers: user preferences, slice providers for typed access.
 library;
 
+import 'dart:async';
+
+import 'package:clock/clock.dart';
 import 'package:collection/collection.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -8,6 +11,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../core/settings/settings_model.dart';
 import '../core/settings/settings_store.dart';
 import 'database_providers.dart';
+import '../models/game.dart';
+import '../shared/time/calendar_date.dart';
 
 // =============================================================================
 // SETTINGS PROVIDERS
@@ -168,9 +173,44 @@ const kSeasonalPatterns = {
   NavPanelOverlayStyle.christmas,
 };
 
-/// The month the seasonal patterns follow, 1 for January. The games
-/// provider's midnight timer invalidates it, so it follows month changes.
-final currentMonthProvider = Provider<int>((ref) => DateTime.now().month);
+/// Today, as a calendar date: what cards count deadlines and NEW from, and
+/// the library sorts by. A timer moves it at midnight. Timers stop while the
+/// device sleeps, so the app also calls [CurrentDay.check] when it resumes.
+final currentDayProvider = NotifierProvider<CurrentDay, DateTime>(
+  CurrentDay.new,
+);
+
+class CurrentDay extends Notifier<DateTime> {
+  Timer? _midnight;
+
+  @override
+  DateTime build() {
+    ref.onDispose(() => _midnight?.cancel());
+    _schedule();
+    return calendarDay(clock.now());
+  }
+
+  /// Moves to the new day if one has begun.
+  void check() {
+    final today = calendarDay(clock.now());
+    if (today != state) state = today;
+    _schedule();
+  }
+
+  void _schedule() {
+    _midnight?.cancel();
+    final now = clock.now();
+    _midnight = Timer(
+      DateTime(now.year, now.month, now.day + 1).difference(now),
+      check,
+    );
+  }
+}
+
+/// The month the seasonal patterns follow, 1 for January.
+final currentMonthProvider = Provider<int>(
+  (ref) => ref.watch(currentDayProvider).month,
+);
 
 /// The seasonal pattern for [month] (Halloween in October, Christmas in
 /// December), or null outside those months.
@@ -220,37 +260,39 @@ final swapGradientColorsProvider = _setting<bool>(
   SettingsKeys.swapGradientColors,
 );
 
-final viewedNewGameIdsProvider = Provider<Set<int>>((ref) {
-  final rawIds = ref.watch(
-    settingsProvider.select(
-      (s) => (s[SettingsKeys.viewedNewGameIds] as List<String>?) ?? const [],
-    ),
-  );
-  return rawIds.map(int.tryParse).whereType<int>().toSet();
-});
+/// The games whose NEW chip was seen, by [viewedNewGameKey].
+final viewedNewGamesProvider = Provider<Set<String>>(
+  (ref) => ref
+      .watch(
+        settingsProvider.select(
+          (s) =>
+              (s[SettingsKeys.viewedNewGameIds] as List<String>?) ?? const [],
+        ),
+      )
+      .toSet(),
+);
 
-Future<void> markGameAsViewed(WidgetRef ref, int gameId) =>
-    markGamesAsViewed(ref, <int>[gameId]);
+/// [game]'s entry among the viewed games: its id and when it was added, as
+/// ids start again at 1 in every database file.
+String viewedNewGameKey(Game game) =>
+    '${game.id}:${game.dateAdded.millisecondsSinceEpoch}';
 
-Future<void> markGamesAsViewed(WidgetRef ref, Iterable<int> gameIds) async {
-  final requestedIds = gameIds
-      .where((id) => id > 0)
-      .map((id) => id.toString())
-      .toSet();
-  if (requestedIds.isEmpty) return;
+Future<void> markGameAsViewed(WidgetRef ref, Game game) async {
+  final current = ref.read(viewedNewGamesProvider);
+  final now = DateTime.now();
+  // Only games still within their NEW day are kept, so the list stays short.
+  bool isNew(String key) {
+    final added = int.tryParse(key.substring(key.indexOf(':') + 1));
+    return added != null &&
+        now.difference(DateTime.fromMillisecondsSinceEpoch(added)) <=
+            const Duration(days: 1);
+  }
 
-  final currentIds = ref.read(
-    settingsProvider.select(
-      (s) => (s[SettingsKeys.viewedNewGameIds] as List<String>?) ?? const [],
-    ),
-  );
-  final mergedSet = {...currentIds, ...requestedIds};
-  if (mergedSet.length == currentIds.length) return;
-
-  final merged = mergedSet.toList()..sort();
+  final next = {...current, viewedNewGameKey(game)}.where(isNew).toSet();
+  if (setEquals(next, current)) return;
   await ref
       .read(settingsProvider.notifier)
-      .set(SettingsKeys.viewedNewGameIds, merged);
+      .set(SettingsKeys.viewedNewGameIds, next.toList()..sort());
 }
 
 final legacyDefaultTagsCleanupDoneProvider = _setting<bool>(

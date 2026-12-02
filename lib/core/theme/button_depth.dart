@@ -82,11 +82,17 @@ ButtonStyle _withElevatedDepth(ButtonStyle base) {
     },
     backgroundBuilder: (context, states, child) {
       final style = local(context);
-      final (fill, disabledFill) = resolve(
-        states,
-        (s) => s.backgroundColor,
-        style,
-      );
+      // A button's own fill wins over the theme's transparent one, so
+      // Material paints it too. An opaque one painted again looks the same;
+      // a see-through one would show twice, so here it fades from nothing.
+      Color? fillAt(Set<WidgetState> s) {
+        final own = style?.backgroundColor?.resolve(s);
+        if (own == null) return base.backgroundColor?.resolve(s);
+        return own.a < 1 ? own.withValues(alpha: 0) : own;
+      }
+
+      final fill = fillAt(states.difference(_disabledState));
+      final disabledFill = fillAt(states.union(_disabledState));
       final shape = _resolveShape(context, states, base);
       final textDirection = Directionality.of(context);
       return _AnimatedButtonSurface(

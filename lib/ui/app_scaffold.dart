@@ -53,7 +53,6 @@ class _AppScaffoldState extends ConsumerState<AppScaffold>
   // unchanged library is not backed up again.
   (int, int)? _lastAutoBackupMark;
   Timer? _autoUpdateTimer;
-  bool _isClosingWindow = false;
   bool _windowMaximized = false;
   NavBarPosition? _lastNavPosition;
   Size? _lastViewportSize;
@@ -102,6 +101,8 @@ class _AppScaffoldState extends ConsumerState<AppScaffold>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
+      // A midnight passed asleep, when timers don't run.
+      ref.read(currentDayProvider.notifier).check();
       _applyMobileSystemUiMode();
       unawaited(ref.read(deviceSyncProvider.notifier).setForeground(true));
     } else if (state == AppLifecycleState.paused ||
@@ -211,7 +212,7 @@ class _AppScaffoldState extends ConsumerState<AppScaffold>
     }
 
     await windowManager.ensureInitialized();
-    // Prevent immediate close so we can persist encrypted DB changes.
+    // Closing waits for UniKMBootstrap.onWindowClose to save the database.
     await windowManager.setPreventClose(true);
 
     _applyingSavedWindowState = true;
@@ -291,14 +292,16 @@ class _AppScaffoldState extends ConsumerState<AppScaffold>
     _windowSaveDebounce?.cancel();
     _windowSaveDebounce = Timer(const Duration(milliseconds: 250), () async {
       try {
-        final size = await windowManager.getSize();
-        final pos = await windowManager.getPosition();
         final maximized = await windowManager.isMaximized();
+        // A maximized window keeps the size it restores to.
+        final bounds = maximized ? null : await windowManager.getBounds();
         await ref.read(settingsProvider.notifier).setMany({
-          SettingsKeys.windowWidth: size.width,
-          SettingsKeys.windowHeight: size.height,
-          SettingsKeys.windowX: pos.dx,
-          SettingsKeys.windowY: pos.dy,
+          if (bounds != null) ...{
+            SettingsKeys.windowWidth: bounds.width,
+            SettingsKeys.windowHeight: bounds.height,
+            SettingsKeys.windowX: bounds.left,
+            SettingsKeys.windowY: bounds.top,
+          },
           SettingsKeys.windowMaximized: maximized,
         });
       } catch (_) {
@@ -307,8 +310,15 @@ class _AppScaffoldState extends ConsumerState<AppScaffold>
     });
   }
 
+  // Windows reports both the "-d" events and these; Linux only these.
+  @override
+  void onWindowResize() => _scheduleSaveWindowState();
+
   @override
   void onWindowResized() => _scheduleSaveWindowState();
+
+  @override
+  void onWindowMove() => _scheduleSaveWindowState();
 
   @override
   void onWindowMoved() => _scheduleSaveWindowState();
@@ -323,51 +333,6 @@ class _AppScaffoldState extends ConsumerState<AppScaffold>
     _scheduleSaveWindowState();
     if (mounted && Platform.isLinux) {
       setState(() => _windowMaximized = maximized);
-    }
-  }
-
-  Future<void> _cleanupOnClose() async {
-    final session = ref.read(encryptedDbSessionProvider);
-    if (session == null) {
-      try {
-        await ref.read(requireDatabaseProvider).close();
-      } catch (e) {
-        // Ignore close errors on shutdown, but log for debugging
-        AppLog.d('Database close on shutdown failed: $e');
-      }
-      return;
-    }
-    try {
-      NotificationManager.instance.info('Saving encrypted database…');
-      await session.closeAndPersist(ref.read(requireDatabaseProvider));
-    } catch (e) {
-      // Avoid trapping the user in a close loop.
-      NotificationManager.instance.error(
-        'Failed to save encrypted database: $e',
-      );
-    }
-  }
-
-  @override
-  void onWindowClose() async {
-    if (_isClosingWindow || !await windowManager.isPreventClose()) return;
-    _isClosingWindow = true;
-
-    try {
-      await windowManager.hide();
-    } catch (_) {
-      // Best effort only.
-    }
-
-    try {
-      await _cleanupOnClose();
-    } finally {
-      try {
-        await windowManager.setPreventClose(false);
-        await windowManager.close();
-      } catch (_) {
-        await windowManager.destroy();
-      }
     }
   }
 

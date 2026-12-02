@@ -9,6 +9,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as p;
 
 import '../../core/constants/app_constants.dart';
+import '../../core/services/cover_images.dart';
 import '../../core/services/platform_file_actions.dart';
 import '../../core/theme/app_theme.dart';
 import 'button_theme_sync.dart';
@@ -418,7 +419,13 @@ class _CoverPathDialogState extends State<CoverPathDialog> {
         setState(() => _error = 'Choose a JPG or PNG image file.');
         return;
       }
-      _controller.text = result.path;
+      // A phone's picker returns a copy in the app's cache, which the
+      // system may delete at any time; the cover keeps its own copy.
+      final path = PlatformFileActions.isMobilePlatform
+          ? await CoverImages.storeFile(result.path)
+          : result.path;
+      if (!mounted) return;
+      _controller.text = path;
       setState(() => _error = null);
     } catch (e) {
       if (mounted) setState(() => _error = 'Could not open the image picker.');

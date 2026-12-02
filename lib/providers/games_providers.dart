@@ -15,6 +15,7 @@ import '../features/library/application/library_query.dart';
 import '../features/library/data/library_repository.dart';
 import 'database_providers.dart';
 import 'settings_providers.dart';
+import 'tags_providers.dart' show tagsProvider;
 
 export '../features/library/application/library_query.dart' show LibraryFilter;
 
@@ -42,7 +43,12 @@ Future<void> _bumpSyncDbRevision(Ref ref, AppDatabase db) async {
 class const GamesState({
   final List<Game> games = const [],
   final bool isLoading = false,
+
+  /// Why the library failed to load; the library shows it instead of games.
   final String? error,
+
+  /// Why the last edit failed, for its message; the library stays as it is.
+  final String? editError,
   final LibraryFilter filter = const LibraryFilter(),
   final GameSortMode sortMode = GameSortMode.deadlineFirst,
   final Set<int> selectedGameIds = const {},
@@ -53,6 +59,7 @@ class const GamesState({
     List<Game>? games,
     bool? isLoading,
     String? error,
+    String? editError,
     LibraryFilter? filter,
     GameSortMode? sortMode,
     Set<int>? selectedGameIds,
@@ -69,6 +76,7 @@ class const GamesState({
       games: nextGames,
       isLoading: isLoading ?? this.isLoading,
       error: error,
+      editError: editError,
       filter: nextFilter,
       sortMode: nextSortMode,
       selectedGameIds: selectedGameIds ?? this.selectedGameIds,
@@ -102,19 +110,9 @@ class GamesNotifier extends Notifier<GamesState> {
   AppDatabase? _activeDatabase;
   StreamSubscription<List<Game>>? _snapshots;
   Timer? _searchDebounce;
-  Timer? _midnightTimer;
 
-  void _scheduleMidnight() {
-    _midnightTimer?.cancel();
-    final now = DateTime.now();
-    final next = DateTime(now.year, now.month, now.day + 1);
-    _midnightTimer = Timer(next.difference(now), () {
-      if (!ref.mounted) return;
-      state = state.copyWith(sortMode: state.sortMode);
-      ref.invalidate(currentMonthProvider);
-      _scheduleMidnight();
-    });
-  }
+  /// The database the tags last heard came from.
+  AppDatabase? _tagsDatabase;
 
   Future<void> _yieldToUi() => Future<void>.delayed(Duration.zero);
 
@@ -156,11 +154,34 @@ class GamesNotifier extends Notifier<GamesState> {
     final dbState = ref.watch(databaseNotifierProvider);
     ref.onDispose(() {
       _searchDebounce?.cancel();
-      _midnightTimer?.cancel();
       _snapshots?.cancel();
       _snapshots = null;
     });
-    _scheduleMidnight();
+    // A new day re-sorts: yesterday's deadlines are no longer active.
+    ref.listen(
+      currentDayProvider,
+      (_, _) => state = state.copyWith(sortMode: state.sortMode),
+    );
+    // A tag deleted from this database leaves the tag filter, which lists
+    // only existing tags. Tags also empty for a moment while a database
+    // closes and opens again (auto-lock, a password change), which keeps it.
+    ref.listen(tagsProvider, (previous, tags) {
+      final database = ref.read(databaseProvider);
+      final sameDatabase = identical(database, _tagsDatabase);
+      _tagsDatabase = database;
+      if (!sameDatabase || previous == null) return;
+      final gone = {for (final tag in previous) tag.id}
+        ..removeAll(tags.map((tag) => tag.id));
+      if (gone.isEmpty) return;
+      // After the current build: tags can change while widgets build.
+      scheduleMicrotask(() {
+        if (!ref.mounted) return;
+        final filters = state.filter.tagFilters;
+        if (filters.any(gone.contains)) {
+          setTagFilters([...filters.where((id) => !gone.contains(id))]);
+        }
+      });
+    });
 
     if (!identical(_activeDatabase, dbState.database)) {
       _activeDatabase = dbState.database;
@@ -222,7 +243,8 @@ class GamesNotifier extends Notifier<GamesState> {
     _isLoadingInProgress = true;
 
     try {
-      state = state.copyWith(isLoading: true);
+      // A loaded library stays on screen while it reloads.
+      if (state.games.isEmpty) state = state.copyWith(isLoading: true);
 
       final entries = await db.getAllGames();
 
@@ -307,7 +329,7 @@ class GamesNotifier extends Notifier<GamesState> {
     } catch (e) {
       if (ref.mounted &&
           identical(ref.read(databaseProvider), operationDatabase)) {
-        state = state.copyWith(error: e.toString());
+        state = state.copyWith(editError: e.toString());
       }
       return null;
     }
@@ -332,7 +354,7 @@ class GamesNotifier extends Notifier<GamesState> {
     } catch (e) {
       if (ref.mounted &&
           identical(ref.read(databaseProvider), operationDatabase)) {
-        state = state.copyWith(error: e.toString());
+        state = state.copyWith(editError: e.toString());
       }
       return failure;
     }
@@ -481,7 +503,7 @@ class GamesNotifier extends Notifier<GamesState> {
       if (ref.mounted &&
           generation == _loadGeneration &&
           identical(_activeDatabase, db)) {
-        state = state.copyWith(error: e.toString());
+        state = state.copyWith(editError: e.toString());
       }
     }
   }
@@ -614,10 +636,31 @@ final gamesProvider = NotifierProvider<GamesNotifier, GamesState>(
   GamesNotifier.new,
 );
 
-/// The library's filter; a new instance on every filter change.
-final activeFiltersProvider = Provider<LibraryFilter>(
-  (ref) => ref.watch(gamesProvider.select((s) => s.filter)),
+/// The library's filter for the filters panel and button. Neither shows the
+/// search query, so typing a search doesn't rebuild them.
+final activeFiltersProvider = NotifierProvider<_ActiveFilters, LibraryFilter>(
+  _ActiveFilters.new,
 );
+
+class _ActiveFilters extends Notifier<LibraryFilter> {
+  @override
+  LibraryFilter build() => ref.watch(gamesProvider.select((s) => s.filter));
+
+  // A search keeps the same tag list, so the list compares by identity.
+  static Object _shown(LibraryFilter f) => (
+    f.platformFilter,
+    f.tagFilters,
+    f.showDeadlineOnly,
+    f.showDlcOnly,
+    f.showUsedOnly,
+    f.showNoPicturesOnly,
+    f.showNoTagsOnly,
+  );
+
+  @override
+  bool updateShouldNotify(LibraryFilter previous, LibraryFilter next) =>
+      _shown(previous) != _shown(next);
+}
 
 /// Selected games in selection order. Filters never hide a selected game, so
 /// the list always matches the selection count.
@@ -677,17 +720,29 @@ final allGamesProvider = Provider<List<Game>>(
 /// Built-in platforms come first in their usual order, then any other name
 /// found in the database alphabetically, so stored platforms outside
 /// [GamePlatform] still appear.
-final libraryPlatformsProvider = Provider<List<String>>((ref) {
-  final names = <String>{
-    for (final game in ref.watch(allGamesProvider))
-      if (game.platform.trim().isNotEmpty) game.platform,
-  };
-  final known = [
-    for (final platform in GamePlatform.values)
-      if (names.remove(platform.displayName)) platform.displayName,
-  ];
-  return [...known, ...names.sorted(compareAsciiLowerCaseNatural)];
-});
+/// Kept while the names are the same, so the filters panel is not rebuilt
+/// by every game edit.
+final libraryPlatformsProvider =
+    NotifierProvider<_LibraryPlatforms, List<String>>(_LibraryPlatforms.new);
+
+class _LibraryPlatforms extends Notifier<List<String>> {
+  @override
+  List<String> build() {
+    final names = <String>{
+      for (final game in ref.watch(allGamesProvider))
+        if (game.platform.trim().isNotEmpty) game.platform,
+    };
+    final known = [
+      for (final platform in GamePlatform.values)
+        if (names.remove(platform.displayName)) platform.displayName,
+    ];
+    return [...known, ...names.sorted(compareAsciiLowerCaseNatural)];
+  }
+
+  @override
+  bool updateShouldNotify(List<String> previous, List<String> next) =>
+      !const ListEquality<String>().equals(previous, next);
+}
 
 final gamesByIdProvider = Provider<Map<int, Game>>(
   (ref) => {for (final game in ref.watch(allGamesProvider)) game.id: game},

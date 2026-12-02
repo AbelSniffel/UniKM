@@ -43,19 +43,25 @@ class const DeviceSyncException(final String message) implements Exception {
 class PairingEndedException extends DeviceSyncException {
   const PairingEndedException.canceled()
     : status = 'Pairing canceled.',
+      timedOut = false,
       super('Pairing was canceled.');
 
   const PairingEndedException.declined()
     : status = 'Pairing request was declined.',
+      timedOut = false,
       super('Pairing request was declined.');
 
   const PairingEndedException.timedOut([
     super.message =
         'Pairing timed out. Confirm the code on both devices '
         'within a minute.',
-  ]) : status = 'Pairing request timed out.';
+  ]) : status = 'Pairing request timed out.',
+       timedOut = true;
 
   final String status;
+
+  /// Neither device confirmed in time, which is shown as an error.
+  final bool timedOut;
 }
 
 class const DeviceSyncCodeCheckResult({
@@ -1459,14 +1465,17 @@ class DeviceSyncService({
         'Unable to switch database file automatically right now. Please retry.',
       );
     }
+    // An encrypted database exists on disk only as `<path>.enc`.
+    bool exists(String path) =>
+        File(path).existsSync() || File('$path.enc').existsSync();
     final current = _setting<String>(SettingsKeys.databasePath).trim();
     var target = p.join(p.dirname(await AppDatabase.getDatabasePath()), name);
-    if (!File(target).existsSync() && current.isNotEmpty) {
+    if (!exists(target) && current.isNotEmpty) {
       final beside = p.join(p.dirname(current), name);
-      if (File(beside).existsSync()) target = beside;
+      if (exists(beside)) target = beside;
     }
     await switchCallback(
-      File(target).existsSync()
+      exists(target)
           ? OpenDatabaseRequest(target)
           : CreateDatabaseRequest(path: target, encrypted: false),
     );
@@ -1640,13 +1649,6 @@ class DeviceSyncService({
     progress.title = isPull
         ? 'Receiving from ${targetPeer.name}'
         : 'Sending to ${targetPeer.name}';
-    progress.update('Creating pre-sync backup...', 0.02);
-    // Labelled so it can be found in the Backup Manager to undo this sync.
-    _reportTransfer('[${targetPeer.name}] Creating pre-sync backup...');
-    await ref
-        .read(backupServiceProvider)
-        .createBackup(kind: BackupKind.preSync, peerName: targetPeer.name);
-
     // A pull adopts the remote database file before applying anything.
     final remoteDbName = (ping.remoteDbName ?? '').trim();
     if (isPull) {
@@ -1680,6 +1682,11 @@ class DeviceSyncService({
           'Use the sync dialog to resolve the mismatch.',
         );
       }
+    }
+    if (isPull) {
+      progress.update('Creating pre-sync backup...', 0.02);
+      final failure = await _backUpBeforeSync(targetPeer.name);
+      if (failure != null) throw DeviceSyncException(failure);
     }
     try {
       await _runSession(
@@ -1890,6 +1897,7 @@ class DeviceSyncService({
           peer.name,
         ),
       });
+      await database.setPeerLastSessionAt(peer.id, DateTime.now());
     } on TimeoutException {
       throw DeviceSyncException('${peer.name} stopped responding during sync.');
     } on SyncFrameException catch (error) {
@@ -1914,21 +1922,14 @@ class DeviceSyncService({
     }
     final remoteTimestamp = _intOf(payload, 'dbTimestampMillis');
     final previousApplied = _appliedRevision;
+    final SyncImportResult result;
     try {
-      return await database.transaction(() async {
+      result = await database.transaction(() async {
         requireContext();
-        // Manual sync judges competing edits against the last sync time.
-        final checkpoint = manual
-            ? await database.getPeerSyncCheckpoint(peer.id)
-            : null;
-        final knownSyncAt = checkpoint?['lastSyncAt'] as int?;
         final applied = await codec.applyDeltaPayload(
           _payloadRecords(payload['games']),
           tombstones: _payloadRecords(payload['tombstones']),
           covers: payload['covers'] as Map<String, SyncCover>? ?? const {},
-          lastSyncAt: knownSyncAt == null || knownSyncAt <= 0
-              ? null
-              : DateTime.fromMillisecondsSinceEpoch(knownSyncAt),
         );
         requireContext();
         await database.savePeerSyncCheckpoint(
@@ -1955,6 +1956,23 @@ class DeviceSyncService({
       _appliedRevision = previousApplied;
       rethrow;
     }
+    // An encrypted database runs on a decrypted copy, which is gone if the
+    // app is killed before its next save.
+    await persistEncryptedDbIfNeeded(ref, database: database);
+    return result;
+  }
+
+  /// Backs up the active database before a manual sync applies anything to
+  /// it, labelled so the Backup Manager can undo the sync; the reason the
+  /// sync must stop, or null.
+  Future<String?> _backUpBeforeSync(String peerName) async {
+    _reportTransfer('[$peerName] Creating pre-sync backup...');
+    final backup = await ref
+        .read(backupServiceProvider)
+        .createBackup(kind: BackupKind.preSync, peerName: peerName);
+    if (backup.success) return null;
+    return 'Sync stopped: the pre-sync backup failed. ${backup.error ?? ''}'
+        .trim();
   }
 
   /// A reply from the peer, or the reason it could not serve the session.
@@ -1982,9 +2000,21 @@ class DeviceSyncService({
   }
 
   /// Steam metadata travels only when the two caches differ.
-  Future<String> _steamCacheDigest() async => SyncEntryFingerprint.hashBytes(
-    _jsonBytes(_canonicalizeJson(await _codec.exportSteamCache())),
-  );
+  Future<String> _steamCacheDigest() async =>
+      steamCacheDigest(await _codec.exportSteamCache());
+
+  /// The digest of a Steam cache without cover addresses: a merge keeps
+  /// each device's own, so they would always differ.
+  @visibleForTesting
+  static String steamCacheDigest(Map<String, dynamic> cache) =>
+      SyncEntryFingerprint.hashBytes(
+        _jsonBytes(
+          _canonicalizeJson({
+            for (final MapEntry(:key, :value) in cache.entries)
+              key: value is Map ? (Map.of(value)..remove('image_url')) : value,
+          }),
+        ),
+      );
 
   // ── Transfer helpers ──────────────────────────────────────────────────────
 
@@ -2253,6 +2283,9 @@ class DeviceSyncService({
           if (!await _serveSession(channel, request, mode, peer, progress)) {
             return;
           }
+          await ref
+              .read(databaseProvider)
+              ?.setPeerLastSessionAt(peer.id, DateTime.now());
         } finally {
           keepAlive.cancel();
         }
@@ -2344,6 +2377,11 @@ class DeviceSyncService({
       _ => null,
     };
     if (error != null) return refuse({'error': error}, error);
+    if (mode == _SyncMode.push) {
+      progress.update('Creating pre-sync backup...', 0.02);
+      final failure = await _backUpBeforeSync(displayName);
+      if (failure != null) return refuse({'error': failure}, failure);
+    }
 
     final db = database!;
     void requireContext() => _requireManualSyncContext(
@@ -2911,7 +2949,7 @@ class DeviceSyncService({
     return _trustedById[peerId];
   }
 
-  Object? _canonicalizeJson(Object? value) {
+  static Object? _canonicalizeJson(Object? value) {
     if (value is Map) {
       final map = <String, Object?>{};
       final keys = value.keys.map((key) => key.toString()).toList()..sort();
@@ -3206,7 +3244,7 @@ class DeviceSyncService({
 
   /// Refreshes the cached device name using device_info_plus.
   /// Call this during service initialization or when device sync is enabled.
-  Future<void> refreshDeviceName() async =>
+  Future<String> refreshDeviceName() async =>
       _cachedDeviceName = await _getDetailedDeviceName();
 
   /// Asynchronously gets the full device name using device_info_plus.
@@ -3220,7 +3258,8 @@ class DeviceSyncService({
       final List<String?> names;
       if (Platform.isAndroid) {
         final info = await deviceInfo.androidInfo;
-        names = [info.model, info.device];
+        // The name set in the phone's settings, then its model.
+        names = [info.name, info.model, info.device];
       } else if (Platform.isIOS) {
         final info = await deviceInfo.iosInfo;
         names = [info.name, info.model];
@@ -3230,8 +3269,8 @@ class DeviceSyncService({
       } else if (Platform.isMacOS) {
         names = [(await deviceInfo.macOsInfo).computerName];
       } else if (Platform.isLinux) {
-        final info = await deviceInfo.linuxInfo;
-        names = [info.name, Platform.environment['HOSTNAME']];
+        // LinuxDeviceInfo.name is the distribution's name.
+        names = [Platform.localHostname];
       } else {
         names = const [];
       }

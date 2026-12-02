@@ -446,13 +446,6 @@ class SyncPayloadCodec({
       (data['changeClock'] as num? ?? 0) > 0 &&
       (data['changeOrigin'] as String? ?? '').isNotEmpty;
 
-  static String _legacyIdentity(Map<String, dynamic> data) {
-    final key = base64Url.encode(utf8.encode(data['gameKey'] as String? ?? ''));
-    final added = DateTime.tryParse(data['dateAdded'] as String? ?? '')
-        ?.millisecondsSinceEpoch;
-    return 'legacy-wire:${data['id']}:$key:${added == null ? 0 : added ~/ 1000}';
-  }
-
   static int _compareVersions(Map<String, dynamic> a, Map<String, dynamic> b) {
     final clock = (a['changeClock'] as num).toInt().compareTo(
       (b['changeClock'] as num).toInt(),
@@ -555,16 +548,16 @@ class SyncPayloadCodec({
     return resolved;
   }
 
-  /// Modern records converge by stable identity and deterministic logical
-  /// versions. Received changes retain their version when relayed to a third
-  /// device. Legacy peers still use their timestamp/conflict rules.
+  /// Records converge by stable identity and deterministic logical versions.
+  /// Received changes retain their version when relayed to a third device.
+  /// Records without that identity (pre-v4 peers, which the protocol check
+  /// already refuses) are ignored.
   ///
   /// [covers] is the payload's deduplicated `digest → file` map. A record
   /// whose cover is not in it reuses the copy this device already stores.
   Future<SyncImportResult> applyDeltaPayload(
     List<Map<String, dynamic>> gamesJson, {
     List<Map<String, dynamic>> tombstones = const [],
-    DateTime? lastSyncAt,
     Map<String, SyncCover> covers = const {},
   }) async {
     final db = getDatabase();
@@ -585,6 +578,8 @@ class SyncPayloadCodec({
       return path;
     }
 
+    gamesJson = gamesJson.where(_modern).toList();
+    tombstones = tombstones.where(_modern).toList();
     return db.transaction(() async {
       final tagEntries = await _mergeIncomingTags(db, gamesJson);
       final records = await db.getSyncRecords();
@@ -597,10 +592,6 @@ class SyncPayloadCodec({
         for (final record in [...gamesJson, ...tombstones])
           if (recordsBySync[record['syncId']]?['id'] is int)
             recordsBySync[record['syncId']]!['id'] as int,
-        for (final record in gamesJson)
-          if (!_modern(record) &&
-              recordsBySync[_legacyIdentity(record)]?['id'] is int)
-            recordsBySync[_legacyIdentity(record)]!['id'] as int,
       };
       final games = await db.getGamesByIds(targetIds);
       final gamesById = {for (final game in games) game.id: game};
@@ -618,20 +609,16 @@ class SyncPayloadCodec({
       final remoteRecords = <Map<String, dynamic>>[];
 
       for (final tombstone in tombstones) {
-        final modern = _modern(tombstone);
         final incomingId = (tombstone['id'] as num?)?.toInt();
-        final syncId = tombstone['syncId'] as String?;
-        final localRecord = modern ? recordsBySync[syncId] : null;
-        var localId = modern
-            ? (localRecord?['deletedAt'] == 0
-                  ? (localRecord?['id'] as int?)
-                  : null)
-            : incomingId;
+        final syncId = tombstone['syncId'] as String;
+        final localRecord = recordsBySync[syncId];
+        var localId = localRecord?['deletedAt'] == 0
+            ? (localRecord?['id'] as int?)
+            : null;
         final key = tombstone['gameKey'] as String? ?? '';
         // Version-8 tombstones have no creation date with which to recover
         // their bootstrap identity. Restrict fallback matching to those.
-        if (localId == null &&
-            (syncId?.startsWith('legacy-delete:') ?? false)) {
+        if (localId == null && syncId.startsWith('legacy-delete:')) {
           final candidate = gamesById[incomingId];
           final candidateRecords = records.where(
             (record) => record['id'] == incomingId && record['deletedAt'] == 0,
@@ -648,24 +635,11 @@ class SyncPayloadCodec({
         }
         final local = gamesById[localId];
         final deletedAt = (tombstone['deletedAt'] as num?)?.toInt() ?? 0;
-        if (modern && localRecord != null) {
+        if (localRecord != null) {
           final compared = _compareVersions(tombstone, localRecord);
           if (compared < 0 || compared == 0 && localRecord['deletedAt'] != 0) {
             continue;
           }
-        }
-        if (!modern && (incomingId == null || incomingId <= 0)) continue;
-        if (!modern &&
-            local != null &&
-            local.updatedAt.millisecondsSinceEpoch > deletedAt) {
-          conflicts++;
-          continue;
-        }
-        if (!modern &&
-            local != null &&
-            key.isNotEmpty &&
-            local.gameKey != key) {
-          continue;
         }
         if (local != null) {
           await db.batchDeleteGameTags([local.id]);
@@ -675,40 +649,29 @@ class SyncPayloadCodec({
           gamesById.remove(local.id);
           deleted++;
         }
-        if (modern) {
-          final record = {
-            ...tombstone,
-            'id': localId,
-            'deletedAt': deletedAt > 0 ? deletedAt : 1,
-          };
-          await db.acceptRemoteSyncRecords([
-            {
-              ...record,
-              'syncId': syncId!,
-              'gameKey': key,
-              'changeClock': (tombstone['changeClock'] as num).toInt(),
-              'changeOrigin': tombstone['changeOrigin'] as String,
-            },
-          ]);
-          recordsBySync[syncId] = record;
-        } else if (local != null) {
-          await db.recordGameDeletionTombstone(
-            local.id,
-            local.gameKey,
-            deletedAt,
-          );
-        }
+        final record = {
+          ...tombstone,
+          'id': localId,
+          'deletedAt': deletedAt > 0 ? deletedAt : 1,
+        };
+        await db.acceptRemoteSyncRecords([
+          {
+            ...record,
+            'syncId': syncId,
+            'gameKey': key,
+            'changeClock': (tombstone['changeClock'] as num).toInt(),
+            'changeOrigin': tombstone['changeOrigin'] as String,
+          },
+        ]);
+        recordsBySync[syncId] = record;
       }
 
       // Highest version wins within a packet too, regardless of record order.
       final incomingByIdentity = <String, Map<String, dynamic>>{};
       for (final data in gamesJson) {
-        final identity = _modern(data)
-            ? data['syncId'] as String
-            : 'wire:${data['id']}:${data['gameKey']}:${data['dateAdded']}';
+        final identity = data['syncId'] as String;
         final previous = incomingByIdentity[identity];
         if (previous == null ||
-            !_modern(data) ||
             _compareVersions(data, previous) > 0 ||
             _compareVersions(data, previous) == 0 &&
                 SyncEntryFingerprint.fromPayload(data)
@@ -744,54 +707,35 @@ class SyncPayloadCodec({
         final incomingId = (data['id'] as num?)?.toInt();
         final key = (data['gameKey'] as String? ?? '').trim();
         if (key.isEmpty) continue;
-        final modern = _modern(data);
-        final syncId = data['syncId'] as String?;
-        var localRecord = modern ? recordsBySync[syncId] : null;
+        final syncId = data['syncId'] as String;
+        var localRecord = recordsBySync[syncId];
         GameEntry? existing;
-        if (modern) {
-          if (localRecord != null && localRecord['deletedAt'] == 0) {
-            existing = gamesById[localRecord['id']];
-          }
-          if (localRecord == null && (syncId?.startsWith('legacy:') ?? false)) {
-            final candidate = gamesById[incomingId];
-            final created = DateTime.tryParse(
-              data['dateAdded'] as String? ?? '',
-            );
-            if (candidate != null &&
-                candidate.gameKey == key &&
-                created != null &&
-                candidate.dateAdded.millisecondsSinceEpoch ~/ 1000 ==
-                    created.millisecondsSinceEpoch ~/ 1000) {
-              existing = candidate;
-              localRecord = records.firstWhere(
-                (record) =>
-                    record['id'] == candidate.id && record['deletedAt'] == 0,
-              );
-            }
-          }
-          if (localRecord != null && _compareVersions(data, localRecord) < 0) {
-            continue;
-          }
-        } else {
-          localRecord = recordsBySync[_legacyIdentity(data)];
+        if (localRecord != null && localRecord['deletedAt'] == 0) {
+          existing = gamesById[localRecord['id']];
+        }
+        if (localRecord == null && syncId.startsWith('legacy:')) {
           final candidate = gamesById[incomingId];
-          if (candidate != null && candidate.gameKey == key) {
+          final created = DateTime.tryParse(data['dateAdded'] as String? ?? '');
+          if (candidate != null &&
+              candidate.gameKey == key &&
+              created != null &&
+              candidate.dateAdded.millisecondsSinceEpoch ~/ 1000 ==
+                  created.millisecondsSinceEpoch ~/ 1000) {
             existing = candidate;
+            localRecord = records.firstWhere(
+              (record) =>
+                  record['id'] == candidate.id && record['deletedAt'] == 0,
+            );
           }
-          existing ??= gamesById[recordsBySync[_legacyIdentity(data)]?['id']];
+        }
+        if (localRecord != null && _compareVersions(data, localRecord) < 0) {
+          continue;
         }
         final dateAdded =
             DateTime.tryParse(data['dateAdded'] as String? ?? '') ??
             DateTime.fromMillisecondsSinceEpoch(0);
         final changedAt =
             DateTime.tryParse(data['updatedAt'] as String? ?? '') ?? dateAdded;
-        if (!modern &&
-            localRecord != null &&
-            (localRecord['deletedAt'] as int? ?? 0) > 0 &&
-            changedAt.millisecondsSinceEpoch <=
-                (localRecord['deletedAt'] as int)) {
-          continue;
-        }
         final incomingHash = SyncEntryFingerprint.fromPayload(data);
         final localHash = existing == null
             ? null
@@ -800,27 +744,14 @@ class SyncPayloadCodec({
                 tagsById[existing.id] ?? [],
               );
         final sameContent = incomingHash == localHash;
-        if (modern &&
-            localRecord != null &&
-            _compareVersions(data, localRecord) == 0) {
+        if (localRecord != null && _compareVersions(data, localRecord) == 0) {
           if (sameContent ||
               localHash != null && incomingHash.compareTo(localHash) <= 0) {
             continue;
           }
           if (localRecord['deletedAt'] != 0) continue;
         }
-        if (!modern && existing != null) {
-          // Legacy packets may format timestamps differently and historically
-          // omitted content metadata; keep their last-write-wins semantics.
-          if (sameContent) continue;
-          if (!changedAt.isAfter(existing.updatedAt)) continue;
-          if (lastSyncAt != null && existing.updatedAt.isAfter(lastSyncAt)) {
-            conflicts++;
-            continue;
-          }
-        }
-        if (modern &&
-            existing != null &&
+        if (existing != null &&
             !sameContent &&
             localRecord != null &&
             data['changeClock'] == localRecord['changeClock'] &&
@@ -849,7 +780,7 @@ class SyncPayloadCodec({
                 data['hasCoverImage'] as bool? ??
                 (data['coverImage'] as String? ?? '').isNotEmpty,
             syncedCoverImagePath: persistedCover,
-            incomingLegacyCoverPath: data['coverImage'] as String? ?? '',
+            incomingCoverPath: data['coverImage'] as String? ?? '',
             existingCoverImagePath: existing?.coverImage ?? '',
           );
           final companion = GamesCompanion(
@@ -886,23 +817,9 @@ class SyncPayloadCodec({
           gamesById[localId] = _entryFromCompanion(companion);
           tagsById[localId] = resolvedTags;
         }
-        if (modern && localId != null) {
+        if (localId != null) {
           remoteRecords.add({...data, 'id': localId, 'deletedAt': 0});
-          recordsBySync[syncId!] = {...data, 'id': localId, 'deletedAt': 0};
-        } else if (!modern && existing == null && localId != null) {
-          final legacyId = _legacyIdentity(data);
-          final record = <String, dynamic>{
-            'syncId': legacyId,
-            'id': localId,
-            'gameKey': key,
-            'changeClock': changedAt.millisecondsSinceEpoch > 0
-                ? changedAt.millisecondsSinceEpoch
-                : 1,
-            'changeOrigin': 'legacy-wire',
-            'deletedAt': 0,
-          };
-          remoteRecords.add(record);
-          recordsBySync[legacyId] = record;
+          recordsBySync[syncId] = {...data, 'id': localId, 'deletedAt': 0};
         }
       }
       if (inserts.isNotEmpty) {
@@ -967,17 +884,20 @@ class SyncPayloadCodec({
     required String title,
     required bool hasCoverImage,
     required String? syncedCoverImagePath,
-    required String incomingLegacyCoverPath,
+    required String incomingCoverPath,
     required String existingCoverImagePath,
   }) async {
     if (!hasCoverImage) return '';
     final synced = syncedCoverImagePath?.trim() ?? '';
     if (synced.isNotEmpty) return synced;
-    final fromIncoming = await _translateCoverImagePathForCurrentDevice(
-      incomingLegacyCoverPath,
-      title,
-    );
-    if (fromIncoming.isNotEmpty) return fromIncoming;
+    // A peer's path is never opened here: it could name any local file (or,
+    // on Windows, a network share), which would then be synced back as a
+    // cover. Its bytes travel by digest; only a URL or a cover of the same
+    // name already in this device's images folder is reused.
+    final incoming = incomingCoverPath.trim();
+    if (SyncEntryFingerprint.isAddressedCover(incoming)) return incoming;
+    final managed = await _findManagedImageByName(incoming);
+    if (managed != null) return managed.path;
     return _translateCoverImagePathForCurrentDevice(
       existingCoverImagePath,
       title,

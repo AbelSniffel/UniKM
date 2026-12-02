@@ -97,6 +97,29 @@ class const PlatformFileActions._() {
 
   /// A path for [fileName] in the app's own `UniKM/[subdirectory]`, with a
   /// `_2`, `_3`… suffix when the name is taken.
+  /// A file picked on a phone is a copy in the app's cache, which the
+  /// system may delete at any time; it is copied into [subdirectory] of the
+  /// app's files ([copyIntoAppFiles]). Elsewhere it is [path] itself.
+  static Future<String> keepPickedFile(
+    String path, {
+    required String subdirectory,
+  }) async => isMobilePlatform
+      ? copyIntoAppFiles(path, subdirectory: subdirectory)
+      : path;
+
+  /// Copies [path] into [subdirectory] of the app's files under a free name.
+  static Future<String> copyIntoAppFiles(
+    String path, {
+    required String subdirectory,
+  }) async {
+    final target = await createManagedFilePath(
+      fileName: p.basename(path),
+      subdirectory: subdirectory,
+    );
+    await File(path).copy(target);
+    return target;
+  }
+
   static Future<String> createManagedFilePath({
     required String fileName,
     String subdirectory = 'exports',

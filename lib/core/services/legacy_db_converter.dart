@@ -186,12 +186,17 @@ Future<LegacyDbConversionResult> convertLegacyDbToCurrentLayoutIfNeeded(
         !gameColumns.containsAll(_layoutColumns['games']!.keys) ||
         !tagColumns.containsAll(_layoutColumns['tags']!.keys);
 
+    // UniKM creates sync_metadata when it first opens a database, so legacy
+    // columns were copied then. Copying again would undo later edits, such as
+    // a cleared cover, wherever the old column still holds a value.
+    final copiesDone = _tableExists(db, 'sync_metadata');
     final hasPendingLegacyData =
-        [
-          ..._gameCopiesBeforeDates,
-          ..._gameCopiesAfterDates,
-        ].any((copy) => _hasPendingCopy(db, copy, gameColumns)) ||
-        _tagCopies.any((copy) => _hasPendingCopy(db, copy, tagColumns));
+        !copiesDone &&
+        ([
+              ..._gameCopiesBeforeDates,
+              ..._gameCopiesAfterDates,
+            ].any((copy) => _hasPendingCopy(db, copy, gameColumns)) ||
+            _tagCopies.any((copy) => _hasPendingCopy(db, copy, tagColumns)));
 
     final needsNullSanitization = _nullDefaults.entries.any(
       (table) => table.value.keys.any(
@@ -240,6 +245,16 @@ Future<LegacyDbConversionResult> convertLegacyDbToCurrentLayoutIfNeeded(
         }
       }
 
+      // A platform column added just now holds its default, which must not
+      // hide the legacy platform the copy below takes over.
+      if (actions.contains('Added games.platform') &&
+          gameColumns.contains('platform_type')) {
+        db.execute(
+          "UPDATE games SET platform = '' "
+          "WHERE platform_type IS NOT NULL AND platform_type != ''",
+        );
+      }
+
       for (final table in _nullDefaults.entries) {
         for (final column in table.value.entries) {
           if (_setDefaultForNulls(db, table.key, column.key, column.value)) {
@@ -254,7 +269,8 @@ Future<LegacyDbConversionResult> convertLegacyDbToCurrentLayoutIfNeeded(
       };
       void copyLegacyColumns(List<_LegacyCopy> copies) {
         for (final copy in copies) {
-          if (!_hasPendingCopy(db, copy, refreshedColumns[copy.table]!)) {
+          if (copiesDone ||
+              !_hasPendingCopy(db, copy, refreshedColumns[copy.table]!)) {
             continue;
           }
           db.execute(

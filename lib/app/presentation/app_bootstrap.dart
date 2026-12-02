@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as p;
+import 'package:window_manager/window_manager.dart';
 
 import '../../core/database/database.dart';
 import '../../core/services/biometric_unlock.dart';
@@ -14,6 +15,7 @@ import '../../core/services/database_lock.dart';
 import '../../core/services/database_switching.dart';
 import '../../core/services/display_refresh_rate.dart';
 import '../../core/services/encryption_manager.dart';
+import '../../core/services/logging.dart';
 import '../../core/settings/settings_model.dart';
 import '../../core/theme/app_theme.dart';
 import '../../providers/app_providers.dart';
@@ -26,7 +28,6 @@ import '../../ui/widgets/app_scrollbar.dart';
 import '../../ui/widgets/notification_system.dart';
 import '../application/database_session_loader.dart';
 import '../unikm_app.dart';
-import '../../core/services/logging.dart';
 
 /// Bootstraps the database.
 ///
@@ -37,8 +38,11 @@ class const UniKMBootstrap({super.key}) extends ConsumerStatefulWidget {
   ConsumerState<UniKMBootstrap> createState() => _UniKMBootstrapState();
 }
 
-class _UniKMBootstrapState extends ConsumerState<UniKMBootstrap> {
+class _UniKMBootstrapState extends ConsumerState<UniKMBootstrap>
+    with WindowListener {
   ProviderSubscription<bool>? _firstDeadlineCheck;
+  bool _closingWindow = false;
+  bool _closeSaveFailed = false;
   final _sessionLoader = const DatabaseSessionLoader();
   EncryptedDbSession? _encryptedSession;
   Object? _error;
@@ -51,9 +55,16 @@ class _UniKMBootstrapState extends ConsumerState<UniKMBootstrap> {
   /// Gets the current database from the notifier (may be null during boot/switch).
   AppDatabase? get _database => ref.read(databaseNotifierProvider).database;
 
+  /// Desktop windows; the shell asks them to wait for [onWindowClose].
+  static bool get _desktop =>
+      Platform.isWindows || Platform.isLinux || Platform.isMacOS;
+
   @override
   void initState() {
     super.initState();
+    // Here rather than in the shell, which is gone while the app is locked,
+    // switching databases or showing an error.
+    if (_desktop) windowManager.addListener(this);
     ref.listenManual(
       frameRatePreferenceProvider,
       (_, preference) => applyFrameRatePreference(preference),
@@ -71,8 +82,47 @@ class _UniKMBootstrapState extends ConsumerState<UniKMBootstrap> {
 
   @override
   void dispose() {
+    if (_desktop) windowManager.removeListener(this);
     DeadlineNotificationService.instance.stopPeriodicCheck();
     super.dispose();
+  }
+
+  /// Saves an open encrypted database before the window closes. If that
+  /// fails the window comes back with the error, still on the edits; closing
+  /// again quits without saving them.
+  @override
+  void onWindowClose() async {
+    if (_closingWindow || !await windowManager.isPreventClose()) return;
+    _closingWindow = true;
+    try {
+      await windowManager.hide();
+    } catch (_) {
+      // Best effort only.
+    }
+    try {
+      if (_encryptedSession != null) {
+        NotificationManager.instance.info('Saving encrypted database…');
+      }
+      await _closeDatabase();
+    } on SaveOnCloseException catch (e) {
+      if (!_closeSaveFailed && mounted) {
+        _closeSaveFailed = true;
+        _closingWindow = false;
+        NotificationManager.instance.error(
+          '$e. Close again to quit without saving.',
+        );
+        await windowManager.show();
+        return;
+      }
+    } catch (e) {
+      AppLog.d('Database close on shutdown failed: $e');
+    }
+    try {
+      await windowManager.setPreventClose(false);
+      await windowManager.close();
+    } catch (_) {
+      await windowManager.destroy();
+    }
   }
 
   void _updateEncryptedSessionProvider() {
@@ -164,29 +214,16 @@ class _UniKMBootstrapState extends ConsumerState<UniKMBootstrap> {
 
       // Clean up any plaintext DB file that was locked during the previous
       // session's encryption process and could not be deleted at the time.
+      // Only while it is still encrypted: otherwise it is the only copy.
       final pendingDelete = prefs.getString(
         EncryptionManager.pendingPlaintextDeletionKey,
       );
-      if (pendingDelete != null && pendingDelete.isNotEmpty) {
-        try {
-          final f = File(pendingDelete);
-          if (await f.exists()) {
-            await f.delete();
-            AppLog.d(
-              'Deleted pending plaintext DB on startup: $pendingDelete',
-              name: 'Encryption',
-            );
-          }
-        } catch (e) {
-          AppLog.w(
-            'Could not delete pending plaintext DB',
-            error: e,
-            name: 'Encryption',
-          );
-        } finally {
-          await prefs.remove(EncryptionManager.pendingPlaintextDeletionKey);
-        }
+      if (pendingDelete != null) {
+        await EncryptionManager(pendingDelete)
+            .deletePlaintextDatabaseFile(throwOnFailure: false, maxAttempts: 1);
+        await prefs.remove(EncryptionManager.pendingPlaintextDeletionKey);
       }
+      await EncryptionManager.deleteAbandonedTempCopies();
 
       final baseDbPath = await AppDatabase.resolvePath(
         prefs.getString(SettingsKeys.databasePath) ?? '',
@@ -301,6 +338,8 @@ class _UniKMBootstrapState extends ConsumerState<UniKMBootstrap> {
   }
 
   /// Closes the open database, saving an encrypted one back to its file.
+  /// When that save fails the database stays open (on its decrypted copy,
+  /// which holds every edit) and [SaveOnCloseException] is rethrown.
   Future<void> _closeDatabase() async {
     final database = _database;
     final session = _encryptedSession;
@@ -308,7 +347,21 @@ class _UniKMBootstrapState extends ConsumerState<UniKMBootstrap> {
     ref.read(databaseNotifierProvider.notifier).clearDatabase();
     ref.read(encryptedDbSessionProvider.notifier).set(null);
     _encryptedSession = null;
-    if (database != null) await _sessionLoader.close(database, session);
+    if (database == null) return;
+    try {
+      await _sessionLoader.close(database, session);
+    } on SaveOnCloseException catch (e) {
+      _activateDatabase(e.reopened, session);
+      rethrow;
+    }
+  }
+
+  /// Ends a boot or switch that failed with [error]. After a failed save the
+  /// database is still open, so the app stays usable and shows the error.
+  void _endBootWithError(Object error) {
+    if (error is! SaveOnCloseException) return _setBooting(false, error);
+    _setBooting(false);
+    NotificationManager.instance.error(error.toString());
   }
 
   /// Closes the encrypted database after the app was idle and asks for its
@@ -329,10 +382,7 @@ class _UniKMBootstrapState extends ConsumerState<UniKMBootstrap> {
     try {
       await _closeDatabase();
     } catch (e) {
-      // Saving failed: show the error and its Retry rather than reopening
-      // the file without the latest changes.
-      if (!mounted) return;
-      _setBooting(false, e);
+      if (mounted) _endBootWithError(e);
       return;
     }
     await _restartBootstrap();
@@ -371,6 +421,10 @@ class _UniKMBootstrapState extends ConsumerState<UniKMBootstrap> {
         if (request.encrypted) {
           // Create a new plain DB at baseDbPath so EncryptionManager.enable() can
           // generate a fresh salt and write `$baseDbPath.enc`.
+          final created = [
+            File(baseDbPath),
+            File('$baseDbPath.enc'),
+          ].where((file) => !file.existsSync()).toList();
           final plainDb = await _sessionLoader.createPlain(baseDbPath);
           await plainDb.close();
 
@@ -378,9 +432,9 @@ class _UniKMBootstrapState extends ConsumerState<UniKMBootstrap> {
             EnableEncryptionDialog.showForNewDatabase,
           );
           if (password == null) {
-            // User declined; clean up the newly created files and reopen
-            // the previous db by re-running bootstrap.
-            for (final file in [File(baseDbPath), File('$baseDbPath.enc')]) {
+            // User declined; remove only what this created (the picked file
+            // may be an existing database) and reopen the previous one.
+            for (final file in created) {
               if (!file.existsSync()) continue;
               try {
                 await file.delete();
@@ -483,7 +537,19 @@ class _UniKMBootstrapState extends ConsumerState<UniKMBootstrap> {
       _startDeadlineReminders();
     } catch (e) {
       if (!mounted) return;
-      _setBooting(false, e);
+      if (e is SaveOnCloseException) {
+        // Still on the old database, so it takes its lock back.
+        try {
+          await DatabaseLock.acquire(
+            await AppDatabase.resolvePath(
+              ref.read(currentDatabasePathProvider),
+            ),
+          );
+        } on Exception catch (_) {
+          // Another window took it meanwhile; nothing better to do.
+        }
+      }
+      _endBootWithError(e);
     }
   }
 

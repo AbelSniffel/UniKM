@@ -26,6 +26,7 @@ class AppDatabase extends _$AppDatabase {
   static const String _syncPeerCheckpointsTable = 'sync_peer_checkpoints';
   static const String _syncMetadataLocalRevisionKey = 'local_revision';
   static const String _syncMetadataDbTimestampKey = 'db_timestamp_millis';
+  static const String _lastSessionKeyPrefix = 'last_session:';
   static const String _syncRecordsTable = 'sync_records';
   static const String _syncTagRecordsTable = 'sync_tag_records';
   static const String _syncClockKey = 'logical_clock';
@@ -56,7 +57,7 @@ class AppDatabase extends _$AppDatabase {
   AppDatabase.fromFile(File file) : super(_nativeConnection(file));
 
   @override
-  int get schemaVersion => 9;
+  int get schemaVersion => 10;
 
   /// Initialize database with defaults (call once at app startup)
   Future<void> initDefaults() async {
@@ -197,6 +198,20 @@ class AppDatabase extends _$AppDatabase {
       }
 
       if (from < 9) await _createSyncConvergenceTables();
+
+      if (from < 10) {
+        // No query uses them: the library filters in memory, and game_tags'
+        // key starts with game_id. They only grew the file, which every
+        // encrypted save re-encrypts.
+        for (final index in const [
+          'idx_games_title',
+          'idx_games_platform',
+          'idx_games_steam_app_id',
+          'idx_game_tags_game_id',
+        ]) {
+          await customStatement('DROP INDEX IF EXISTS $index');
+        }
+      }
 
       // Always try to create indexes (will be ignored if they exist)
       await _createIndexes();
@@ -554,22 +569,11 @@ class AppDatabase extends _$AppDatabase {
     });
   }
 
-  /// Create indexes for better query performance
-  /// Search (title), filters (platform), tag lookups in both directions and
-  /// Steam duplicate detection (steam_app_id).
-  Future<void> _createIndexes() async {
-    for (final (table, column) in const [
-      ('games', 'title'),
-      ('games', 'platform'),
-      ('game_tags', 'game_id'),
-      ('game_tags', 'tag_id'),
-      ('games', 'steam_app_id'),
-    ]) {
-      await customStatement(
-        'CREATE INDEX IF NOT EXISTS idx_${table}_$column ON $table($column)',
-      );
-    }
-  }
+  /// The games of a tag: its tag filter, sync and the delete cascade. The
+  /// other direction uses game_tags' key, which starts with game_id.
+  Future<void> _createIndexes() => customStatement(
+    'CREATE INDEX IF NOT EXISTS idx_game_tags_tag_id ON game_tags(tag_id)',
+  );
 
   Future<void> _writeSyncMetadataValue(String key, String value) async {
     await customStatement(
@@ -650,25 +654,6 @@ class AppDatabase extends _$AppDatabase {
     );
   }
 
-  /// Records that a game with [gameKey] was deleted at [deletedAt].
-  Future<void> recordGameDeletionTombstone(
-    int gameId,
-    String gameKey,
-    int deletedAt,
-  ) async {
-    if (gameId <= 0) return;
-    final revision = await bumpLocalSyncRevision();
-    await customStatement(
-      'INSERT INTO $_syncGameTombstonesTable(game_id, game_key, deleted_at, local_revision) '
-      'VALUES(?, ?, ?, ?) '
-      'ON CONFLICT(game_id) DO UPDATE SET '
-      'game_key = excluded.game_key, '
-      'deleted_at = excluded.deleted_at, '
-      'local_revision = excluded.local_revision',
-      <Object>[gameId, gameKey.trim(), deletedAt, revision],
-    );
-  }
-
   Future<Map<String, dynamic>?> getPeerSyncCheckpoint(String peerId) async {
     final trimmedPeerId = peerId.trim();
     if (trimmedPeerId.isEmpty) return null;
@@ -688,6 +673,27 @@ class AppDatabase extends _$AppDatabase {
       'remoteRevisionId': data['remote_revision_id'],
     };
   }
+
+  /// When a sync with [peerId] last succeeded on this device, sending or
+  /// receiving: what "Last sync" shows. Kept apart from the checkpoint,
+  /// whose time judges competing edits.
+  Future<DateTime?> getPeerLastSessionAt(String peerId) async {
+    final rows = await customSelect(
+      'SELECT value FROM $_syncMetadataTable WHERE key = ?',
+      variables: [Variable.withString('$_lastSessionKeyPrefix$peerId')],
+    ).get();
+    final millis = rows.isEmpty
+        ? null
+        : int.tryParse(rows.single.read<String>('value'));
+    return millis == null ? null : DateTime.fromMillisecondsSinceEpoch(millis);
+  }
+
+  Future<void> setPeerLastSessionAt(String peerId, DateTime at) =>
+      customStatement(
+        'INSERT INTO $_syncMetadataTable(key, value) VALUES(?, ?) '
+        'ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+        ['$_lastSessionKeyPrefix$peerId', '${at.millisecondsSinceEpoch}'],
+      );
 
   Future<void> savePeerSyncCheckpoint({
     required String peerId,

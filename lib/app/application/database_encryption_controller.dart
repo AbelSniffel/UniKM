@@ -21,37 +21,45 @@ class const DatabaseEncryptionController(
       reopenPassword: password,
     );
     final prefs = container.read(sharedPreferencesProvider);
-    await prefs.setString(
-      EncryptionManager.pendingPlaintextDeletionKey,
-      manager.dbPath,
-    );
+    await prefs.setString(_pendingKey, manager.dbPath);
+    // Reads the preferences directly: the retries can outlive the container.
+    bool pending() => prefs.getString(_pendingKey) == manager.dbPath;
     unawaited(
       manager
           .deletePlaintextDatabaseFile(
             throwOnFailure: false,
             maxAttempts: 30,
             initialDelay: const Duration(milliseconds: 200),
+            onlyIf: pending,
           )
           .then((deleted) async {
-            if (deleted &&
-                prefs.getString(
-                      EncryptionManager.pendingPlaintextDeletionKey,
-                    ) ==
-                    manager.dbPath) {
-              await prefs.remove(EncryptionManager.pendingPlaintextDeletionKey);
-            }
+            if (deleted && pending()) await prefs.remove(_pendingKey);
           }),
     );
   }
 
   Future<void> disable(String password) async {
-    await _transition(
-      verifyPassword: password,
-      operation: () => manager.disable(password),
-    );
+    // A pending deletion of the old plaintext copy (still retrying, or due at
+    // the next launch) must not delete the copy that disabling writes.
+    final prefs = container.read(sharedPreferencesProvider);
+    final pending = prefs.getString(_pendingKey) == manager.dbPath;
+    if (pending) await prefs.remove(_pendingKey);
+    try {
+      await _transition(
+        verifyPassword: password,
+        operation: () => manager.disable(password),
+      );
+    } catch (_) {
+      if (pending && manager.isEncrypted) {
+        await prefs.setString(_pendingKey, manager.dbPath);
+      }
+      rethrow;
+    }
     // A plain database has no password left to unlock with.
     await _biometric.forget(manager.dbPath);
   }
+
+  static const _pendingKey = EncryptionManager.pendingPlaintextDeletionKey;
 
   Future<void> changePassword(
     String currentPassword,
@@ -142,7 +150,15 @@ class const DatabaseEncryptionController(
           await database.customStatement('PRAGMA wal_checkpoint(TRUNCATE)');
         }
         // Include pending and final WAL edits before disabling or rekeying.
-        await const DatabaseSessionLoader().close(database, session);
+        try {
+          await const DatabaseSessionLoader().close(database, session);
+        } on SaveOnCloseException catch (e) {
+          // Nothing changed: keep working on the copy that holds the edits.
+          container
+              .read(databaseNotifierProvider.notifier)
+              .setDatabase(e.reopened);
+          rethrow;
+        }
       }
       container.read(databaseNotifierProvider.notifier).clearDatabase();
       container.read(encryptedDbSessionProvider.notifier).set(null);

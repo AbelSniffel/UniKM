@@ -58,33 +58,44 @@ abstract final class GameCardBadges {
     String tooltip,
     IconData icon,
   })
-  deadlineInfo(AppThemeData theme, DateTime? deadlineDate) {
-    final daysLeft = deadlineDate == null
-        ? 0
-        : calendarDaysUntil(deadlineDate, DateTime.now());
+  deadlineInfo(
+    AppThemeData theme,
+    DateTime? deadlineDate, {
+
+    /// The day counted from; now when not given.
+    DateTime? today,
+  }) {
+    // A deadline switched on without a date shows like a distant one.
+    if (deadlineDate == null) {
+      return (
+        color: theme.deadlineNormal,
+        text: 'Deadline',
+        iconOnly: true,
+        tooltip: 'Deadline · no date',
+        icon: Icons.schedule,
+      );
+    }
+    final daysLeft = calendarDaysUntil(deadlineDate, today ?? DateTime.now());
     final isExpired = daysLeft < 0;
-    final dueText = daysLeft == 0 ? 'Today' : '$daysLeft days';
-    final date = deadlineDate == null
-        ? null
-        : dayMonthYearFormat.format(deadlineDate);
+    String days(int n) => n == 1 ? '1 day' : '$n days';
+    final dueText = daysLeft == 0 ? 'Today' : days(daysLeft);
+    final date = dayMonthYearFormat.format(deadlineDate);
     final (color, text) = switch (daysLeft) {
       < 0 => (theme.secondary, 'Expired'),
       <= 3 => (theme.deadlineUrgent, dueText),
       <= 7 => (theme.deadlineSoon, dueText),
       <= 14 => (theme.deadlineNormal, dueText),
-      _ => (theme.deadlineNormal, date ?? 'Deadline'),
+      _ => (theme.deadlineNormal, date),
     };
     return (
       color: color,
       text: text,
       iconOnly: daysLeft > 14,
-      tooltip: date == null
-          ? text
-          : isExpired
-          ? 'Expired ${daysLeft == -1 ? '1 day' : '${-daysLeft} days'} ago · $date'
+      tooltip: isExpired
+          ? 'Expired ${days(-daysLeft)} ago · $date'
           : daysLeft == 0
           ? 'Due today · $date'
-          : 'Due in $daysLeft days · $date',
+          : 'Due in ${days(daysLeft)} · $date',
       icon: isExpired ? Icons.event_busy : Icons.schedule,
     );
   }

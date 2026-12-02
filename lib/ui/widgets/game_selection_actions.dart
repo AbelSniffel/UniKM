@@ -61,7 +61,10 @@ abstract final class GameSelectionActions {
       context,
       initialGame ?? targets.first,
       gameIds: [for (final game in targets) game.id],
-      onViewedGame: (gameId) => markGameAsViewed(ref, gameId),
+      onViewedGame: (gameId) async {
+        final game = ref.read(gamesByIdProvider)[gameId];
+        if (game != null) await markGameAsViewed(ref, game);
+      },
     );
   }
 
@@ -216,7 +219,7 @@ abstract final class GameSelectionActions {
         .setGamesUsed(targets.map((g) => g.id).toList(), nextValue);
 
     if (!ok) {
-      final error = read(gamesProvider.select((s) => s.error));
+      final error = read(gamesProvider.select((s) => s.editError));
       NotificationManager.instance.error(error ?? 'Failed to update games');
       return;
     }
@@ -264,7 +267,7 @@ abstract final class GameSelectionActions {
     final ok = await ref.read(gamesProvider.notifier).deleteGames(ids);
 
     if (!ok) {
-      final error = ref.read(gamesProvider.select((s) => s.error));
+      final error = ref.read(gamesProvider.select((s) => s.editError));
       NotificationManager.instance.error(error ?? 'Failed to delete games');
       return false;
     }

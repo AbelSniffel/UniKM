@@ -86,7 +86,8 @@ class ThemeNotifier extends Notifier<AppThemeData> {
       SettingsKeys.customThemes: customThemes,
       SettingsKeys.activeTheme: theme.id,
     });
-    state = theme;
+    // A new theme's id has already rebuilt the state as this theme.
+    if (state.equalityKey != theme.equalityKey) state = theme;
   }
 
   String exportThemesToJson({required List<AppThemeData> themes}) {

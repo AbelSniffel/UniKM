@@ -14,7 +14,14 @@ class SyncProgressNotifications {
     final id = event.transferId;
     if (event.finished || event.failed) {
       final handle = _handles.remove(id);
-      if (handle == null) return;
+      if (handle == null) {
+        // A sync that fails before its first step, as when the device is
+        // offline, still says why.
+        if (event.failed) {
+          NotificationManager.instance.error(event.message, title: event.title);
+        }
+        return;
+      }
       if (event.failed) {
         handle.completeError(event.message, title: event.title);
       } else {

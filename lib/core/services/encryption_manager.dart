@@ -85,11 +85,17 @@ class EncryptionManager(final String dbPath) {
     }
   }
 
+  /// Deletes the plaintext copy of an encrypted database. Each attempt first
+  /// checks that the encrypted file exists and [onlyIf] still holds, so a
+  /// retry never deletes the only copy once encryption has been turned off.
   Future<bool> deletePlaintextDatabaseFile({
     bool throwOnFailure = true,
     int maxAttempts = 8,
     Duration initialDelay = const Duration(milliseconds: 50),
+    bool Function()? onlyIf,
   }) async {
+    bool wanted() =>
+        File(encryptedPath).existsSync() && (onlyIf?.call() ?? true);
     // Best-effort removal of SQLite WAL companion files first.
     // These can hold OS-level locks that prevent deletion of the main .db file
     // on Windows, especially right after the connection is closed.
@@ -100,6 +106,7 @@ class EncryptionManager(final String dbPath) {
         throwOnFailure: false,
         maxAttempts: 3,
         initialDelay: const Duration(milliseconds: 30),
+        onlyIf: wanted,
       );
     }
 
@@ -109,6 +116,7 @@ class EncryptionManager(final String dbPath) {
       throwOnFailure: throwOnFailure,
       maxAttempts: maxAttempts,
       initialDelay: initialDelay,
+      onlyIf: wanted,
     );
   }
 
@@ -164,22 +172,80 @@ class EncryptionManager(final String dbPath) {
 
   /// Decrypt to a temporary file for database access
   /// Returns the path to the temporary decrypted file
+  /// Decrypted copies ([decryptToTemp]) live in folders with this prefix in
+  /// the system temp folder. Each holds [_ownerFile], locked by the process
+  /// using it, so [deleteAbandonedTempCopies] can tell a live copy from one a
+  /// crash or kill left behind.
+  static const _tempPrefix = 'UniKM_db_';
+  static const _ownerFile = '.owner';
+  static final _owners = <String, RandomAccessFile>{};
+  static var _swept = false;
+
   Future<String> decryptToTemp(String password) async {
     final plaintext = await decrypt(password);
-
-    // Create temp directory
-    final tempDir = await Directory.systemTemp.createTemp('UniKM_db_');
+    final tempDir = await Directory.systemTemp.createTemp(_tempPrefix);
     final tempPath = p.join(tempDir.path, 'keys.db');
-
     try {
+      final owner = await File(p.join(tempDir.path, _ownerFile))
+          .open(mode: FileMode.write);
+      _owners[tempDir.path] = owner;
+      await owner.lock(FileLock.exclusive, 0, 1);
       await File(tempPath).writeAsBytes(plaintext);
       return tempPath;
     } catch (_) {
       // No session owns this directory until the plaintext write succeeds.
-      try {
-        await tempDir.delete(recursive: true);
-      } catch (_) {}
+      await releaseTempCopy(tempPath);
       rethrow;
+    }
+  }
+
+  /// Deletes the decrypted copy at [tempDbPath] with its folder.
+  static Future<void> releaseTempCopy(String tempDbPath) async {
+    final folder = p.dirname(tempDbPath);
+    await _owners.remove(folder)?.close();
+    try {
+      if (p.basename(folder).startsWith(_tempPrefix)) {
+        await Directory(folder).delete(recursive: true);
+      } else if (File(tempDbPath).existsSync()) {
+        await File(tempDbPath).delete();
+      }
+    } catch (_) {
+      // Best effort: the next launch deletes what is left.
+    }
+  }
+
+  /// Deletes the decrypted copies an earlier run left behind when it crashed
+  /// or was killed: those whose owner lock no running process holds. Runs
+  /// once per process, before this one decrypts anything (a process's own
+  /// locks never conflict with each other).
+  static Future<void> deleteAbandonedTempCopies() async {
+    if (_swept) return;
+    _swept = true;
+    try {
+      await for (final entity in Directory.systemTemp.list()) {
+        final name = p.basename(entity.path);
+        // Save snapshots were kept beside the copies before version 1.4.0.
+        if (entity is! Directory ||
+            !name.startsWith(_tempPrefix) &&
+                !name.startsWith('UniKM_snapshot_') ||
+            _owners.containsKey(entity.path)) {
+          continue;
+        }
+        try {
+          final owner = await File(p.join(entity.path, _ownerFile))
+              .open(mode: FileMode.append);
+          try {
+            await owner.lock(FileLock.exclusive, 0, 1);
+          } finally {
+            await owner.close();
+          }
+          await entity.delete(recursive: true);
+        } on FileSystemException {
+          // Open in another UniKM window.
+        }
+      }
+    } on FileSystemException catch (e) {
+      AppLog.w('[Encryption] Could not clean the temp folder: $e');
     }
   }
 
@@ -290,10 +356,12 @@ class EncryptionManager(final String dbPath) {
     bool throwOnFailure = true,
     int maxAttempts = 6,
     Duration initialDelay = const Duration(milliseconds: 50),
+    bool Function()? onlyIf,
   }) async {
     var delay = initialDelay;
 
     for (var attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (onlyIf != null && !onlyIf()) return false;
       try {
         if (await file.exists()) await file.delete();
         return true;

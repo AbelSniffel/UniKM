@@ -212,28 +212,55 @@ class _GameEditorDialogState extends ConsumerState<GameEditorDialog> {
       final selectedTagIds = _selectedTagIds
           .where((id) => steam || !steamTagIds.contains(id))
           .toList();
-      // The provider's copy holds the latest fetched reviews.
-      final currentGameState =
-          ref.read(gameByIdProvider(_currentGame.id)) ?? _currentGame;
+      // Only what was edited here is written. The rest keeps the game's
+      // latest values, which a sync or a fetch may have changed since the
+      // editor loaded it; the provider's copy also holds the latest reviews.
+      final loaded = _currentGame;
+      final latest = ref.read(gameByIdProvider(loaded.id)) ?? loaded;
+      T merge<T>(T edited, T original, T current) =>
+          edited == original ? current : edited;
 
-      final updatedGame = _currentGame.copyWith(
-        title: _fields.title.text.trim(),
-        gameKey: _fields.gameKey.text.trim(),
-        platform: _platform,
-        notes: _fields.notes.text.trim(),
-        coverImage: _fields.coverImage.text.trim(),
-        hasDeadline: _hasDeadline,
-        deadlineDate: _hasDeadline ? _deadlineDate : null,
-        isDlc: _isDlc,
-        isUsed: _isUsed,
-        steamAppId: steam ? _steamAppId : '',
-        reviewScore: steam ? currentGameState.reviewScore : 0,
-        reviewCount: steam ? currentGameState.reviewCount : 0,
+      final updatedGame = latest.copyWith(
+        title: merge(_fields.title.text.trim(), loaded.title, latest.title),
+        gameKey: merge(
+          _fields.gameKey.text.trim(),
+          loaded.gameKey,
+          latest.gameKey,
+        ),
+        platform: merge(_platform, loaded.platform, latest.platform),
+        notes: merge(_fields.notes.text.trim(), loaded.notes, latest.notes),
+        coverImage: merge(
+          _fields.coverImage.text.trim(),
+          loaded.coverImage,
+          latest.coverImage,
+        ),
+        hasDeadline: merge(
+          _hasDeadline,
+          loaded.hasDeadline,
+          latest.hasDeadline,
+        ),
+        deadlineDate: merge(
+          _hasDeadline ? _deadlineDate : null,
+          loaded.deadlineDate,
+          latest.deadlineDate,
+        ),
+        isDlc: merge(_isDlc, loaded.isDlc, latest.isDlc),
+        isUsed: merge(_isUsed, loaded.isUsed, latest.isUsed),
+        steamAppId: merge(
+          steam ? _steamAppId : '',
+          loaded.steamAppId,
+          latest.steamAppId,
+        ),
+        reviewScore: steam ? latest.reviewScore : 0,
+        reviewCount: steam ? latest.reviewCount : 0,
       );
+      final tagIds = setEquals(selectedTagIds.toSet(), _savedTagIds)
+          ? latest.tagIds
+          : selectedTagIds;
 
       final ok = await ref
           .read(gamesProvider.notifier)
-          .updateGame(updatedGame, tagIds: selectedTagIds);
+          .updateGame(updatedGame, tagIds: tagIds);
 
       if (!ok) throw Exception('Update failed');
 
@@ -241,7 +268,7 @@ class _GameEditorDialogState extends ConsumerState<GameEditorDialog> {
       _currentGame = updatedGame;
       _hasChanges = false;
       _saved = true;
-      _savedTagIds = selectedTagIds.toSet();
+      _savedTagIds = tagIds.toSet();
 
       NotificationManager.instance.success(
         'Game updated: ${updatedGame.title}',
@@ -265,7 +292,7 @@ class _GameEditorDialogState extends ConsumerState<GameEditorDialog> {
   }
 
   void _copyKey() {
-    KeyPrivacy.copy(_currentGame.gameKey);
+    KeyPrivacy.copy(_fields.gameKey.text.trim());
     // Masking keys also hides a revealed key once it is copied.
     if (_isKeyVisible && ref.read(securitySettingsProvider).maskKeys) {
       setState(() => _isKeyVisible = false);

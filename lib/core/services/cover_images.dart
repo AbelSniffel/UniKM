@@ -34,6 +34,15 @@ abstract final class CoverImages {
     return dir;
   }
 
+  /// Stores a copy of the image at [path] in [directory], named after it,
+  /// and returns the stored file's path.
+  static Future<String> storeFile(String path) async => (await store(
+    await directory(),
+    p.basenameWithoutExtension(path),
+    p.extension(path),
+    await File(path).readAsBytes(),
+  )).file.path;
+
   /// Stores [bytes] as [title]'s cover in [dir]. An identical image already
   /// under the title's name is reused; a different one keeps its file and
   /// this image gets a short content hash appended. Never overwrites, so

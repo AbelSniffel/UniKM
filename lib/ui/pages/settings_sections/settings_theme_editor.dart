@@ -271,7 +271,8 @@ class _ThemeEditorDialogState extends ConsumerState<ThemeEditorDialog> {
                             color: previewTheme.textSecondary,
                           ),
                         ),
-                        onChanged: (_) => _updatePreview(),
+                        // No preview: it shows the name nowhere, and Save
+                        // reads the field.
                       ),
                     ),
                     ThemeIconMenuButton(

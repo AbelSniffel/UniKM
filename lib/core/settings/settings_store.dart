@@ -67,27 +67,36 @@ class const SettingsStore(final SharedPreferences _prefs) {
 
   /// Reset all settings to defaults
   ///
-  /// Preserve the active database choice, recent databases, and custom themes.
-  /// Typed reads matter: platform stores return saved lists untyped, which
-  /// [save] would not write back.
+  /// Removes only the settings' own preferences: the same store also holds
+  /// the biometric pairing, a pending plaintext deletion and this device's
+  /// sync identity. Keeps the active database choice, recent databases,
+  /// custom themes and the sync state; sync itself turns off.
   Future<Map<String, dynamic>> resetToDefaults() async {
-    final preserved = <String, Object>{
-      SettingsKeys.databasePath: ?_prefs.getString(SettingsKeys.databasePath),
-      for (final key in [
-        SettingsKeys.customThemes,
-        SettingsKeys.recentDatabasePaths,
-      ])
-        key: ?_prefs.getStringList(key),
-    };
-    await _prefs.clear();
-    for (final entry in {
-      ...preserved,
-      SettingsKeys.syncEnabled: DefaultSettings.syncEnabled,
-      SettingsKeys.syncAutoOnStartup: DefaultSettings.syncAutoOnStartup,
-    }.entries) {
-      await save(entry.key, entry.value);
+    for (final key in {
+      ...settingDefaults.keys,
+      ...enumSettingDefaults.keys,
+      SettingsKeys.windowX,
+      SettingsKeys.windowY,
+      'nav_bar_button_alignment',
+      'nav_bar_center_buttons',
+    }.difference(_keptOnReset)) {
+      await _prefs.remove(key);
     }
-
     return load();
   }
+
+  static const _keptOnReset = {
+    SettingsKeys.databasePath,
+    SettingsKeys.recentDatabasePaths,
+    SettingsKeys.customThemes,
+    SettingsKeys.syncDeviceId,
+    SettingsKeys.syncTrustedPeersJson,
+    SettingsKeys.syncRevokedPeersJson,
+    SettingsKeys.syncLastTrustedPeerId,
+    SettingsKeys.syncLastSyncAtIso,
+    SettingsKeys.syncDbRevisionId,
+    SettingsKeys.syncDbTimestampMillis,
+    SettingsKeys.syncStaticPrivateKey,
+    SettingsKeys.syncStaticPublicKey,
+  };
 }

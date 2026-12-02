@@ -56,26 +56,35 @@ List<ImportRecord> parseLibraryCsv(String content) {
           : row[index].toString();
     }
 
+    // A column the file does not have leaves the game's value alone when
+    // Update mode updates it, and takes the default when it is inserted.
+    Value<T> column<T>(String name, T Function(String value) read) =>
+        columns.containsKey(name)
+        ? Value(read(field(name)))
+        : const Value.absent();
+
     final key = field('Key');
     if (key.isEmpty) continue;
-    final deadline = DateTime.tryParse(field('Deadline'));
+    final deadline = column('Deadline', DateTime.tryParse);
     final dateAdded = DateTime.tryParse(field('DateAdded'));
     records.add(
       ImportRecord(
         GamesCompanion.insert(
           title: field('Title', 'Unknown'),
           gameKey: key,
-          platform: Value(field('Platform', 'Steam')),
-          notes: Value(field('Notes')),
-          coverImage: Value(field('Cover')),
-          steamAppId: Value(field('SteamAppId')),
-          developer: Value(field('Developer')),
-          hasDeadline: Value(deadline != null),
-          deadlineDate: Value(deadline),
-          isUsed: Value(field('Used').toLowerCase() == 'yes'),
-          isDlc: Value(field('DLC').toLowerCase() == 'yes'),
-          reviewScore: Value(int.tryParse(field('Rating')) ?? 0),
-          reviewCount: Value(int.tryParse(field('ReviewCount')) ?? 0),
+          platform: column('Platform', (v) => v),
+          notes: column('Notes', (v) => v),
+          coverImage: column('Cover', (v) => v),
+          steamAppId: column('SteamAppId', (v) => v),
+          developer: column('Developer', (v) => v),
+          hasDeadline: deadline.present
+              ? Value(deadline.value != null)
+              : const Value.absent(),
+          deadlineDate: deadline,
+          isUsed: column('Used', (v) => v.toLowerCase() == 'yes'),
+          isDlc: column('DLC', (v) => v.toLowerCase() == 'yes'),
+          reviewScore: column('Rating', (v) => int.tryParse(v) ?? 0),
+          reviewCount: column('ReviewCount', (v) => int.tryParse(v) ?? 0),
           dateAdded: Value.absentIfNull(dateAdded),
           updatedAt: Value(DateTime.now()),
         ),
@@ -106,24 +115,34 @@ List<ImportRecord> parseLibraryJson(String content) {
         'Every JSON game must have a non-empty key field',
       );
     }
-    final deadline = DateTime.tryParse((raw['deadline'] as String?) ?? '');
+    // A field the file does not have leaves the game's value alone when
+    // Update mode updates it, and takes the default when it is inserted.
+    Value<T> field<T>(String name, T Function(Object? value) read) =>
+        raw.containsKey(name) ? Value(read(raw[name])) : const Value.absent();
+
+    final deadline = field(
+      'deadline',
+      (v) => DateTime.tryParse((v as String?) ?? ''),
+    );
     final dateAdded = DateTime.tryParse((raw['date_added'] as String?) ?? '');
     records.add(
       ImportRecord(
         GamesCompanion.insert(
           title: (raw['title'] as String?) ?? 'Unknown',
           gameKey: key,
-          platform: Value((raw['platform'] as String?) ?? 'Steam'),
-          notes: Value((raw['notes'] as String?) ?? ''),
-          isUsed: Value((raw['is_used'] as bool?) ?? false),
-          coverImage: Value((raw['cover_image'] as String?) ?? ''),
-          hasDeadline: Value(deadline != null),
-          deadlineDate: Value(deadline),
-          isDlc: Value((raw['is_dlc'] as bool?) ?? false),
-          steamAppId: Value(raw['steam_app_id']?.toString() ?? ''),
-          developer: Value((raw['developer'] as String?) ?? ''),
-          reviewScore: Value((raw['rating'] as num?)?.toInt() ?? 0),
-          reviewCount: Value((raw['review_count'] as num?)?.toInt() ?? 0),
+          platform: field('platform', (v) => (v as String?) ?? 'Steam'),
+          notes: field('notes', (v) => (v as String?) ?? ''),
+          isUsed: field('is_used', (v) => (v as bool?) ?? false),
+          coverImage: field('cover_image', (v) => (v as String?) ?? ''),
+          hasDeadline: deadline.present
+              ? Value(deadline.value != null)
+              : const Value.absent(),
+          deadlineDate: deadline,
+          isDlc: field('is_dlc', (v) => (v as bool?) ?? false),
+          steamAppId: field('steam_app_id', (v) => v?.toString() ?? ''),
+          developer: field('developer', (v) => (v as String?) ?? ''),
+          reviewScore: field('rating', (v) => (v as num?)?.toInt() ?? 0),
+          reviewCount: field('review_count', (v) => (v as num?)?.toInt() ?? 0),
           dateAdded: Value.absentIfNull(dateAdded),
           updatedAt: Value(DateTime.now()),
         ),

@@ -4,6 +4,8 @@ library;
 import 'dart:async';
 import 'dart:io';
 
+import 'package:collection/collection.dart';
+
 import 'package:flutter/widgets.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -173,11 +175,18 @@ class DeadlineNotificationService._() {
     }
   }
 
+  /// The reminders Android was last given; most library changes leave them
+  /// as they are, so they are not sent again.
+  List<Map<String, Object>>? _sentSchedule;
+
   Future<void> updateSchedule(List<Game> games, {required bool enabled}) async {
     if (!Platform.isAndroid) return;
-    await AndroidDeadlineScheduler.replace(
-      enabled ? buildDeadlineSchedule(games, DateTime.now()) : const [],
-    );
+    final schedule = enabled
+        ? buildDeadlineSchedule(games, DateTime.now())
+        : const <Map<String, Object>>[];
+    if (const DeepCollectionEquality().equals(schedule, _sentSchedule)) return;
+    await AndroidDeadlineScheduler.replace(schedule);
+    _sentSchedule = schedule;
   }
 
   /// Reads current state from [ref] and runs a deadline check.
@@ -278,9 +287,10 @@ class DeadlineNotificationService._() {
   }) async {
     if (!await _isReady()) return;
     if (!Platform.isAndroid && !Platform.isIOS) return;
-    try {
-      if (await windowManager.isFocused()) return;
-    } catch (_) {}
+    // In front, the in-app toast already shows the progress.
+    if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
+      return;
+    }
     final title = currentTitle ?? '';
     try {
       final details = NotificationDetails(

@@ -156,23 +156,53 @@ class _ExportDialogState extends ConsumerState<ExportDialog> {
   bool _includeNotes = true;
   bool _isExporting = false;
 
+  /// Writes an export through a new file beside [destinationPath] that then
+  /// replaces it, so an existing file is replaced only by a finished export.
+  /// The open database's own files are refused: replacing them would lose
+  /// it.
+  Future<void> _writeExport(
+    String destinationPath,
+    Future<void> Function(String path) write,
+  ) async {
+    final session = ref.read(encryptedDbSessionProvider);
+    final base = await AppDatabase.resolvePath(
+      ref.read(currentDatabasePathProvider),
+    );
+    String normalized(String path) => p.normalize(p.absolute(path));
+    final live = {base, '$base.enc', ?session?.tempDbPath}.map(normalized);
+    if (live.contains(normalized(destinationPath))) {
+      throw StateError('Choose another file than the open database');
+    }
+    final pending = File('$destinationPath.part');
+    try {
+      if (pending.existsSync()) await pending.delete();
+      await write(pending.path);
+      await pending.rename(destinationPath);
+    } catch (_) {
+      try {
+        if (pending.existsSync()) await pending.delete();
+      } catch (_) {}
+      rethrow;
+    }
+  }
+
   Future<void> _exportSqliteBackup(String destinationPath) async {
     final sourcePath =
         ref.read(encryptedDbSessionProvider)?.tempDbPath ??
         await AppDatabase.resolvePath(ref.read(currentDatabasePathProvider));
 
     // Use VACUUM INTO for a consistent, compact snapshot.
-    final sourceDb = sqlite3.sqlite3.open(
-      sourcePath,
-      mode: sqlite3.OpenMode.readOnly,
-    );
-    try {
-      sourceDb.execute(
-        "VACUUM INTO '${destinationPath.replaceAll("'", "''")}'",
+    await _writeExport(destinationPath, (path) async {
+      final sourceDb = sqlite3.sqlite3.open(
+        sourcePath,
+        mode: sqlite3.OpenMode.readOnly,
       );
-    } finally {
-      sourceDb.close();
-    }
+      try {
+        sourceDb.execute("VACUUM INTO '${path.replaceAll("'", "''")}'");
+      } finally {
+        sourceDb.close();
+      }
+    });
   }
 
   Future<void> _exportEncryptedDatabase(String destinationPath) async {
@@ -185,7 +215,7 @@ class _ExportDialogState extends ConsumerState<ExportDialog> {
     await session.persistFromTemp();
 
     final encPath = '${session.baseDbPath}.enc';
-    await File(encPath).copy(destinationPath);
+    await _writeExport(destinationPath, (path) => File(encPath).copy(path));
   }
 
   Future<void> _export() async {
@@ -948,22 +978,28 @@ class _ImportDialogState extends ConsumerState<ImportDialog> {
       );
       final developer = record.developer?.trim() ?? '';
       final category = record.category?.trim() ?? '';
+      // What the source lacks (a text export has keys and titles only)
+      // leaves an updated game's value alone.
       imported.add(
         ImportRecord(
           GamesCompanion.insert(
             title: record.title,
             gameKey: record.key,
             platform: const Value('Steam'),
-            coverImage: Value(cover),
-            steamAppId: Value(record.appId ?? ''),
+            coverImage: record.iconPath == null
+                ? const Value.absent()
+                : Value(cover),
+            steamAppId: Value.absentIfNull(record.appId),
             developer: developer.isEmpty
                 ? const Value.absent()
                 : Value(developer),
-            reviewScore: Value(record.reviewScore ?? 0),
-            reviewCount: Value(record.reviewCount ?? 0),
+            reviewScore: Value.absentIfNull(record.reviewScore),
+            reviewCount: Value.absentIfNull(record.reviewCount),
             updatedAt: Value(DateTime.now()),
           ),
-          category.isEmpty || category.toLowerCase() == 'new' ? [] : [category],
+          category.isEmpty || category.toLowerCase() == 'new'
+              ? null
+              : [category],
         ),
       );
       if (i % 100 == 0) await Future<void>.delayed(Duration.zero);

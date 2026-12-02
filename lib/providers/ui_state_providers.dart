@@ -136,9 +136,37 @@ class const AddGamesSingleEntryDraft({
   final DateTime? singleSteamCacheAt,
 });
 
-final addGamesSingleEntryDraftProvider = sessionValueProvider(
-  const AddGamesSingleEntryDraft(),
-);
+final addGamesSingleEntryDraftProvider =
+    NotifierProvider<_SingleEntryDraft, AddGamesSingleEntryDraft>(
+      _SingleEntryDraft.new,
+    );
+
+/// The single-game draft. Its tag ids belong to the database they were
+/// picked in, so a switch drops them and keeps the rest.
+class _SingleEntryDraft extends SessionValue<AddGamesSingleEntryDraft> {
+  _SingleEntryDraft() : super(const AddGamesSingleEntryDraft());
+
+  @override
+  AddGamesSingleEntryDraft build() {
+    // Another database file rebuilds the draft from what it held, without
+    // its tags or the Steam data whose tags they were. The same file opened
+    // again, as after auto-lock, keeps them.
+    ref.watch(currentDatabasePathProvider);
+    final d = stateOrNull;
+    if (d == null) return super.build();
+    return AddGamesSingleEntryDraft(
+      title: d.title,
+      gameKey: d.gameKey,
+      notes: d.notes,
+      coverImage: d.coverImage,
+      platform: d.platform,
+      hasDeadline: d.hasDeadline,
+      deadlineDate: d.deadlineDate,
+      isDlc: d.isDlc,
+      isUsed: d.isUsed,
+    );
+  }
+}
 
 class const AddGamesBatchDraft({
   final String text = '',

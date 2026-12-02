@@ -468,6 +468,9 @@ class BackupService({
 
       final db = ref.read(databaseProvider);
       final session = ref.read(encryptedDbSessionProvider);
+      // The app shows its switching screen, not the error page, until the
+      // caller reopens the restored database.
+      ref.read(databaseSwitchingProvider.notifier).set(true);
       ref.read(databaseNotifierProvider.notifier).clearDatabase();
       if (db != null) await const DatabaseSessionLoader().close(db, session);
       ref.read(encryptedDbSessionProvider.notifier).set(null);

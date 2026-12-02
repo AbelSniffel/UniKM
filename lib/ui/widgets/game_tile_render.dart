@@ -9,7 +9,6 @@ import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/rendering.dart';
-import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart'
     show
         MouseTrackerAnnotation,
@@ -60,13 +59,15 @@ typedef GameTileText = ({
   double pixelRatio,
 });
 
-/// What a tile shows, as its state last built it. [titleVisible]: a grid
-/// card shows its title without a cover, or with a broken one. [images]: how
+/// What a tile shows, as its state last built it. [images]: how
 /// the cover resolves, as an [Image] here would. [showTags]: a list card has
 /// a tag row, shown while [tagsVisible] (it may show only while hovered).
 typedef GameTileData = ({
   GameTileDesign design,
   Game game,
+
+  /// Today, which the deadline and NEW chips count from.
+  DateTime day,
   AppThemeData theme,
   GameTileText text,
   bool hovered,
@@ -76,7 +77,6 @@ typedef GameTileData = ({
   bool showRatings,
   bool showDeadline,
   GameFetchStatus? fetchStatus,
-  bool titleVisible,
   ImageConfiguration images,
   bool showTags,
   bool tagsVisible,
@@ -89,9 +89,6 @@ class const GameTileBox({
   required final ValueChanged<PointerEvent> onPointer,
   required final PointerEnterEventListener onEnter,
   required final PointerExitEventListener onExit,
-
-  /// Called after the frame in which the cover failed to load.
-  required final VoidCallback onCoverError,
 
   /// Told while the cover loads, as [GameCoverImage] tells its scope.
   final CoverLoadListener? coverListener,
@@ -116,7 +113,6 @@ class const GameTileBox({
         ..onPointer = onPointer
         ..onEnter = onEnter
         ..onExit = onExit
-        ..onCoverError = onCoverError
         ..coverListener = coverListener
         ..reveal = reveal
         ..onRevealPaint = onRevealPaint;
@@ -237,12 +233,12 @@ class RenderGameTile({
   late PointerEnterEventListener onEnter;
   @override
   late PointerExitEventListener onExit;
-  late VoidCallback onCoverError;
   CoverLoadListener? coverListener;
 
   GameTileData get data => _data;
   set data(GameTileData value) {
-    if (identical(value, _data)) return;
+    // Built anew on every rebuild of the list; an equal one changes nothing.
+    if (value == _data) return;
     final old = _data;
     _data = value;
     if (value.text != old.text) _clearTexts();
@@ -255,6 +251,9 @@ class RenderGameTile({
       // A new design starts in its own fill: its reveal takes its still
       // images in the first frame, which would keep an easing fill unseen.
       _tintFrom = _tintTo = _tintFor(value);
+      // And with its slim chip as a new card shows it.
+      _showFetchIcon();
+      _hasExtrasBox = false;
     } else {
       _tintTowards(_tintFor(value));
     }
@@ -277,7 +276,8 @@ class RenderGameTile({
       AnimationController(duration: duration, vsync: vsync)
         ..addListener(markNeedsPaint);
 
-  /// The hover zoom and glow.
+  /// The hover: the card's zoom, the slim row's outline and the grid card's
+  /// inner glow.
   AnimationController? _hover;
   CurvedAnimation? _hoverCurve;
   double get _hoverValue => _hoverCurve?.value ?? 0;
@@ -350,7 +350,7 @@ class RenderGameTile({
   static const _selectedDepthStrength = 1.0;
 
   /// The tag chips' inset at [depth] over the card at [offset], with
-  /// [radius]: drawn from the image the chips share once settled.
+  /// [radius]: drawn from the image the chips share, faded in by [depth].
   void _paintInset(
     Canvas canvas,
     Offset offset,
@@ -417,15 +417,23 @@ class RenderGameTile({
 
   void _switchFetch(GameFetchStatus? from, GameFetchStatus? to) {
     _crossFade(_fades, to, kFastAnimation);
-    if (_data.design != GameTileDesign.slim) return;
     if (from == null || to == null) {
-      for (final icon in _fetchIcons) {
-        icon.controller.dispose();
-      }
-      _fetchIcons.clear();
+      _showFetchIcon();
+    } else if (_data.design == GameTileDesign.slim) {
+      _crossFade(_fetchIcons, to, kVeryFastAnimation);
     }
-    _crossFade(_fetchIcons, to, kVeryFastAnimation);
-    if (from == null) _fetchIcons.lastOrNull?.controller.value = 1;
+  }
+
+  /// The slim chip's icon for the status, at once, as a chip just shown
+  /// shows it; none outside the slim row.
+  void _showFetchIcon() {
+    for (final icon in _fetchIcons) {
+      icon.controller.dispose();
+    }
+    _fetchIcons.clear();
+    if (_data.design != GameTileDesign.slim) return;
+    _crossFade(_fetchIcons, _data.fetchStatus, kVeryFastAnimation);
+    _fetchIcons.lastOrNull?.controller.value = 1;
   }
 
   /// The slim row's selection and fetch chips fold in and away, as a
@@ -487,6 +495,8 @@ class RenderGameTile({
   void dispose() {
     clearStills();
     _setCoverStream(null);
+    _cover?.dispose();
+    _cover = null;
     _coverSettle?.cancel();
     _clearTexts();
     for (final controller in [
@@ -558,10 +568,19 @@ class RenderGameTile({
     final key = (raw, cacheWidth);
     if (key == _coverKey) return;
     _coverKey = key;
-    _setCoverStream(
-      GameCoverImage.provider(raw, cacheWidth).resolve(_data.images),
-    );
+    // A stream that already has its picture, or its error, answers at once:
+    // this layout reads [titleShown] after it.
+    _resolvingCover = true;
+    try {
+      _setCoverStream(
+        GameCoverImage.provider(raw, cacheWidth).resolve(_data.images),
+      );
+    } finally {
+      _resolvingCover = false;
+    }
   }
+
+  bool _resolvingCover = false;
 
   void _setCoverStream(ImageStream? stream) {
     if (stream != null && stream.key == _coverStream?.key) return;
@@ -589,7 +608,11 @@ class RenderGameTile({
     _cover?.dispose();
     _cover = info;
     _coverLoaded = true;
-    _coverFailed = false;
+    // A cover that loads after failing, as on a retry, hides the title.
+    if (_coverFailed) {
+      _coverFailed = false;
+      if (!_resolvingCover) markNeedsLayout();
+    }
     _reportCover(loading: false);
     markNeedsPaint();
   }
@@ -597,9 +620,13 @@ class RenderGameTile({
   void _onCoverError(Object error, StackTrace? stackTrace) {
     _coverLoaded = _coverFailed = true;
     _reportCover(loading: false);
-    markNeedsPaint();
-    SchedulerBinding.instance.addPostFrameCallback((_) => onCoverError());
+    // The grid card shows its title instead.
+    if (!_resolvingCover) markNeedsLayout();
   }
+
+  /// A grid card shows its title without a cover, or with a broken one: a
+  /// cover names the game itself, and no card is left blank.
+  bool get titleShown => !_data.game.hasCoverImage || _coverFailed;
 
   /// The placeholder, with the picture over it once it has one.
   void _paintCover(Canvas canvas, Rect rect) {
@@ -619,7 +646,7 @@ class RenderGameTile({
       scale: cover.scale,
       fit: BoxFit.cover,
       // CachedNetworkImage's default, and Image's.
-      filterQuality: _coverRaw.startsWith('http')
+      filterQuality: GameCoverImage.isWeb(_coverRaw)
           ? FilterQuality.low
           : FilterQuality.medium,
     );
@@ -847,6 +874,7 @@ class RenderGameTile({
     final deadline = GameCardBadges.deadlineInfo(
       _data.theme,
       _data.game.deadlineDate,
+      today: _data.day,
     );
     final color = deadline.color.withValues(
       alpha: kGameCardChipBackgroundAlpha,
@@ -1229,7 +1257,7 @@ class RenderGameTile({
     // Deadline over title, 8 in from the sides and the bottom.
     final bottom = [
       if (d.showDeadline && game.hasDeadline) _deadlineChip(),
-      if (d.titleVisible) _titleChip(math.max(0.0, size.width - 32)),
+      if (titleShown) _titleChip(math.max(0.0, size.width - 32)),
     ];
     var y =
         size.height -
@@ -1460,17 +1488,6 @@ class RenderGameTile({
     canvas.restore();
   }
 
-  /// The hover shadow of the card's shell.
-  List<BoxShadow>? _hoverShadow(double t, double alpha) => t > 0.001
-      ? [
-          BoxShadow(
-            color: _data.theme.accent.withValues(alpha: t * alpha),
-            blurRadius: t * 12,
-            spreadRadius: t * 2,
-          ),
-        ]
-      : null;
-
   // ── Reveal ─────────────────────────────────────────────────────────────────
 
   // The card's reveal: it grows from 90% about its
@@ -1600,14 +1617,6 @@ class RenderGameTile({
     final rect = offset & size;
     final radius = BorderRadius.circular(theme.cornerRadius);
     final canvas = context.canvas;
-    _paintDecoration(
-      canvas,
-      rect,
-      BoxDecoration(
-        borderRadius: radius,
-        boxShadow: _hoverShadow(_hoverValue, 0.2),
-      ),
-    );
     // On fractional pixels a bright cover bleeds through the dark USED tint
     // along the card's edges: a used card's layers are clipped together.
     final used = d.game.isUsed;
@@ -1793,11 +1802,7 @@ class RenderGameTile({
     _paintDecoration(
       canvas,
       rect,
-      BoxDecoration(
-        gradient: _cardGradient,
-        boxShadow: _hoverShadow(_hoverValue, 0.18),
-        borderRadius: radius,
-      ),
+      BoxDecoration(gradient: _cardGradient, borderRadius: radius),
     );
     final cover = Rect.fromLTWH(
       offset.dx,
@@ -1879,9 +1884,9 @@ class RenderGameTile({
       );
       canvas.restore();
     }
-    // A selected row is pressed in as a toggled tag chip is, fading in and
-    // out evenly with the selection; settled, the inset is drawn from the
-    // image the chips share. A hovered row, selected or not, is outlined in
+    // A selected row is pressed in as a toggled tag chip is, its inset
+    // drawn from the image the chips share and fading in and out evenly
+    // with the selection. A hovered row, selected or not, is outlined in
     // the text colour.
     final pressed = Curves.easeInOut.transform(_selection?.value ?? 0);
     if (pressed > 0) {

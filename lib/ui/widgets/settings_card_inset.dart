@@ -25,8 +25,8 @@ class const SettingsCardInset({
   /// Scales the depth lighting while preserving its shape and blur.
   final double depthStrength = defaultDepthStrength,
 
-  /// Draws the settled lighting from a shared image instead of blurring it
-  /// per paint. For numerous surfaces such as tag chips and settings cards:
+  /// Draws the lighting from a shared image, faded in while it animates,
+  /// instead of blurring it per paint. For numerous surfaces such as tag chips and settings cards:
   /// Impeller redraws every visible surface each frame, so live blurs and
   /// their layer made scrolling the settings page stutter on phones.
   final bool cacheRaster = false,
@@ -40,9 +40,11 @@ class const SettingsCardInset({
 
   this : assert(depthStrength >= 0 && depthStrength <= 1);
 
-  /// The lighting at [depth] (1 recessed, -1 raised, 0 none), drawn from a
-  /// shared image once settled when [devicePixelRatio] is given (see
-  /// [cacheRaster]); animating depths paint directly.
+  /// The lighting at [depth] (1 recessed, -1 raised, 0 none). When
+  /// [devicePixelRatio] is given (see [cacheRaster]) it is drawn from a
+  /// shared image of the full lighting, faded in by the depth while it
+  /// animates: live blurs on every animating card, as when a whole list is
+  /// selected at once, dropped most frames on phones.
   static CustomPainter? painterFor({
     required double depth,
     required BorderRadius radius,
@@ -51,10 +53,11 @@ class const SettingsCardInset({
     double? devicePixelRatio,
   }) => depth == 0 || depthStrength <= 0
       ? null
-      : devicePixelRatio != null && depth.abs() == 1
+      : devicePixelRatio != null
       ? _CachedInsetPainter(
           radius: radius,
-          depth: depth * depthStrength,
+          depth: depth.sign * depthStrength,
+          opacity: math.min(depth.abs(), 1),
           surfaceColor: surfaceColor,
           devicePixelRatio: devicePixelRatio,
         )
@@ -272,6 +275,9 @@ class const _SettingsCardInsetPainter({
 class const _CachedInsetPainter({
   required final BorderRadius radius,
   required final double depth,
+
+  /// How much of the lighting shows: it fades in as its depth animates.
+  final double opacity = 1,
   required final Color surfaceColor,
   required final double devicePixelRatio,
 }) extends CustomPainter {
@@ -328,7 +334,7 @@ class const _CachedInsetPainter({
     if (size.width < _slice * 2 + 1) {
       return _SettingsCardInsetPainter(
         radius: radius,
-        depth: depth,
+        depth: depth * opacity,
         surfaceColor: surfaceColor,
       ).paint(canvas, size);
     }
@@ -346,7 +352,9 @@ class const _CachedInsetPainter({
         image.height / 2 + 1,
       ),
       Rect.fromLTWH(0, 0, size.width * scale, size.height * scale),
-      Paint()..filterQuality = FilterQuality.low,
+      Paint()
+        ..filterQuality = FilterQuality.low
+        ..color = Color.fromRGBO(0, 0, 0, opacity),
     );
     canvas.restore();
   }
@@ -355,6 +363,7 @@ class const _CachedInsetPainter({
   bool shouldRepaint(_CachedInsetPainter oldDelegate) =>
       oldDelegate.radius != radius ||
       oldDelegate.depth != depth ||
+      oldDelegate.opacity != opacity ||
       oldDelegate.surfaceColor != surfaceColor ||
       oldDelegate.devicePixelRatio != devicePixelRatio;
 }

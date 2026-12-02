@@ -43,6 +43,9 @@ final syncPeerLastSyncProvider = FutureProvider.autoDispose
         ),
       );
       if (database == null) return latest.$2 == peerId ? latest.$1 : null;
+      final session = await database.getPeerLastSessionAt(peerId);
+      if (session != null) return session;
+      // Syncs from before sessions were recorded.
       final checkpoint = await database.getPeerSyncCheckpoint(peerId);
       final timestamp = checkpoint?['lastSyncAt'] as int?;
       if (timestamp != null && timestamp > 0) {
@@ -297,6 +300,9 @@ class DeviceSyncNotifier extends AsyncNotifier<DeviceSyncSnapshot> {
     final livePeers = state.value?.discoveredPeers ?? previous?.discoveredPeers;
     final latest = loaded?.copyWith(
       discoveredPeers: loaded.enabled ? (livePeers ?? const []) : const [],
+      // The service doesn't keep database mismatches; they stay until a sync
+      // with that device succeeds.
+      dbMismatchPeerIds: (state.value ?? previous)?.dbMismatchPeerIds,
     );
     if (latest != null) {
       state = AsyncData(latest);
@@ -325,6 +331,8 @@ class DeviceSyncNotifier extends AsyncNotifier<DeviceSyncSnapshot> {
         unawaited(_runBackgroundCycle());
         unawaited(recheckFirewallAccess());
       }
+      // Turned on while the device dialog scans: scan now.
+      if (value && _discoveryTimer != null) unawaited(discoverPeers());
     }
   }
 
@@ -721,30 +729,43 @@ class DeviceSyncNotifier extends AsyncNotifier<DeviceSyncSnapshot> {
     final current = state.value;
     if (current == null || !current.enabled || _discoverInFlight) return;
     _discoverInFlight = true;
+    // A scan during a sync or pairing only refreshes the devices: the
+    // status, and the buttons it disables, stay with the transfer.
+    bool busy(DeviceSyncSnapshot snapshot) =>
+        snapshot.status == DeviceSyncStatus.syncing ||
+        snapshot.status == DeviceSyncStatus.connecting;
 
-    state = AsyncData(
-      current.copyWith(
-        status: DeviceSyncStatus.discovering,
-        statusMessage: 'Scanning local network...',
-      ),
-    );
+    if (!busy(current)) {
+      state = AsyncData(
+        current.copyWith(
+          status: DeviceSyncStatus.discovering,
+          statusMessage: 'Scanning local network...',
+        ),
+      );
+    }
 
     try {
       final peers = await _service.discoverPeers();
       final latest = state.value ?? current;
 
       state = AsyncData(
-        latest.copyWith(
-          status: DeviceSyncStatus.idle,
-          discoveredPeers: peers,
-          pendingPairRequests: _service.getPendingPairRequests(),
-          statusMessage: peers.isEmpty
-              ? 'No devices found.'
-              : 'Found ${peers.length} available device(s).',
-        ),
+        busy(latest)
+            ? latest.copyWith(
+                discoveredPeers: peers,
+                pendingPairRequests: _service.getPendingPairRequests(),
+              )
+            : latest.copyWith(
+                status: DeviceSyncStatus.idle,
+                discoveredPeers: peers,
+                pendingPairRequests: _service.getPendingPairRequests(),
+                statusMessage: peers.isEmpty
+                    ? 'No devices found.'
+                    : 'Found ${peers.length} available device(s).',
+              ),
       );
     } catch (error) {
       final latest = state.value ?? current;
+      if (busy(latest)) return;
       state = AsyncData(
         latest.copyWith(
           status: DeviceSyncStatus.error,
@@ -756,13 +777,15 @@ class DeviceSyncNotifier extends AsyncNotifier<DeviceSyncSnapshot> {
     }
   }
 
-  Future<void> requestPairing(
+  /// Pairs with [peer]; returns how the pairing ended without pairing, as
+  /// when the other device declined, or null.
+  Future<PairingEndedException?> requestPairing(
     DiscoveredSyncPeer peer, {
     required Future<bool> Function(String code) confirmCode,
     Future<void>? onUserCancel,
   }) async {
     final current = state.value;
-    if (current == null) return;
+    if (current == null) return null;
     try {
       final trusted = await _service.requestPairing(
         peer,
@@ -783,6 +806,7 @@ class DeviceSyncNotifier extends AsyncNotifier<DeviceSyncSnapshot> {
       );
       _ensureBackgroundTimer(state.value!);
       _markPeerDirty(trusted.id, immediate: true, resetBackoff: true);
+      return null;
     } on PairingEndedException catch (ended) {
       state = AsyncData(
         (state.value ?? current).copyWith(
@@ -791,6 +815,7 @@ class DeviceSyncNotifier extends AsyncNotifier<DeviceSyncSnapshot> {
           statusMessage: ended.status,
         ),
       );
+      return ended;
     }
   }
 

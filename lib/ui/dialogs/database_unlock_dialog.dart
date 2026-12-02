@@ -5,6 +5,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/database/sqlite_file.dart';
+import '../../core/services/platform_file_actions.dart';
 import '../widgets/dialog_helpers.dart';
 import '../widgets/notification_system.dart';
 import '../widgets/password_field.dart';
@@ -126,8 +127,12 @@ class _DatabaseUnlockDialogState extends State<DatabaseUnlockDialog> {
       return;
     }
 
+    final kept = await PlatformFileActions.keepPickedFile(
+      selectedPath,
+      subdirectory: 'databases',
+    );
     if (!mounted) return;
-    Navigator.of(context).pop(_StartupDatabaseSelection(selectedPath));
+    Navigator.of(context).pop(_StartupDatabaseSelection(kept));
   }
 
   @override

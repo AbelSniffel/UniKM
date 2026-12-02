@@ -14,6 +14,14 @@ class const OpenedDatabase({
   final EncryptedDbSession? encryptedSession,
 });
 
+/// Saving an encrypted database failed while closing it. [reopened] is its
+/// decrypted copy opened again, with every edit, for the caller to keep using.
+class const SaveOnCloseException(final Object error, final AppDatabase reopened)
+    implements Exception {
+  @override
+  String toString() => 'Could not save the encrypted database: $error';
+}
+
 /// Opens and closes database files without depending on dialogs or providers.
 /// Startup and database switching share migration and initialization behavior.
 class const DatabaseSessionLoader() {
@@ -57,14 +65,13 @@ class const DatabaseSessionLoader() {
           baseDbPath: path,
           tempDbPath: tempPath,
           password: password,
+          manager: manager,
         ),
       );
     } catch (_) {
       // Opening failed before any user edits or ownership transfer. The
       // encrypted source remains available; this private copy is disposable.
-      try {
-        await File(tempPath).parent.delete(recursive: true);
-      } catch (_) {}
+      await EncryptionManager.releaseTempCopy(tempPath);
       rethrow;
     }
   }
@@ -86,21 +93,27 @@ class const DatabaseSessionLoader() {
     }
   }
 
+  /// Closes [database], saving an encrypted one; throws
+  /// [SaveOnCloseException] when that save fails.
   Future<void> close(AppDatabase database, EncryptedDbSession? session) async {
     if (session == null) {
       await database.close();
     } else if (session.encryptionManager.isEncrypted) {
-      await session.closeAndPersist(database);
+      try {
+        await session.closeAndPersist(database);
+      } catch (error) {
+        throw SaveOnCloseException(
+          error,
+          await _initialize(session.tempDbPath),
+        );
+      }
     } else {
       // Encryption may have been disabled while this connection was open.
       try {
         await database.close();
       } finally {
-        try {
-          if (session.tempFile.existsSync()) await session.tempFile.delete();
-        } catch (_) {
-          // Closing must not fail because a stale temporary file is locked.
-        }
+        // Never throws: a locked leftover is deleted at the next launch.
+        await EncryptionManager.releaseTempCopy(session.tempDbPath);
       }
     }
   }

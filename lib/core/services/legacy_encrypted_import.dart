@@ -22,6 +22,7 @@ class const PreparedEncryptedDatabaseImport({
   required final List<String> cleanupPaths,
 }) {
   Future<void> dispose() async {
+    await EncryptionManager.releaseTempCopy(databasePath);
     for (final path in cleanupPaths.reversed) {
       try {
         final type = FileSystemEntity.typeSync(path, followLinks: false);

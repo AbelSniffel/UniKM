@@ -43,6 +43,7 @@ Future<void> _reloadDatabaseFromSettings(
 }) async {
   final callback = container.read(databaseSwitchCallbackProvider);
   if (callback == null) {
+    container.read(databaseSwitchingProvider.notifier).set(false);
     NotificationManager.instance.error(
       'Database reload is not available right now',
     );
@@ -70,6 +71,8 @@ Future<void> _finishRestore(
   String? password,
 }) async {
   if (!result.success) {
+    // A restore that failed after closing the database shows the error page.
+    container.read(databaseSwitchingProvider.notifier).set(false);
     NotificationManager.instance.error(
       result.error ?? 'Failed to restore backup',
     );
@@ -278,10 +281,8 @@ class _BackupDialogState extends ConsumerState<_BackupDialog>
             password: password,
             createBackupFirst: _createBackupFirst,
           );
-      if (result.success) {
-        if (!mounted) return;
-        Navigator.pop(context);
-      }
+      if (result.success && mounted) Navigator.pop(context);
+      // Even when the dialog was closed meanwhile.
       await _finishRestore(container, result, password: password);
     } finally {
       if (mounted) setState(() => _isRestoring = false);
@@ -556,8 +557,6 @@ Future<bool> showRestoreConfirmDialog(
         password: password,
         createBackupFirst: createBackupFirst,
       );
-  if (context.mounted) {
-    await _finishRestore(container, result, password: password);
-  }
+  await _finishRestore(container, result, password: password);
   return false;
 }

@@ -346,6 +346,10 @@ class _SingleEntryTabState extends ConsumerState<_SingleEntryTab> {
       if (result != null) {
         NotificationManager.instance.success('Game added: ${result.title}');
         _clearForm();
+      } else {
+        NotificationManager.instance.error(
+          ref.read(gamesProvider).editError ?? 'Failed to add the game',
+        );
       }
     } finally {
       if (mounted) setState(() => _isSubmitting = false);
@@ -698,10 +702,22 @@ class _BatchAddTabState extends ConsumerState<_BatchAddTab> {
                 ),
               )
               .toList();
+    // Lines whose key, title and platform are unchanged keep their Steam
+    // data; the rest lose it.
+    final kept = {
+      for (final game in games)
+        if (_parsedGames.any(
+          (old) =>
+              old.key == game.key &&
+              old.title == game.title &&
+              old.platform == game.platform,
+        ))
+          game.key,
+    };
     _update(() {
       _parsedGames = games;
-      _steamResults = {};
-      _steamErrors = {};
+      _steamResults.removeWhere((key, _) => !kept.contains(key));
+      _steamErrors.removeWhere((key, _) => !kept.contains(key));
     });
   }
 
@@ -726,13 +742,20 @@ class _BatchAddTabState extends ConsumerState<_BatchAddTab> {
         if (!_parsedGames.any(
           (entry) =>
               entry.key == game.key &&
+              entry.title == game.title &&
               entry.platform == GamePlatform.steam.displayName,
         )) {
           continue;
         }
         setState(() {
-          _steamResults[game.key] = result;
-          if (error != null) _steamErrors[game.key] = error;
+          if (error == null) {
+            _steamResults[game.key] = result;
+            _steamErrors.remove(game.key);
+          } else if (_steamResults[game.key] == null) {
+            // A failed retry keeps an earlier result.
+            _steamResults[game.key] = null;
+            _steamErrors[game.key] = error;
+          }
         });
       }
     } finally {
@@ -766,18 +789,43 @@ class _BatchAddTabState extends ConsumerState<_BatchAddTab> {
 
     try {
       int imported = 0;
-      int skipped = 0;
       final steamService = ref.read(steamServiceProvider);
       final db = ref.read(requireDatabaseProvider);
 
-      for (final game in _parsedGames) {
-        // Skip duplicates if user chose to skip
-        if (action == DuplicateAction.skip &&
-            duplicates.containsKey(game.key)) {
-          skipped++;
-          continue;
-        }
+      // Skip duplicates if user chose to skip
+      final toAdd = [
+        for (final game in _parsedGames)
+          if (action != DuplicateAction.skip ||
+              !duplicates.containsKey(game.key))
+            game,
+      ];
+      final skipped = _parsedGames.length - toAdd.length;
+      SteamSearchResult? steamFor(ParsedBatchEntry game) =>
+          game.platform == GamePlatform.steam.displayName
+          ? _steamResults[game.key]
+          : null;
+      // Every Steam tag the batch uses, made once rather than per game.
+      final steamTagIds = {
+        for (final tag in await SteamTagUtils.ensureSteamTags(
+          db: db,
+          tagNames: [for (final game in toAdd) ...?steamFor(game)?.tags],
+        ))
+          tag.name.toLowerCase(): tag.id,
+      };
 
+      for (final game in toAdd) {
+        // Fetched Steam data goes in with the game, in one write.
+        final steam = steamFor(game);
+        String? imagePath;
+        if (steam != null) {
+          try {
+            imagePath = await steamService.downloadImage(
+              steam.appId,
+              title: game.title,
+              imageUrl: steam.imageUrl,
+            );
+          } catch (_) {}
+        }
         final result = await ref
             .read(gamesProvider.notifier)
             .addGame(
@@ -788,51 +836,34 @@ class _BatchAddTabState extends ConsumerState<_BatchAddTab> {
               hasDeadline: game.deadline != null || _hasDeadline,
               deadlineDate:
                   game.deadline ?? (_hasDeadline ? _deadlineDate : null),
+              coverImage: imagePath ?? '',
+              steamAppId: steam?.appId ?? '',
+              developer: steam?.developer ?? '',
+              reviewScore: steam?.reviewScore ?? 0,
+              reviewCount: steam?.reviewCount ?? 0,
+              isDlc: steam?.isDlc ?? false,
+              tagIds: [
+                for (final name in steam?.tags ?? const <String>[])
+                  ?steamTagIds[name.trim().toLowerCase()],
+              ],
               persist: false,
             );
-        if (result != null) {
-          imported++;
-
-          // Apply fetched Steam data if available
-          final steamResult = _steamResults[game.key];
-          if (steamResult != null &&
-              game.platform == GamePlatform.steam.displayName) {
-            String? imagePath;
-            try {
-              imagePath = await steamService.downloadImage(
-                steamResult.appId,
-                title: game.title,
-                imageUrl: steamResult.imageUrl,
-              );
-            } catch (_) {}
-
-            final createdTags = await SteamTagUtils.ensureSteamTags(
-              db: db,
-              tagNames: steamResult.tags,
-            );
-            for (final tag in createdTags) {
-              await db.addTagToGame(result.id, tag.id);
-            }
-
-            final updated = result.copyWith(
-              steamAppId: steamResult.appId,
-              coverImage: imagePath ?? result.coverImage,
-              reviewScore: steamResult.reviewScore ?? result.reviewScore,
-              reviewCount: steamResult.reviewCount ?? result.reviewCount,
-              isDlc: steamResult.isDlc,
-              developer: steamResult.developer ?? result.developer,
-            );
-            await ref
-                .read(gamesProvider.notifier)
-                .updateGame(updated, persist: false);
-          }
-        }
+        if (result != null) imported++;
       }
 
       if (_steamResults.isNotEmpty) {
         await ref.read(tagsProvider.notifier).refresh();
       }
 
+      final failed = toAdd.length - imported;
+      if (failed > 0) {
+        // The pasted lines stay, so the failed ones can be saved again.
+        NotificationManager.instance.error(
+          ref.read(gamesProvider).editError ?? 'Failed to add $failed games',
+          title: 'Imported $imported of ${toAdd.length} games',
+        );
+        return;
+      }
       NotificationManager.instance.success(
         'Imported $imported games${skipped > 0 ? ' ($skipped skipped)' : ''}',
       );

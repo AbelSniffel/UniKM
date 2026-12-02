@@ -24,8 +24,11 @@ class EncryptedDbSession({
 
   /// Password used to decrypt/encrypt for this session (in-memory only).
   required final String password,
+
+  /// The manager that decrypted the file: saves reuse its derived key.
+  EncryptionManager? manager,
 }) {
-  this : encryptionManager = EncryptionManager(baseDbPath);
+  this : encryptionManager = manager ?? EncryptionManager(baseDbPath);
 
   final EncryptionManager encryptionManager;
 
@@ -37,9 +40,9 @@ class EncryptedDbSession({
   Future<void> _writeSnapshot() async {
     // Use a separate SQLite connection so WAL contents are included. VACUUM
     // INTO produces a consistent database even while the app connection is open.
-    final snapshotDirectory = await Directory.systemTemp.createTemp(
-      'UniKM_snapshot_',
-    );
+    // Inside the copy's own folder, so a crash mid-save leaves nothing that
+    // EncryptionManager.deleteAbandonedTempCopies does not also delete.
+    final snapshotDirectory = await tempFile.parent.createTemp('snapshot_');
     final snapshotPath = '${snapshotDirectory.path}/snapshot.db';
     final sourcePath = tempDbPath;
     try {
@@ -65,14 +68,22 @@ class EncryptedDbSession({
     return _saves.save();
   }
 
+  /// Closes [db] and saves it into the encrypted file. If the save fails the
+  /// decrypted copy, which holds every edit, is kept and saves stay allowed,
+  /// so the caller can open it again and retry.
   Future<void> closeAndPersist(AppDatabase db) async {
     _closing = true;
-    // Drain all accepted saves before closing the SQLite connection. Never
-    // remove the plaintext recovery file when encryption or replacement fails.
-    await _saves.flush();
+    // Let accepted saves finish; the final snapshot covers any that failed.
+    await _saves.flush().catchError((Object _) {});
     await db.close();
-    // Always capture a final snapshot: legacy writers do not all mark revisions.
-    await _saves.save();
+    try {
+      // Always capture a final snapshot: legacy writers do not all mark
+      // revisions.
+      await _saves.save();
+    } catch (_) {
+      _closing = false;
+      rethrow;
+    }
     if (encryptionManager.isEncrypted) {
       await encryptionManager.deletePlaintextDatabaseFile(
         throwOnFailure: false,
@@ -82,17 +93,6 @@ class EncryptedDbSession({
   }
 
   /// Clean up temp files (call only after database is closed)
-  Future<void> _cleanupTempFiles() async {
-    try {
-      final file = File(tempDbPath);
-      if (await file.exists()) await file.delete();
-      // Also try to delete the temp directory
-      final dir = file.parent;
-      if (await dir.exists() && dir.path.contains('UniKM_db_')) {
-        await dir.delete();
-      }
-    } catch (e) {
-      // Best effort cleanup - ignore errors
-    }
-  }
+  Future<void> _cleanupTempFiles() =>
+      EncryptionManager.releaseTempCopy(tempDbPath);
 }
