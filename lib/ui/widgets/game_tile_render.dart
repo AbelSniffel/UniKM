@@ -301,6 +301,12 @@ class RenderGameTile({
   AnimationController? _selection;
   CurvedAnimation? _selectionCurve;
 
+  /// The selection eased evenly over its whole duration, for the fills and
+  /// insets that fade with it: its own curve overshoots and would reach the
+  /// selected colours almost at once.
+  double get _selectedEven =>
+      Curves.easeInOut.transform(_selection?.value ?? 0);
+
   void _selectTo(bool selected, {bool animate = true}) {
     if (_selection == null && !selected) return;
     final selection = _selection ??= _controller(kMediumAnimation);
@@ -317,8 +323,9 @@ class RenderGameTile({
   }
 
   /// The slim row's fill, eased as an [AnimatedContainer] eases it: a faint
-  /// wash of the text colour at rest, a stronger one hovered, and a light
-  /// accent wash selected, which [_paintSlim] presses in.
+  /// wash of the text colour at rest and a stronger one hovered. Over it
+  /// [_paintSlim] lays the theme's colours, lightly hovered and more
+  /// strongly selected, and presses a selected row in.
   AnimationController? _tintController;
   CurvedAnimation? _tintCurve;
   Color? _tintFrom, _tintTo;
@@ -328,26 +335,44 @@ class RenderGameTile({
 
   Color? _tintFor(GameTileData d) => d.design != GameTileDesign.slim
       ? null
-      : d.selected
-      ? d.theme.accent.withValues(
-          alpha: d.hovered ? _slimSelectedHoverAlpha : _slimSelectedAlpha,
-        )
       : d.theme.textPrimary.withValues(
-          alpha: d.hovered ? _slimHoverAlpha : _slimIdleAlpha,
+          alpha: d.theme.isDark
+              ? (d.hovered ? _slimHoverAlpha : _slimIdleAlpha)
+              // On a light theme the text colour's black greys the theme
+              // wash: a hovered row takes less of it, a selected one none.
+              : d.selected
+              ? 0
+              : (d.hovered ? _slimLightHoverAlpha : _slimIdleAlpha),
         );
 
-  /// The slim row's fills: the text colour's at rest and hovered, the
-  /// accent's selected, and its hover outline's width.
+  /// The slim row's fills: the text colour's at rest and hovered (less on
+  /// a light theme), and its hover outline's width.
   static const _slimIdleAlpha = 0.05;
   static const _slimHoverAlpha = 0.14;
-  static const _slimSelectedAlpha = 0.26;
-  static const _slimSelectedHoverAlpha = 0.34;
+  static const _slimLightHoverAlpha = 0.08;
   static const _slimOutlineWidth = 1.5;
 
-  /// How deep a selected card is pressed in, of the tag
-  /// chips' lighting at full strength (theirs is
-  /// [SettingsCardInset.defaultDepthStrength]).
-  static const _selectedDepthStrength = 1.0;
+  /// How strongly a slim row is washed in the theme's colours: hovered,
+  /// selected, and both.
+  static const _slimThemeHoverAlpha = 0.12;
+  static const _slimThemeSelectedAlpha = 0.26;
+  static const _slimThemeSelectedHoverAlpha = 0.34;
+
+  /// The theme wash's strength at [hover] and [selected], each 0 to 1.
+  static double _slimThemeAlpha(double hover, double selected) =>
+      _slimThemeHoverAlpha * hover +
+      _slimThemeSelectedAlpha * selected +
+      (_slimThemeSelectedHoverAlpha -
+              _slimThemeSelectedAlpha -
+              _slimThemeHoverAlpha) *
+          hover *
+          selected;
+
+  /// How deep a selected card is pressed in, of the tag chips' lighting at
+  /// full strength (theirs is [SettingsCardInset.defaultDepthStrength]): a
+  /// grid card's cover needs it all, the list and slim rows less.
+  double get _selectedDepthStrength =>
+      _data.design == GameTileDesign.grid ? 1.0 : 0.7;
 
   /// The tag chips' inset at [depth] over the card at [offset], with
   /// [radius]: drawn from the image the chips share, faded in by [depth].
@@ -371,9 +396,6 @@ class RenderGameTile({
     inset.paint(canvas, size);
     canvas.restore();
   }
-
-  /// A hovered slim row's outline: the text colour at this opacity.
-  static const _slimHoverOutlineAlpha = 0.45;
 
   void _tintTowards(Color? tint) {
     if (tint == _tintTo) return;
@@ -1021,16 +1043,18 @@ class RenderGameTile({
       game.platformEnum,
       minHeight: kBadgeHeight,
     );
+    // The rating and platform lead, so when they show only on hover
+    // the chips that always show stay where they are.
     final base = [
-      if (d.showNew) _newChip(height: kBadgeHeight),
-      if (d.showDeadline && game.hasDeadline) _deadlineChip(iconOnly: true),
-      if (game.isDlc) _dlcChip(height: kBadgeHeight),
       if (d.showRatings && game.reviewCount > 0)
         _ratingChip(
           padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
           minHeight: kBadgeHeight,
         ),
       if (d.showPlatform) _platformChip(kBadgeHeight),
+      if (d.showNew) _newChip(height: kBadgeHeight),
+      if (d.showDeadline && game.hasDeadline) _deadlineChip(iconOnly: true),
+      if (game.isDlc) _dlcChip(height: kBadgeHeight),
     ];
     _fetchIconPainters = {
       for (final icon in _fetchIcons)
@@ -1114,8 +1138,14 @@ class RenderGameTile({
     // under its fill. A used game's light tint is left out, so rows
     // in the same state never differ by it.
     final laidOut = titleIn(d.theme.textPrimary);
+    // The theme wash under the title is its secondary end.
     final readable = contrastColor(
-      Color.alphaBlend(_tintFor(d) ?? Colors.transparent, d.theme.background),
+      Color.alphaBlend(
+        d.theme.secondary.withValues(
+          alpha: _slimThemeAlpha(d.hovered ? 1 : 0, d.selected ? 1 : 0),
+        ),
+        Color.alphaBlend(_tintFor(d) ?? Colors.transparent, d.theme.background),
+      ),
     );
     final title = _title = readable == d.theme.textPrimary
         ? laidOut
@@ -1166,9 +1196,7 @@ class RenderGameTile({
     final theme = d.theme;
     final idle = theme.listCardDefaultGradient;
     final h = hover ?? _hoverValue;
-    // Evenly over the selection's whole duration: its own curve overshoots
-    // and would reach the selected colours almost at once.
-    final s = selected ?? Curves.easeInOut.transform(_selection?.value ?? 0);
+    final s = selected ?? _selectedEven;
     Color at(int i) => Color.lerp(
       Color.lerp(idle[i], theme.listCardHoverGradient[i], h),
       theme.listCardSelectedGradient[i],
@@ -1666,9 +1694,11 @@ class RenderGameTile({
         : Rect.fromLTWH(inner.left, inner.top, imageWidth, inner.height);
   }
 
-  /// The selection overlay: a tint, pressed in as a selected slim row is,
-  /// with a check in the middle, and [framed] in the accent over the inset
-  /// (a grid card's cover would otherwise hide which one is selected).
+  /// The selection overlay: a grid card tinted and pressed in with the
+  /// selection's own curve, a list card pressed in evenly with its cover's
+  /// wash and gradient, as a slim row is; then a check in the middle, and
+  /// [framed] in the accent over the inset (a grid card's cover would
+  /// otherwise hide which one is selected).
   void _paintSelection(
     PaintingContext context,
     Rect rect, {
@@ -1680,8 +1710,13 @@ class RenderGameTile({
     final theme = _data.theme;
     final canvas = context.canvas;
     final overlay = theme.selectionOverlayDecoration(t);
-    _paintDecoration(canvas, rect, overlay);
-    _paintInset(canvas, rect.topLeft, t, overlay.borderRadius! as BorderRadius);
+    final radius = overlay.borderRadius! as BorderRadius;
+    if (imageWidth == null) {
+      _paintDecoration(canvas, rect, overlay);
+      _paintInset(canvas, rect.topLeft, t, radius);
+    } else {
+      _paintInset(canvas, rect.topLeft, _selectedEven, radius);
+    }
     if (framed) {
       _paintDecoration(
         canvas,
@@ -1817,6 +1852,18 @@ class RenderGameTile({
             .toRRect(cover),
       );
     _paintCover(canvas, cover);
+    // Selected, the cover takes the secondary end of the gradient beside
+    // it, as a selected slim row's start does, under its chips.
+    final washed = _selectedEven;
+    if (washed > 0) {
+      canvas.drawRect(
+        cover,
+        Paint()
+          ..color = theme.secondary.withValues(
+            alpha: _slimThemeSelectedAlpha * washed,
+          ),
+      );
+    }
     canvas.restore();
     if (d.game.isUsed) {
       canvas
@@ -1884,13 +1931,20 @@ class RenderGameTile({
       );
       canvas.restore();
     }
+    // Hovered or selected, the row is washed in its outline's colours,
+    // fading evenly with the selection.
+    final selected = _selectedEven;
+    final wash = _slimThemeAlpha(_hoverValue, selected);
+    if (wash > 0) {
+      canvas.drawRRect(shape, Paint()..shader = _themeGradient(rect, wash));
+    }
     // A selected row is pressed in as a toggled tag chip is, its inset
     // drawn from the image the chips share and fading in and out evenly
     // with the selection. A hovered row, selected or not, is outlined in
-    // the text colour.
-    final pressed = Curves.easeInOut.transform(_selection?.value ?? 0);
-    if (pressed > 0) {
-      _paintInset(canvas, offset, pressed, BorderRadius.all(shape.tlRadius));
+    // the theme's secondary running into its accent, as a list card's
+    // gradient runs.
+    if (selected > 0) {
+      _paintInset(canvas, offset, selected, BorderRadius.all(shape.tlRadius));
     }
     if (_hoverValue > 0) {
       canvas.drawRRect(
@@ -1898,9 +1952,7 @@ class RenderGameTile({
         Paint()
           ..style = PaintingStyle.stroke
           ..strokeWidth = _slimOutlineWidth
-          ..color = theme.textPrimary.withValues(
-            alpha: _slimHoverOutlineAlpha * _hoverValue,
-          ),
+          ..shader = _themeGradient(rect, _hoverValue),
       );
     }
     for (final fade in _fades) {
@@ -1940,6 +1992,14 @@ class RenderGameTile({
       context.canvas.restore();
     }
   }
+
+  /// The theme's secondary running into its accent across [rect], as a
+  /// list card's gradient does, at [alpha].
+  ui.Gradient _themeGradient(Rect rect, double alpha) =>
+      ui.Gradient.linear(rect.centerLeft, rect.centerRight, [
+        _data.theme.secondary.withValues(alpha: alpha),
+        _data.theme.accent.withValues(alpha: alpha),
+      ]);
 
   /// Each of [_fetchIcons] scaled and faded about its box's centre.
   void _paintFetchIcons(PaintingContext context, Offset offset) {
