@@ -1008,12 +1008,6 @@ class AppDatabase extends _$AppDatabase {
     });
   }
 
-  /// Add a tag to a game
-  Future<void> addTagToGame(int gameId, int tagId) => into(gameTags).insert(
-    GameTagsCompanion.insert(gameId: gameId, tagId: tagId),
-    mode: InsertMode.insertOrIgnore,
-  );
-
   /// Set tags for a game (replaces existing tags)
   Future<void> setTagsForGame(
     int gameId,

@@ -397,9 +397,6 @@ class GamesNotifier extends Notifier<GamesState> {
     persist: persist,
   );
 
-  /// Delete a single game
-  Future<bool> deleteGame(int id) => deleteGames([id]);
-
   /// Delete games
   Future<bool> deleteGames(List<int> ids) async => _mutate((db) async {
     await db.transaction(() async {
