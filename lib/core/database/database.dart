@@ -675,8 +675,8 @@ class AppDatabase extends _$AppDatabase {
   }
 
   /// When a sync with [peerId] last succeeded on this device, sending or
-  /// receiving: what "Last sync" shows. Kept apart from the checkpoint,
-  /// whose time judges competing edits.
+  /// receiving: what "Last sync" shows. The checkpoint's time is only the
+  /// fallback for syncs from before this was recorded.
   Future<DateTime?> getPeerLastSessionAt(String peerId) async {
     final rows = await customSelect(
       'SELECT value FROM $_syncMetadataTable WHERE key = ?',

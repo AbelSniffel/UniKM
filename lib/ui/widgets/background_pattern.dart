@@ -293,7 +293,9 @@ class _RenderPanelPatternSurface(
   @override
   bool hitTestSelf(Offset position) => true;
 
-  /// This surface's bounds in window coordinates.
+  /// This surface's bounds in window coordinates. They are not finite while
+  /// it has no place in the window, like a tab kept alive off screen, whose
+  /// transform is zero.
   Rect get _area => _window == null
       ? Offset.zero & size
       : MatrixUtils.transformRect(getTransformTo(_window), Offset.zero & size);
@@ -359,7 +361,8 @@ class _RenderPanelPatternSurface(
     var animating = false;
     for (final surface in _surfaces) {
       if (surface._recording == null || !surface.hasSize) continue;
-      if (!surface._covers(surface._area)) surface.markNeedsPaint();
+      final area = surface._area;
+      if (area.isFinite && !surface._covers(area)) surface.markNeedsPaint();
       animating |= surface._animating;
     }
     if (animating && _ticker == null) {
@@ -454,7 +457,12 @@ class _RenderPanelPatternSurface(
       context.canvas.drawRect(offset & size, Paint()..color = color);
     }
     if (_pattern.isVisible) {
-      final area = _area;
+      // Off screen, it keeps what it recorded (or records as if at the
+      // window's corner) until it shows and the check above finds its place.
+      final placed = _area;
+      final area = placed.isFinite
+          ? placed
+          : _recordedArea?.deflate(_margin) ?? Offset.zero & size;
       if (!_covers(area)) _record(area);
       _clip.layer = context.pushClipRect(true, offset, Offset.zero & size, (
         context,

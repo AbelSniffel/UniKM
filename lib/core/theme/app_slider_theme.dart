@@ -176,7 +176,7 @@ class const AppSliderValueIndicatorShape({required final double cornerRadius})
     final inset = radius + _pointer;
     final pointerX = rect.width <= inset * 2
         ? rect.center.dx
-        : 0.0.clamp(rect.left + inset, rect.right - inset).toDouble();
+        : 0.0.clamp(rect.left + inset, rect.right - inset);
     final paint = Paint()..color = sliderTheme.valueIndicatorColor!;
     final canvas = context.canvas
       ..save()

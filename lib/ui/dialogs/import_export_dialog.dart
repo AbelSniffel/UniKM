@@ -99,16 +99,16 @@ const _importModeOptions = <_DialogOption>[
     subtitle: 'Add new games, skip duplicates',
   ),
   (
-    value: 'replace',
-    icon: Icons.delete_sweep_outlined,
-    title: 'Replace',
-    subtitle: 'Clear existing data and import',
-  ),
-  (
     value: 'update',
     icon: Icons.sync,
     title: 'Update',
     subtitle: 'Add new and update existing',
+  ),
+  (
+    value: 'replace',
+    icon: Icons.delete_sweep_outlined,
+    title: 'Replace',
+    subtitle: 'Clear existing data and import',
   ),
 ];
 

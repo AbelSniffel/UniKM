@@ -52,6 +52,10 @@ final currentNavProvider = sessionValueProvider(NavItem.home);
 /// Whether the update dialog is shown; setting it opens the dialog.
 final updateDialogOpenProvider = sessionValueProvider(false);
 
+/// Whether gradient bars animate: the navigation bar's and the effect
+/// cards'. The animation speed menu pauses them until the app closes.
+final gradientAnimationPlayingProvider = sessionValueProvider(true);
+
 // =============================================================================
 // PAGE NAVIGATION
 // =============================================================================

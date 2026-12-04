@@ -402,7 +402,7 @@ class const _LibrarySyncButton({required final AppThemeData theme})
       isEnabled: true,
       isHorizontal: true,
       onTap: () => showDeviceSyncDialog(context),
-      tooltipMessage: 'Device Sync',
+      tooltipMessage: 'Devices',
       iconBuilder: (context, _, size) =>
           Icon(icon, color: color ?? theme.textSecondary, size: size),
     );

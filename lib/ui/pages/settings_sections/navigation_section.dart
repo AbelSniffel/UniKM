@@ -8,16 +8,14 @@ import '../../../core/constants/app_constants.dart';
 import '../../../core/settings/settings_model.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../providers/app_providers.dart';
-import '../../../shared/state/session_value.dart';
 import '../../widgets/animated_gradient_bar.dart';
 import '../../widgets/animated_popover.dart';
 import '../../widgets/gradient_speed_icon.dart';
+import '../../widgets/horizontal_fold.dart';
 import '../../widgets/preview_card.dart';
 import '../../widgets/section_groupbox.dart';
 import 'settings_common.dart';
 import 'settings_control_cards.dart';
-
-final gradientPreviewPlayingProvider = sessionValueProvider(true);
 
 class const NavigationSection({
   super.key,
@@ -36,6 +34,10 @@ class const NavigationSection({
   static const SettingTextSpec gradientSwapSpec = SettingTextSpec(
     label: 'Swap primary & accent colors',
     description: 'Alternative look for the gradient bar',
+  );
+  static const SettingTextSpec curvedStripesSpec = SettingTextSpec(
+    label: 'Curved stripes',
+    description: 'Curves the Stripes animation into a spiral',
   );
   static const SettingsSearchGroup navigationSearchGroup = SettingsSearchGroup(
     title: 'Navigation Bar',
@@ -57,9 +59,11 @@ class const NavigationSection({
 
   static SettingsSearchGroup get gradientSearchGroup => SettingsSearchGroup(
     title: 'Gradient Bar Animation',
-    settings: [gradientSwapSpec],
+    settings: [gradientSwapSpec, curvedStripesSpec],
     extraTexts: [
       ...GradientAnimation.values.map((effect) => effect.displayName),
+      'Spiral',
+      'Straight stripes',
       'Animation speed',
       'Slow',
       'Default',
@@ -210,7 +214,8 @@ class const _GradientAnimationSection({
     );
     final settingsNotifier = ref.read(settingsProvider.notifier);
     final swapGradientColors = ref.watch(swapGradientColorsProvider);
-    final previewAnimationsPlaying = ref.watch(gradientPreviewPlayingProvider);
+    final curvedStripes = ref.watch(curvedPoleStripesProvider);
+    final playing = ref.watch(gradientAnimationPlayingProvider);
     final speed = ref.watch(gradientAnimationSpeedProvider);
 
     return SectionGroupBox(
@@ -222,7 +227,6 @@ class const _GradientAnimationSection({
       alternateBackground: isAlternate,
       trailing: Row(
         mainAxisSize: MainAxisSize.min,
-        spacing: kElementHSpacing,
         children: [
           IconButton(
             tooltip: 'Swap primary and accent colors',
@@ -235,6 +239,7 @@ class const _GradientAnimationSection({
               trailing: swapGradientColors ? theme.accent : theme.secondary,
             ),
           ),
+          const SizedBox(width: kElementHSpacing),
           SliderPopoverButton(
             title: 'Animation speed',
             value:
@@ -242,17 +247,15 @@ class const _GradientAnimationSection({
             icon: GradientSpeedIcon(
               speed: speed,
               color: theme.accent,
-              paused: !previewAnimationsPlaying,
+              paused: !playing,
             ),
             action: IconButton(
-              tooltip: previewAnimationsPlaying
-                  ? 'Pause preview animations'
-                  : 'Play preview animations',
+              tooltip: playing ? 'Pause animations' : 'Play animations',
               onPressed: () => ref
-                  .read(gradientPreviewPlayingProvider.notifier)
-                  .set(!previewAnimationsPlaying),
+                  .read(gradientAnimationPlayingProvider.notifier)
+                  .set(!playing),
               icon: Icon(
-                previewAnimationsPlaying
+                playing
                     ? Icons.pause_circle_rounded
                     : Icons.play_circle_rounded,
                 color: theme.accent,
@@ -275,6 +278,30 @@ class const _GradientAnimationSection({
               ),
             ),
           ),
+          // Unfolds while the Barber Pole is chosen, folds away otherwise.
+          HorizontalFold(
+            key: const ValueKey('pole-stripes-button'),
+            child: currentAnimation != GradientAnimation.barberPole
+                ? null
+                : Padding(
+                    padding: const EdgeInsetsDirectional.only(
+                      start: kElementHSpacing,
+                    ),
+                    child: IconButton(
+                      tooltip: curvedStripes
+                          ? 'Straighten the stripes'
+                          : 'Curve the stripes',
+                      onPressed: () => settingsNotifier.set(
+                        SettingsKeys.curvedPoleStripes,
+                        !curvedStripes,
+                      ),
+                      icon: PoleStripesIcon(
+                        curved: curvedStripes,
+                        color: theme.accent,
+                      ),
+                    ),
+                  ),
+          ),
         ],
       ),
       child: Column(
@@ -287,7 +314,6 @@ class const _GradientAnimationSection({
                   key: ValueKey(effect),
                   effect: effect,
                   isSelected: effect == currentAnimation,
-                  isPlaying: previewAnimationsPlaying,
                   onTap: () => settingsNotifier.set(
                     SettingsKeys.gradientAnimation,
                     effect,
@@ -299,6 +325,50 @@ class const _GradientAnimationSection({
       ),
     );
   }
+}
+
+/// Three Barber Pole stripes, as the bar draws them: [curved] into a
+/// spiral's S, or straight.
+class const PoleStripesIcon({
+  super.key,
+  required final bool curved,
+  required final Color color,
+}) extends StatelessWidget {
+  @override
+  Widget build(BuildContext context) => CustomPaint(
+    size: const Size.square(26),
+    painter: _PoleStripesPainter(curved: curved, color: color),
+  );
+}
+
+class const _PoleStripesPainter({
+  required final bool curved,
+  required final Color color,
+}) extends CustomPainter {
+  @override
+  void paint(Canvas canvas, Size size) {
+    canvas.scale(size.width / 24, size.height / 24);
+    final paint = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 2.6
+      ..strokeCap = StrokeCap.round;
+    // Leaning as the bar's do: down to the right.
+    for (final start in [2.0, 9.0, 16.0]) {
+      final path = Path()..moveTo(start, 4);
+      if (curved) {
+        // Level at the bar's edges and steep across its middle.
+        path.cubicTo(start + 4, 4, start + 2, 20, start + 6, 20);
+      } else {
+        path.lineTo(start + 6, 20);
+      }
+      canvas.drawPath(path, paint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(_PoleStripesPainter old) =>
+      old.curved != curved || old.color != color;
 }
 
 /// The swap icon in the gradient's colours: its top arrow in the colour the

@@ -270,12 +270,12 @@ class _DeviceSyncDialogState extends ConsumerState<_DeviceSyncDialog> {
 
     return ThemedAlertDialog(
       maxWidth: 680,
-      title: DialogHeader(icon: Icons.lan, title: 'Device Sync'),
+      title: DialogHeader(icon: Icons.devices, title: 'Devices'),
       titleActions: [
         Tooltip(
-          message: 'Enable Local Device Sync',
+          message: 'Device Sync',
           child: Semantics(
-            label: 'Enable Local Device Sync',
+            label: 'Device Sync',
             child: AppToggleSwitch(
               value: syncAsync.asData?.value.enabled ?? false,
               onChanged: syncAsync.asData == null ? null : notifier.setEnabled,

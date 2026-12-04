@@ -7,12 +7,11 @@ import 'dart:convert';
 const supportedDeviceSyncProtocol = 4;
 
 // ---------------------------------------------------------------------------
-// Sync snapshot — UI state for the device sync dialog and notifier.
+// Sync snapshot — UI state for the Devices dialog and notifier.
 // ---------------------------------------------------------------------------
 
 class const DeviceSyncSnapshot({
   required final bool enabled,
-  required final bool autoOnStartup,
   required final String deviceId,
   required final DeviceSyncStatus status,
   required final List<TrustedSyncPeer> trustedPeers,
@@ -33,7 +32,6 @@ class const DeviceSyncSnapshot({
 }) {
   DeviceSyncSnapshot copyWith({
     bool? enabled,
-    bool? autoOnStartup,
     String? deviceId,
     DeviceSyncStatus? status,
     List<TrustedSyncPeer>? trustedPeers,
@@ -49,7 +47,6 @@ class const DeviceSyncSnapshot({
     bool clearActiveSyncPeerId = false,
   }) => DeviceSyncSnapshot(
     enabled: enabled ?? this.enabled,
-    autoOnStartup: autoOnStartup ?? this.autoOnStartup,
     deviceId: deviceId ?? this.deviceId,
     status: status ?? this.status,
     trustedPeers: trustedPeers ?? this.trustedPeers,

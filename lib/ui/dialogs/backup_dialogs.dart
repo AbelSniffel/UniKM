@@ -37,6 +37,31 @@ Future<void> showBackupDialog(BuildContext context, {int initialTab = 0}) =>
       builder: (context) => _BackupDialog(initialTab: initialTab),
     );
 
+/// Creates a manual backup and reports how it went, for the Backup Manager's
+/// Create Backup button and the menus that offer it: one toast, which says
+/// the backup is being made and then how it went. Returns whether it worked.
+Future<bool> createManualBackup(WidgetRef ref) async {
+  final service = ref.read(backupServiceProvider);
+  final task = NotificationManager.instance.showHandle(
+    message: 'Creating backup…',
+    persistent: true,
+    dedupe: false,
+    dismissible: false,
+  );
+  try {
+    final result = await service.createBackup(kind: BackupKind.manual);
+    if (result.success) {
+      task.completeSuccess('Backup created: ${result.backupInfo?.displayName}');
+    } else {
+      task.completeError(result.error ?? 'Failed to create backup');
+    }
+    return result.success;
+  } catch (e) {
+    task.completeError('Failed to create backup: $e');
+    return false;
+  }
+}
+
 Future<void> _reloadDatabaseFromSettings(
   ProviderContainer container, {
   String? password,
@@ -139,19 +164,7 @@ class _BackupDialogState extends ConsumerState<_BackupDialog>
   Future<void> _createBackup() async {
     setState(() => _isCreatingBackup = true);
     try {
-      final result = await ref
-          .read(backupServiceProvider)
-          .createBackup(kind: BackupKind.manual);
-      if (result.success) {
-        NotificationManager.instance.success(
-          'Backup created: ${result.backupInfo?.displayName}',
-        );
-        await _loadBackups();
-      } else {
-        NotificationManager.instance.error(
-          result.error ?? 'Failed to create backup',
-        );
-      }
+      if (await createManualBackup(ref) && mounted) await _loadBackups();
     } finally {
       if (mounted) setState(() => _isCreatingBackup = false);
     }

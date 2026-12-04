@@ -231,9 +231,7 @@ class _TagListState extends State<TagList> with SingleTickerProviderStateMixin {
           if (scrolls) {
             rows = _layoutRows(context, tags, width - _scrollbarGutter);
           }
-          final height = contentHeight()
-              .clamp(constraints.minHeight, limit())
-              .toDouble();
+          final height = contentHeight().clamp(constraints.minHeight, limit());
           // The placeholder shown while resizing keeps the height on screen,
           // not the whole list's, so a capped list does not jump open.
           _lastKnownHeight = height;

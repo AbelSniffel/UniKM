@@ -118,7 +118,7 @@ Provider<T> _clampedSetting<T extends num>(String key, T min, T max) =>
 /// Developer-only identity display; the sync identity itself is always retained.
 final showSyncDeviceIdProvider = _setting<bool>(SettingsKeys.showSyncDeviceId);
 
-/// Developer-only status line under the Device Sync dialog's devices.
+/// Developer-only status line under the Devices dialog's devices.
 final showSyncStatusProvider = _setting<bool>(SettingsKeys.showSyncStatus);
 
 /// Frame Rate choice: 'auto' or a refresh rate in Hz.
@@ -266,6 +266,11 @@ final gradientAnimationSpeedProvider = _setting<GradientAnimationSpeed>(
 
 final swapGradientColorsProvider = _setting<bool>(
   SettingsKeys.swapGradientColors,
+);
+
+/// Whether the Barber Pole's stripes curve, as in a spiral, or run straight.
+final curvedPoleStripesProvider = _setting<bool>(
+  SettingsKeys.curvedPoleStripes,
 );
 
 /// The games whose NEW chip was seen, by [viewedNewGameKey].

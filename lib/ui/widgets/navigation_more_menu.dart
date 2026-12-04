@@ -1,4 +1,5 @@
-/// The navigation panel's More menu: the library view and Updates.
+/// The navigation panel's More menu: the library view, Create backup and
+/// Updates.
 library;
 
 import 'package:material_ui/material_ui.dart';
@@ -9,6 +10,7 @@ import '../../core/services/platform_file_actions.dart';
 import '../../core/settings/settings_model.dart';
 import '../../core/theme/app_theme.dart';
 import '../../providers/app_providers.dart';
+import '../dialogs/backup_dialogs.dart' show createManualBackup;
 import 'app_progress_indicator.dart';
 import 'popup_menu_helpers.dart';
 
@@ -95,6 +97,14 @@ class _NavigationMoreMenuButtonState
             child: Text('${mode.displayName} list view'),
           ),
         appMenuDivider(theme),
+        appMenuItem(
+          theme,
+          leading: const Icon(Icons.backup, size: 18),
+          onPressed: ref.watch(databaseSwitchingProvider)
+              ? null
+              : () => createManualBackup(ref),
+          child: const Text('Create backup'),
+        ),
         appMenuItem(
           theme,
           leading: const _UpdateIcon(),

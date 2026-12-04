@@ -287,7 +287,7 @@ List<DialogGalleryEntry> buildDialogGalleryCatalog() => [
       ),
     ),
   ),
-  DialogGalleryEntry('device-sync', 'Device sync', showDeviceSyncDialog),
+  DialogGalleryEntry('device-sync', 'Devices', showDeviceSyncDialog),
   DialogGalleryEntry(
     'sync-direction',
     'Sync direction',
@@ -523,7 +523,6 @@ class _GallerySync extends DeviceSyncNotifier {
   @override
   Future<DeviceSyncSnapshot> build() async => DeviceSyncSnapshot(
     enabled: true,
-    autoOnStartup: false,
     deviceId: 'preview-desktop',
     status: DeviceSyncStatus.idle,
     trustedPeers: [galleryPeer.toTrustedPeer()],

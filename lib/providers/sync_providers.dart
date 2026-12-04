@@ -56,10 +56,18 @@ final syncPeerLastSyncProvider = FutureProvider.autoDispose
 
 class DeviceSyncNotifier extends AsyncNotifier<DeviceSyncSnapshot> {
   /// A slow safety-net check complements direct change and availability
-  /// signals; discovery runs only while the Device Sync dialog is open.
+  /// signals; discovery runs only while the Devices dialog is open.
   Timer? _backgroundTimer;
   Timer? _discoveryTimer;
   final Map<String, DateTime> _lastRediscovery = {};
+
+  /// Checks the paired devices shown online, see [_checkPresence].
+  Timer? _presenceTimer;
+
+  /// Checks in a row each paired device has not answered; one shown online
+  /// is shown offline at [_missesForOffline], so a lost packet doesn't.
+  final Map<String, int> _missedChecks = {};
+  static const _missesForOffline = 2;
   Timer? _queueTimer;
   final PeerSyncQueue _syncQueue = PeerSyncQueue();
 
@@ -78,6 +86,8 @@ class DeviceSyncNotifier extends AsyncNotifier<DeviceSyncSnapshot> {
   void _stopTimers() {
     _backgroundTimer?.cancel();
     _backgroundTimer = null;
+    _presenceTimer?.cancel();
+    _presenceTimer = null;
     _queueTimer?.cancel();
     _queueTimer = null;
   }
@@ -100,6 +110,10 @@ class DeviceSyncNotifier extends AsyncNotifier<DeviceSyncSnapshot> {
   bool _manualSyncInFlight = false;
   bool _discoverInFlight = false;
   static const Duration _recoveryInterval = Duration(minutes: 5);
+
+  /// How often each paired device shown online is checked, both ways, so
+  /// one that left without saying so is shown offline within about this.
+  static const Duration _presenceInterval = Duration(minutes: 1);
   static const Duration _discoveryInterval = Duration(seconds: 5);
 
   String? _windowsFirewallGuidance(WindowsFirewallCheckResult? result) {
@@ -209,6 +223,7 @@ class DeviceSyncNotifier extends AsyncNotifier<DeviceSyncSnapshot> {
         _ensureBackgroundTimer(state.value ?? current);
         _markPeerDirty(peer.id, immediate: true, resetBackoff: true);
       case PeerRemovedEvent(:final peerId):
+        _missedChecks.remove(peerId);
         final updated = current.trustedPeers
             .where((p) => p.id != peerId)
             .toList();
@@ -226,6 +241,7 @@ class DeviceSyncNotifier extends AsyncNotifier<DeviceSyncSnapshot> {
         _ensureBackgroundTimer(state.value ?? current);
       case PeerOfflineEvent(:final peerId)
           when current.discoveredPeers.any((peer) => peer.id == peerId):
+        _missedChecks.remove(peerId);
         emit(
           current.copyWith(
             discoveredPeers: current.discoveredPeers
@@ -314,6 +330,7 @@ class DeviceSyncNotifier extends AsyncNotifier<DeviceSyncSnapshot> {
 
   Future<void> setEnabled(bool value) async {
     await _service.setEnabled(value);
+    if (!value) _missedChecks.clear();
     final current = state.value;
     if (current != null) {
       final next = value
@@ -384,14 +401,6 @@ class DeviceSyncNotifier extends AsyncNotifier<DeviceSyncSnapshot> {
     return cleared;
   }
 
-  Future<void> setAutoOnStartup(bool value) async {
-    await _service.setAutoOnStartup(value);
-    final current = state.value;
-    if (current != null) {
-      state = AsyncData(current.copyWith(autoOnStartup: value));
-    }
-  }
-
   void _watchDatabase(AppDatabase? database) {
     if (identical(database, _watchedDatabase)) return;
     _databaseChangesSub?.cancel();
@@ -451,10 +460,16 @@ class DeviceSyncNotifier extends AsyncNotifier<DeviceSyncSnapshot> {
     if (snapshot.trustedPeers.isEmpty) {
       _backgroundTimer?.cancel();
       _backgroundTimer = null;
+      _presenceTimer?.cancel();
+      _presenceTimer = null;
     } else {
       _backgroundTimer ??= Timer.periodic(
         _recoveryInterval,
         (_) => _runSafetyNet(),
+      );
+      _presenceTimer ??= Timer.periodic(
+        _presenceInterval,
+        (_) => _checkPresence(),
       );
     }
     _scheduleQueuedSync();
@@ -521,7 +536,25 @@ class DeviceSyncNotifier extends AsyncNotifier<DeviceSyncSnapshot> {
     }
   }
 
-  /// Scans for devices while the Device Sync dialog is open. Devices with
+  /// Checks every paired device shown online, through the queue like any
+  /// other check: one that left without saying so (Wi-Fi lost, app killed)
+  /// stops answering and is shown offline. Both devices of a pair check, as
+  /// each shows the other. A device on an older protocol is not checked.
+  void _checkPresence() {
+    final current = state.value;
+    if (current == null || !_foreground || !current.enabled) return;
+    for (final peer in current.discoveredPeers) {
+      if (peer.isSyncCompatible &&
+          current.trustedPeers.any((trusted) => trusted.id == peer.id)) {
+        _markPeerDirty(peer.id, immediate: true);
+      }
+    }
+  }
+
+  @visibleForTesting
+  void debugCheckPresence() => _checkPresence();
+
+  /// Scans for devices while the Devices dialog is open. Devices with
   /// sync enabled answer the scan, so the dialog can list and pair them.
   void startDiscovery() {
     if (_discoveryTimer != null) return;
@@ -625,7 +658,7 @@ class DeviceSyncNotifier extends AsyncNotifier<DeviceSyncSnapshot> {
     final service = _service;
     final result = await service.checkSyncCode(peerId: peerId);
     if (!ref.mounted) return PeerSyncOutcome.deferred;
-    final latest = state.value ?? current;
+    var latest = state.value ?? current;
     if (!latest.trustedPeers.any((peer) => peer.id == peerId)) {
       return PeerSyncOutcome.settled;
     }
@@ -641,14 +674,54 @@ class DeviceSyncNotifier extends AsyncNotifier<DeviceSyncSnapshot> {
         }
       }
       if (!ref.mounted) return PeerSyncOutcome.deferred;
+      // Misses count only while it is shown online, so one shown again
+      // after a long time away also takes two misses to hide.
+      final shown = state.value ?? latest;
+      final missed = shown.discoveredPeers.any((online) => online.id == peerId)
+          ? (_missedChecks[peerId] ?? 0) + 1
+          : 0;
+      final gone = missed >= _missesForOffline;
+      if (missed == 0 || gone) {
+        _missedChecks.remove(peerId);
+      } else {
+        _missedChecks[peerId] = missed;
+      }
+      // Its announcement is stale too, so a scan doesn't show it again.
+      if (gone) service.forgetAnnouncement(peerId);
       state = AsyncData(
-        latest.copyWith(
+        shown.copyWith(
           status: DeviceSyncStatus.idle,
           statusMessage:
               '${peer.name} is offline. Sync will resume when it reconnects.',
+          discoveredPeers: gone
+              ? shown.discoveredPeers
+                    .where((online) => online.id != peerId)
+                    .toList(growable: false)
+              : null,
         ),
       );
       return PeerSyncOutcome.failed;
+    }
+    _missedChecks.remove(peerId);
+    // A device that answers is online, even one no scan or announcement
+    // has shown, like one already running when this device started.
+    if (result.peer case final answered?
+        when result.remoteSyncProtocol == supportedDeviceSyncProtocol &&
+            !latest.discoveredPeers.any((peer) => peer.id == peerId)) {
+      latest = latest.copyWith(
+        discoveredPeers: [
+          ...latest.discoveredPeers,
+          DiscoveredSyncPeer(
+            id: answered.id,
+            name: answered.name,
+            host: answered.host,
+            port: answered.port,
+            transferPort: answered.transferPort,
+            deviceType: answered.deviceType,
+          ),
+        ],
+      );
+      state = AsyncData(latest);
     }
     final mismatches = Set<String>.from(latest.dbMismatchPeerIds)
       ..removeWhere((id) => !latest.trustedPeers.any((peer) => peer.id == id));

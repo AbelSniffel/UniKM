@@ -232,7 +232,7 @@ class _GameLibraryViewState extends ConsumerState<GameLibraryView>
   Widget _buildEmptyState(AppThemeData theme, bool hasFilters) => LayoutBuilder(
     builder: (context, constraints) {
       final minHeight = constraints.hasBoundedHeight
-          ? (constraints.maxHeight - 16).clamp(0.0, double.infinity).toDouble()
+          ? (constraints.maxHeight - 16).clamp(0.0, double.infinity)
           : 0.0;
 
       return SingleChildScrollView(
@@ -245,7 +245,7 @@ class _GameLibraryViewState extends ConsumerState<GameLibraryView>
               children: [
                 Icon(
                   hasFilters ? Icons.filter_alt_off : Icons.videogame_asset_off,
-                  size: 80,
+                  size: 64,
                   color: theme.textHint,
                 ),
                 const SizedBox(height: 16),
@@ -262,33 +262,42 @@ class _GameLibraryViewState extends ConsumerState<GameLibraryView>
                 Text(
                   hasFilters
                       ? 'Try adjusting your filters or search query'
-                      : 'Add your first game to get started',
+                      : 'Add your first game or import an existing library',
                   textAlign: TextAlign.center,
                   style: TextStyle(color: theme.textSecondary),
                 ),
-                if (hasFilters) ...[
-                  const SizedBox(height: 16),
-                  ElevatedButton(
-                    onPressed: () =>
-                        ref.read(gamesProvider.notifier).clearAllFilters(),
-                    child: const Text('Clear Filters'),
-                  ),
-                ] else ...[
-                  const SizedBox(height: 8),
-                  ElevatedButton.icon(
-                    onPressed: () => ref
-                        .read(currentNavProvider.notifier)
-                        .set(NavItem.addGames),
-                    icon: const Icon(Icons.add),
-                    label: const Text('Add Game'),
-                  ),
-                  const SizedBox(height: 8),
-                  ElevatedButton.icon(
-                    onPressed: () => showImportDialog(context),
-                    icon: const Icon(Icons.download),
-                    label: const Text('Import Games'),
-                  ),
-                ],
+                const SizedBox(height: 20),
+                // Side by side, the main action first, wrapping on a narrow
+                // screen.
+                Wrap(
+                  alignment: WrapAlignment.center,
+                  spacing: kElementHSpacing,
+                  runSpacing: kElementVSpacing,
+                  children: hasFilters
+                      ? [
+                          ElevatedButton.icon(
+                            onPressed: () => ref
+                                .read(gamesProvider.notifier)
+                                .clearAllFilters(),
+                            icon: const Icon(Icons.filter_alt_off),
+                            label: const Text('Clear Filters'),
+                          ),
+                        ]
+                      : [
+                          ElevatedButton.icon(
+                            onPressed: () => ref
+                                .read(currentNavProvider.notifier)
+                                .set(NavItem.addGames),
+                            icon: const Icon(Icons.add),
+                            label: const Text('Add Game'),
+                          ),
+                          OutlinedButton.icon(
+                            onPressed: () => showImportDialog(context),
+                            icon: const Icon(Icons.download),
+                            label: const Text('Import Games'),
+                          ),
+                        ],
+                ),
               ],
             ),
           ),

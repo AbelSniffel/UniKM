@@ -375,17 +375,17 @@ class const DatabaseSection({
     label: 'Backup Manager',
     icon: Icons.backup_outlined,
   );
+
+  /// The Devices dialog: paired and nearby devices, pairing and syncing.
   static const SettingTextSpec deviceSyncSpec = SettingTextSpec(
-    label: 'Device Sync',
+    label: 'Devices',
     icon: Icons.devices_outlined,
   );
+
+  /// Device Sync itself, on or off.
   static const SettingTextSpec enableLocalDeviceSyncSpec = SettingTextSpec(
-    label: 'Local sync',
+    label: 'Device Sync',
     icon: Icons.lan_outlined,
-  );
-  static const SettingTextSpec autoSyncOnStartupSpec = SettingTextSpec(
-    label: 'Sync on startup',
-    icon: Icons.sync,
   );
 
   static const SettingsSearchGroup dataManagementSearchGroup =
@@ -450,12 +450,9 @@ class const DatabaseSection({
   static const SettingsSearchGroup databaseSyncSearchGroup =
       SettingsSearchGroup(
         title: 'Database Sync',
-        settings: [
-          deviceSyncSpec,
-          enableLocalDeviceSyncSpec,
-          autoSyncOnStartupSpec,
-        ],
-        extraTexts: ['Enable Local Device Sync', 'LAN', 'Paired devices'],
+        settings: [deviceSyncSpec, enableLocalDeviceSyncSpec],
+        // Earlier names still find it.
+        extraTexts: ['Local sync', 'LAN', 'Paired devices'],
       );
 
   @override
@@ -531,12 +528,6 @@ class _DatabaseSectionState extends ConsumerState<DatabaseSection> {
     final syncEnabled =
         syncAsync.asData?.value.enabled ??
         storedFlag(SettingsKeys.syncEnabled, DefaultSettings.syncEnabled);
-    final syncAutoOnStartup =
-        syncAsync.asData?.value.autoOnStartup ??
-        storedFlag(
-          SettingsKeys.syncAutoOnStartup,
-          DefaultSettings.syncAutoOnStartup,
-        );
     final nextBackupTime = ref.watch(nextAutoBackupTimeProvider);
     final databaseSwitching = ref.watch(databaseSwitchingProvider);
     bool shows(SettingsSearchGroup group) =>
@@ -617,21 +608,15 @@ class _DatabaseSectionState extends ConsumerState<DatabaseSection> {
                       },
                   onTap: () => showDeviceSyncDialog(context),
                 ),
-                buildSpecToggleSettingList(
-                  entries: [
-                    (
-                      spec: DatabaseSection.enableLocalDeviceSyncSpec,
-                      value: syncEnabled,
-                      onChanged: syncNotifier.setEnabled,
-                    ),
-                    (
-                      spec: DatabaseSection.autoSyncOnStartupSpec,
-                      value: syncAutoOnStartup,
-                      onChanged: syncEnabled
-                          ? syncNotifier.setAutoOnStartup
-                          : null,
-                    ),
-                  ],
+                // Full width, under the Devices tile: a card wrap caps a
+                // lone card at a row card's width.
+                SettingsToggleCard(
+                  label: DatabaseSection.enableLocalDeviceSyncSpec.label,
+                  description:
+                      DatabaseSection.enableLocalDeviceSyncSpec.description,
+                  icon: DatabaseSection.enableLocalDeviceSyncSpec.icon,
+                  value: syncEnabled,
+                  onChanged: syncNotifier.setEnabled,
                 ),
               ],
             ),

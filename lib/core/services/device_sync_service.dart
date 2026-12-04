@@ -577,7 +577,6 @@ class DeviceSyncService({
       int revision,
       int dbTimestamp,
       int peerKnownRevision,
-      int peerKnownSyncAt,
       String contentDigest,
     })
   >
@@ -588,7 +587,6 @@ class DeviceSyncService({
         revision: 0,
         dbTimestamp: 0,
         peerKnownRevision: 0,
-        peerKnownSyncAt: 0,
         contentDigest: '',
       );
     }
@@ -597,7 +595,6 @@ class DeviceSyncService({
       revision: await db.getLocalSyncRevision(),
       dbTimestamp: await db.getSyncDbTimestampMillis(),
       peerKnownRevision: checkpoint?['lastRevision'] as int? ?? 0,
-      peerKnownSyncAt: checkpoint?['lastSyncAt'] as int? ?? 0,
       contentDigest: await _codec.getDatasetDigest(),
     );
   }
@@ -626,7 +623,6 @@ class DeviceSyncService({
 
     return DeviceSyncSnapshot(
       enabled: enabled,
-      autoOnStartup: readSetting(settings, SettingsKeys.syncAutoOnStartup),
       deviceId: deviceId,
       status: DeviceSyncStatus.idle,
       trustedPeers: trustedPeers,
@@ -1284,9 +1280,6 @@ class DeviceSyncService({
     }
   }
 
-  Future<void> setAutoOnStartup(bool value) async =>
-      await _setSetting(SettingsKeys.syncAutoOnStartup, value);
-
   /// Records a completed sync once: timestamps, the active peer, and (for
   /// manual sync) the revision ID both devices now share.
   Future<void> markSyncCompleted({
@@ -1401,6 +1394,13 @@ class DeviceSyncService({
               : trusted,
       ]),
     );
+  }
+
+  /// Forgets [peerId]'s announcement once it stops answering, as if it had
+  /// said it was going offline: a scan then shows it only if it replies.
+  void forgetAnnouncement(String peerId) {
+    _announcedPeers.remove(peerId);
+    _announcedPeersSeenAt.remove(peerId);
   }
 
   /// Looks for a paired device that stopped answering at its saved address.
@@ -2607,7 +2607,6 @@ class DeviceSyncService({
         'localRevision': state.revision,
         'dbTimestampMillis': state.dbTimestamp,
         'peerKnownRevision': state.peerKnownRevision,
-        'peerKnownSyncAt': state.peerKnownSyncAt,
         'trusted': _isTrustedPeer(fromId),
         'dbName': _currentDatabaseName(),
         'syncRevisionId': _currentSyncCode(),

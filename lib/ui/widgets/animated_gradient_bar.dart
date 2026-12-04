@@ -56,8 +56,8 @@ class _AnimatedGradientBarState extends ConsumerState<AnimatedGradientBar>
   bool _onScreen = true;
   bool _visibilityWatched = false;
   double _speedMultiplier = 1.0;
-  _SpiralMesh? _spiralMesh;
-  _HelixMesh? _helixMesh;
+  late bool _playing = ref.read(gradientAnimationPlayingProvider);
+  _PoleMesh? _poleMesh;
 
   static const _speeds = {
     GradientAnimation.solid: 0.0, // No animation
@@ -66,9 +66,9 @@ class _AnimatedGradientBarState extends ConsumerState<AnimatedGradientBar>
     GradientAnimation.scanner: 0.25,
     GradientAnimation.heart: 0.4,
     GradientAnimation.barberPole: 0.28,
-    GradientAnimation.spiral: 0.28,
     GradientAnimation.wave: 0.35,
-    GradientAnimation.helix: 0.16,
+    // Its clock counts seconds.
+    GradientAnimation.blobs: 1.0,
   };
 
   @override
@@ -79,6 +79,10 @@ class _AnimatedGradientBarState extends ConsumerState<AnimatedGradientBar>
         WidgetsBinding.instance.lifecycleState == null ||
         WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
     _ticker = createTicker(_onTick);
+    ref.listenManual(gradientAnimationPlayingProvider, (_, playing) {
+      _playing = playing;
+      _syncTickerState();
+    });
   }
 
   // Auto-pause checks the bar against the screen and its scroll view after
@@ -128,13 +132,9 @@ class _AnimatedGradientBarState extends ConsumerState<AnimatedGradientBar>
   @override
   void didUpdateWidget(covariant AnimatedGradientBar oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.animationStyle != GradientAnimation.spiral) {
-      _spiralMesh?.dispose();
-      _spiralMesh = null;
-    }
-    if (widget.animationStyle != GradientAnimation.helix) {
-      _helixMesh?.dispose();
-      _helixMesh = null;
+    if (widget.animationStyle != GradientAnimation.barberPole) {
+      _poleMesh?.dispose();
+      _poleMesh = null;
     }
     if (oldWidget.animationStyle != widget.animationStyle) {
       _lastTime = Duration.zero;
@@ -196,6 +196,7 @@ class _AnimatedGradientBarState extends ConsumerState<AnimatedGradientBar>
         !MediaQuery.disableAnimationsOf(context) &&
         speed > 0.0 &&
         widget.isPlaying &&
+        _playing &&
         visible &&
         tickerMode.enabled;
   }
@@ -226,16 +227,18 @@ class _AnimatedGradientBarState extends ConsumerState<AnimatedGradientBar>
     WidgetsBinding.instance.removeObserver(this);
     _ticker.dispose();
     _elapsed.dispose();
-    _spiralMesh?.dispose();
-    _helixMesh?.dispose();
+    _poleMesh?.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
     _speedMultiplier = ref.watch(gradientAnimationSpeedProvider).multiplier;
+    // Rebuilds for willChange; the listener in initState runs the ticker.
+    ref.watch(gradientAnimationPlayingProvider);
     var colors = widget.gradientColors;
     final swap = ref.watch(swapGradientColorsProvider);
+    final curved = ref.watch(curvedPoleStripesProvider);
     if (swap && colors.length >= 2) {
       colors = [colors[1], colors[0], ...colors.skip(2)];
     }
@@ -258,24 +261,18 @@ class _AnimatedGradientBarState extends ConsumerState<AnimatedGradientBar>
           height: !vertical
               ? widget.height
               : (c.maxHeight.isFinite ? c.maxHeight : widget.height),
-          child: _painter(primary, accent, bg, vertical),
+          child: _painter(primary, accent, bg, vertical, curved),
         ),
       ),
     );
   }
 
-  Widget _painter(Color p, Color a, Color bg, bool v) {
-    if (widget.animationStyle == GradientAnimation.spiral &&
-        (_spiralMesh == null ||
-            !_spiralMesh!.matches(p, a, widget.optimizeForPreview))) {
-      _spiralMesh?.dispose();
-      _spiralMesh = _SpiralMesh(p, a, widget.optimizeForPreview);
-    }
-    if (widget.animationStyle == GradientAnimation.helix &&
-        (_helixMesh == null ||
-            !_helixMesh!.matches(p, a, widget.optimizeForPreview))) {
-      _helixMesh?.dispose();
-      _helixMesh = _HelixMesh(p, a, widget.optimizeForPreview);
+  Widget _painter(Color p, Color a, Color bg, bool v, bool curved) {
+    if (widget.animationStyle == GradientAnimation.barberPole &&
+        (_poleMesh == null ||
+            !_poleMesh!.matches(p, a, widget.optimizeForPreview, curved))) {
+      _poleMesh?.dispose();
+      _poleMesh = _PoleMesh(p, a, widget.optimizeForPreview, curved);
     }
     return CustomPaint(
       painter: _GradientPainter(
@@ -287,15 +284,14 @@ class _AnimatedGradientBarState extends ConsumerState<AnimatedGradientBar>
         v,
         widget.optimizeForPreview,
         widget.flipWaveForLeftVertical,
-        _spiralMesh,
-        _helixMesh,
+        _poleMesh,
         MediaQuery.maybeDevicePixelRatioOf(context) ?? 1.0,
       ),
-      isComplex:
-          widget.animationStyle != GradientAnimation.barberPole &&
-          widget.animationStyle != GradientAnimation.solid,
+      isComplex: widget.animationStyle != GradientAnimation.solid,
       willChange:
-          widget.animationStyle != GradientAnimation.solid && widget.isPlaying,
+          widget.animationStyle != GradientAnimation.solid &&
+          widget.isPlaying &&
+          _playing,
     );
   }
 }
@@ -309,8 +305,7 @@ class _GradientPainter(
   final bool vert,
   final bool lightweight,
   final bool flipWaveForLeftVertical,
-  final _SpiralMesh? spiralMesh,
-  final _HelixMesh? helixMesh,
+  final _PoleMesh? poleMesh,
   final double pixelRatio,
 ) extends CustomPainter {
   this : super(repaint: animation);
@@ -321,51 +316,40 @@ class _GradientPainter(
   // Heart and Scanner share the exact same translucent resting color.
   late final _restingColor = accent.withValues(alpha: 0.2);
 
-  // Wave and Helix reveal the surrounding background through their gaps.
+  // Wave reveals the surrounding background through its gaps.
   late final _translucentBackground = Paint()
     ..color = bg.withValues(alpha: 0.52);
 
-  late final _barberPoleColors = [
-    Color.lerp(primary, accent, 0.5)!,
-    primary,
-    primary,
-    accent,
-    accent,
-    Color.lerp(primary, accent, 0.5)!,
-  ];
-  final _barberPolePaint = Paint();
-  (double, double)? _barberPoleScale;
+  // The blobs lie on the second color, which shows as a blob of its own
+  // in the wide gaps left for it.
+  late final _blobBase = Paint()..color = accent;
 
-  void _cacheBarberPoleShader(double pitch) {
-    final scale = (pitch, pixelRatio);
-    if (_barberPoleScale == scale) return;
-    // A subpixel fringe filters both diagonal seams, including the repeated
-    // tile boundary. The shader only changes on resize or display-scale changes.
-    final halfFringe = 0.75 * math.sqrt2 / (pitch * pixelRatio) / 2;
-    _barberPolePaint.shader = ui.Gradient.linear(
-      Offset.zero,
-      const Offset(0.5, 0.5),
-      _barberPoleColors,
-      [0, halfFringe, 0.5 - halfFringe, 0.5 + halfFringe, 1 - halfFringe, 1],
-      TileMode.repeated,
-    );
-    _barberPoleScale = scale;
+  /// A blob's colors: solid, and clear at its rim, where a physical
+  /// pixel blends it into what lies under it. Blobs come in the first color
+  /// and in the two mixed half and half.
+  late final _blobColors = [
+    for (final color in [primary, Color.lerp(primary, accent, 0.5)!])
+      (color.toARGB32(), color.withValues(alpha: 0).toARGB32()),
+  ];
+
+  /// What each place along a Blobs bar holds, repeating: a blob of the first
+  /// color, a mixed one, a gap (null) where the second color shows through
+  /// as a blob of its own, and another mixed one.
+  static const _blobRun = [0, 1, null, 1];
+
+  /// The same number in 0 to 1 for the same three, so each blob's place, size
+  /// and wobble follow from its slot alone, and so a still bar, a rebuilt
+  /// painter and a resized one agree.
+  static double _random(int a, int b, int salt) {
+    var hash = a * 0x27d4eb2d ^ b * 0x165667b1 ^ salt * 0x7f4a7c15;
+    hash = (hash ^ (hash >>> 15)) * 0x85ebca6b;
+    hash = (hash ^ (hash >>> 13)) * 0xc2b2ae35;
+    hash ^= hash >>> 16;
+    return (hash & 0xffffff) / 0x1000000;
   }
 
-  // A cached cross-axis reflection rounds the pole without blur or layers.
-  late final _barberPoleShadePaint = Paint()
-    ..shader = ui.Gradient.linear(
-      Offset.zero,
-      const Offset(0, 1),
-      [
-        Colors.black.withValues(alpha: 0.28),
-        Colors.transparent,
-        Colors.white.withValues(alpha: 0.07),
-        Colors.transparent,
-        Colors.black.withValues(alpha: 0.28),
-      ],
-      const [0, 0.22, 0.42, 0.7, 1],
-    );
+  /// The Barber Pole's turn length along a bar [thickness] across.
+  static double _polePitch(double thickness) => math.max(thickness * 2.4, 28.0);
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -385,12 +369,10 @@ class _GradientPainter(
         _heart(canvas, rect);
       case GradientAnimation.barberPole:
         _barberPole(canvas, rect);
-      case GradientAnimation.spiral:
-        _spiral(canvas, rect);
       case GradientAnimation.wave:
         _wave(canvas, rect);
-      case GradientAnimation.helix:
-        _helix(canvas, rect);
+      case GradientAnimation.blobs:
+        _blobs(canvas, rect);
     }
   }
 
@@ -496,7 +478,9 @@ class _GradientPainter(
     // Compact sampled profile avoids edge clamping artifacts and keeps tail
     // correctly on the trailing side when direction flips.
     final frontBand = (20.0 / len).clamp(0.0, 0.45);
-    final frontFeather = (6.0 / len).clamp(0.0, 0.2);
+    // The head fades in over a few pixels, never a hard step: scaled or
+    // filtered, a hard step shows a dark fringe ahead of the beam.
+    final frontFeather = (8.0 / len).clamp(0.0, 0.2);
     final trailLen = (0.95 * (0.65 + 0.35 * amplitude)).clamp(0.10, 1.0);
     final headCore = (2.0 / len).clamp(0.002, 0.03);
     final trailCore = (trailLen - frontBand).clamp(0.001, 1.0);
@@ -513,8 +497,15 @@ class _GradientPainter(
         : (len.clamp(96.0, 168.0) + (amplitude > 0.7 ? 20.0 : 0.0)).round();
     final stops = <double>[];
     final colors = <Color>[];
-    for (int i = 0; i <= samples; i++) {
-      final t = i / samples;
+    // Even samples are several pixels apart, wider than the head, so the
+    // head and its fade get stops of their own.
+    final positions = <double>{
+      for (int i = 0; i <= samples; i++) i / samples,
+      center - dir * headCore,
+      for (int i = 0; i <= 4; i++)
+        center + dir * (headCore + i / 4 * frontFeather),
+    }.where((t) => t >= 0.0 && t <= 1.0).toList()..sort();
+    for (final t in positions) {
       final signed = (t - center) * dir; // >0 ahead, <0 behind
       final ahead = signed > 0.0 ? signed : 0.0;
       final behind = signed < 0.0 ? -signed : 0.0;
@@ -534,9 +525,8 @@ class _GradientPainter(
         final endFade = 1.0 - smooth01(u);
         intensity = (decay * endFade).clamp(0.0, 1.0);
         mix = math.pow(u, 0.72).toDouble();
-      } else if (ahead > headCore && ahead <= frontFeather) {
-        intensity = (1.0 - smooth01(ahead / frontFeather)) * 0.22;
-        mix = 0.0;
+      } else if (ahead > headCore && ahead <= headCore + frontFeather) {
+        intensity = 1.0 - smooth01((ahead - headCore) / frontFeather);
       }
 
       final alpha = (intensity * amplitude).clamp(0.0, 1.0);
@@ -616,44 +606,173 @@ class _GradientPainter(
     c.drawRect(r, _paint);
   }
 
-  void _barberPole(Canvas c, Rect r) {
+  void _blobs(Canvas c, Rect r) {
+    c.save();
+    c.clipRect(r);
     _paintOriented(c, r, (canvas, size) {
-      // Physical-pixel pitch keeps the diagonals at 45 degrees in wide,
-      // and vertical bars. TileMode draws every stripe in one operation.
-      final pitch = (size.height * 2.4).clamp(28.0, 110.0);
-      _cacheBarberPoleShader(pitch);
-      final phase = progress % 1.0;
-      // Move the canvas rather than recreating the stripe shader each frame.
-      canvas.save();
-      canvas.translate(phase * pitch, 0);
-      canvas.scale(pitch);
-      canvas.drawRect(
-        Rect.fromLTWH(-phase, 0, size.width / pitch, size.height / pitch),
-        _barberPolePaint,
-      );
-      canvas.restore();
-
-      // Stretch only the reflection's cross axis; its shader stays cached
-      // through every frame and resize. No path generation or pixel sampling.
-      canvas.save();
-      canvas.scale(1, size.height);
-      canvas.drawRect(
-        Rect.fromLTWH(0, 0, size.width, 1),
-        _barberPoleShadePaint,
-      );
-      canvas.restore();
+      canvas.drawRect(Offset.zero & size, _blobBase);
+      final vertices = _blobMesh(size);
+      canvas.drawVertices(vertices, BlendMode.dst, _paint);
+      vertices.dispose();
     });
+    c.restore();
   }
 
-  void _spiral(Canvas c, Rect r) {
-    final mesh = spiralMesh;
+  /// Every blob, as one mesh: a fan from each blob's middle through
+  /// its rings.
+  ui.Vertices _blobMesh(Size size) {
+    final thickness = size.height;
+    // Places laid end to end from the bar's start, so a longer bar shows
+    // more of them rather than moving them. An effect card, short for its
+    // thickness, uses narrower places so several fit on it.
+    final unit = lightweight ? math.min(thickness, size.width / 5) : thickness;
+    final segments = lightweight ? 32 : 56;
+    final time = progress;
+    // Each place's own width: a blob's, or a gap's, wide enough that the
+    // second color still shows as a blob once its neighbors bulge into it.
+    double widthOf(int i) =>
+        unit *
+        (_blobRun[i % 4] == null
+            ? 1.7 + 0.7 * _random(i, 0, 1)
+            : 1.3 + 0.9 * _random(i, 0, 1));
+    // Out each way from the start, past both ends for blobs that spill in.
+    final places = <(int, double, double)>[];
+    var edge = 0.0;
+    for (var i = 0; edge < size.width + unit * 3; i++) {
+      places.add((i, edge, widthOf(i)));
+      edge += widthOf(i);
+    }
+    edge = 0;
+    for (var i = -1; edge > -unit * 3; i--) {
+      edge -= widthOf(i);
+      places.add((i, edge, widthOf(i)));
+    }
+    // Only the blobs, and of those only the ones that reach into the bar.
+    places.removeWhere((place) {
+      final (i, start, width) = place;
+      final reach = width * 0.65 * _blobReach;
+      return _blobRun[i % 4] == null ||
+          start + width / 2 + reach < 0 ||
+          start + width / 2 - reach > size.width;
+    });
+    // Each blob lies at its own depth, so where neighbors overlap, either may
+    // be on top and their edges curve either way.
+    double depth(int i) => _random(i, 0, 40);
+    places.sort((a, b) => depth(a.$1).compareTo(depth(b.$1)));
+    final circle = _blobCircles[segments] ??= _blobCircle(segments);
+    final waves = Float64List(_blobWaves.length * 2);
+    final each = 1 + segments * 2;
+    final points = Float32List(places.length * each * 2);
+    final colors = Int32List(places.length * each);
+    final triangles = Uint16List(places.length * segments * 9);
+    var point = 0;
+    var color = 0;
+    var triangle = 0;
+    for (final (i, start, width) in places) {
+      final (solid, clear) = _blobColors[_blobRun[i % 4]!];
+      final x = start + width / 2;
+      final y = thickness * (0.4 + 0.2 * _random(i, 0, 6));
+      // Wider than its place, so neighbors overlap enough to cover the bar
+      // from edge to edge; on a card, tall enough to as well.
+      final across = width * 0.65;
+      final tall = math.max(across, thickness * 0.62);
+      // About one physical pixel across the rim, blending its edge.
+      final rim = math.min(0.3, 1 / (pixelRatio * across));
+      // A few slow waves around the rim, each drifting its own way, keep
+      // the outline from settling into a circle. Each wave's sine at a step
+      // is its sine and cosine there, weighted by its phase's.
+      for (var wave = 0; wave < _blobWaves.length; wave++) {
+        final (harmonic, depth) = _blobWaves[wave];
+        final phase =
+            _random(i, 0, 8 + harmonic) * math.pi * 2 +
+            time *
+                (0.5 + 0.6 * _random(i, 0, 16 + harmonic)) *
+                (_random(i, 0, 24 + harmonic) < 0.5 ? -1 : 1);
+        waves[wave * 2] = depth * math.cos(phase);
+        waves[wave * 2 + 1] = depth * math.sin(phase);
+      }
+      final middle = point ~/ 2;
+      points[point++] = x;
+      points[point++] = y;
+      colors[color++] = solid;
+      for (var segment = 0; segment < segments; segment++) {
+        final at = segment * circle.stride;
+        var reach = 1.0;
+        for (var wave = 0; wave < _blobWaves.length; wave++) {
+          reach +=
+              circle.table[at + 2 + wave * 2] * waves[wave * 2] +
+              circle.table[at + 3 + wave * 2] * waves[wave * 2 + 1];
+        }
+        final dx = circle.table[at] * across * reach;
+        final dy = circle.table[at + 1] * tall * reach;
+        points[point++] = x + dx * (1 - rim);
+        points[point++] = y + dy * (1 - rim);
+        points[point++] = x + dx;
+        points[point++] = y + dy;
+        colors[color++] = solid;
+        colors[color++] = clear;
+      }
+      for (var segment = 0; segment < segments; segment++) {
+        final here = middle + 1 + segment * 2;
+        final next = middle + 1 + (segment + 1) % segments * 2;
+        triangles
+          ..[triangle++] = middle
+          ..[triangle++] = here
+          ..[triangle++] = next
+          ..[triangle++] = here
+          ..[triangle++] = next
+          ..[triangle++] = here + 1
+          ..[triangle++] = next
+          ..[triangle++] = next + 1
+          ..[triangle++] = here + 1;
+      }
+    }
+    return ui.Vertices.raw(
+      ui.VertexMode.triangles,
+      points,
+      colors: colors,
+      indices: triangles,
+    );
+  }
+
+  /// The waves around each blob's rim: how often each goes round, and how
+  /// far in and out it pushes the rim.
+  static const _blobWaves = [(2, 0.08), (3, 0.06), (5, 0.03)];
+
+  /// How far a blob's rim can reach, for its widest width.
+  static final _blobReach =
+      1 + _blobWaves.fold(0.0, (sum, wave) => sum + wave.$2);
+
+  /// Each step around a blob: its cosine and sine, then the sine and cosine
+  /// of each wave there, worked out once for each number of steps.
+  static final _blobCircles = <int, ({Float64List table, int stride})>{};
+
+  static ({Float64List table, int stride}) _blobCircle(int segments) {
+    final stride = 2 + _blobWaves.length * 2;
+    final table = Float64List(segments * stride);
+    for (var segment = 0; segment < segments; segment++) {
+      final angle = segment / segments * math.pi * 2;
+      final at = segment * stride;
+      table[at] = math.cos(angle);
+      table[at + 1] = math.sin(angle);
+      for (var wave = 0; wave < _blobWaves.length; wave++) {
+        final harmonic = _blobWaves[wave].$1;
+        table[at + 2 + wave * 2] = math.sin(harmonic * angle);
+        table[at + 3 + wave * 2] = math.cos(harmonic * angle);
+      }
+    }
+    return (table: table, stride: stride);
+  }
+
+  void _barberPole(Canvas c, Rect r) {
+    final mesh = poleMesh;
     if (mesh == null) return;
     c.save();
     c.clipRect(r);
     _paintOriented(c, r, (canvas, size) {
       // A rotating cylindrical helix projects to a longitudinal phase shift.
-      // The cached curved boundaries and ridge lighting supply its 3D depth.
-      final pitch = math.max(size.height * 2.4, 28.0);
+      // The cached stripe edges and ridge lighting supply its 3D depth.
+      final pitch = _polePitch(size.height);
       canvas.scale(pitch, size.height);
       final phase = progress % 1.0;
       canvas.translate(phase, 0);
@@ -663,11 +782,11 @@ class _GradientPainter(
       for (
         var start = 0.0;
         start < size.width / pitch;
-        start += _SpiralMesh.turns
+        start += _PoleMesh.turns
       ) {
         canvas.save();
         canvas.clipRect(
-          Rect.fromLTWH(start - phase, 0, _SpiralMesh.turns.toDouble(), 1),
+          Rect.fromLTWH(start - phase, 0, _PoleMesh.turns.toDouble(), 1),
           doAntiAlias: false,
         );
         canvas.translate(start, 0);
@@ -718,43 +837,6 @@ class _GradientPainter(
         );
       }
     });
-  }
-
-  void _helix(Canvas c, Rect r) {
-    final mesh = helixMesh;
-    if (mesh == null) return;
-    c.save();
-    c.clipRect(r);
-    _paintOriented(c, r, (canvas, size) {
-      canvas.save();
-      canvas.scale(size.width, size.height);
-      canvas.drawRect(const Rect.fromLTWH(0, 0, 1, 1), _translucentBackground);
-      canvas.restore();
-      final pitch = math.max(size.height * 2, 28.0);
-      canvas.scale(pitch, size.height);
-      // Rotation shifts the helix along its axis; each ribbon also sways and
-      // breathes independently, preserving the half-turn crossing order.
-      final phase = progress % 1.0;
-      canvas.translate(phase, 0);
-      final tileCount = (size.width / pitch / _HelixMesh.turns).ceil();
-      mesh.retainTiles(tileCount);
-      for (var tile = 0; tile < tileCount; tile++) {
-        final start = tile * _HelixMesh.turns.toDouble();
-        canvas.save();
-        canvas.clipRect(
-          Rect.fromLTWH(start - phase, 0, _HelixMesh.turns.toDouble(), 1),
-          doAntiAlias: false,
-        );
-        canvas.translate(start, 0);
-        canvas.drawVertices(
-          mesh.verticesForTile(tile, pitch, size.height, pixelRatio, progress),
-          BlendMode.dst,
-          _paint,
-        );
-        canvas.restore();
-      }
-    });
-    c.restore();
   }
 
   void _paintOriented(
@@ -852,356 +934,22 @@ class _GradientPainter(
       old.flipWaveForLeftVertical != flipWaveForLeftVertical;
 }
 
-/// Shared topology and reused motion buffers with stable crossing order.
-/// State owns the current native mesh and releases replaced buffers.
-class _HelixMesh(
-  final Color primary,
-  final Color accent,
-  final bool lightweight, {
-  int turnOffset = 0,
-}) {
-  this {
-    _source = _geometries[(lightweight, turnOffset)] ??= _HelixGeometry(
-      lightweight ? 18 : 32,
-      turnOffset: turnOffset,
-    );
-    _colors = Int32List(_source.shades.length);
-    for (var i = 0; i < _colors.length; i++) {
-      final (first, highlight, shadow, edge) = _source.shades[i];
-      final lit = Color.lerp(
-        first ? primary : accent,
-        Colors.white,
-        highlight,
-      )!;
-      _colors[i] = Color.lerp(
-        lit,
-        Colors.black,
-        shadow,
-      )!.withValues(alpha: edge ? 0 : 1).toARGB32();
-    }
-  }
-
-  static const turns = 6;
-
-  /// Each tile's geometry, by lightness and turn offset. It never depends on
-  /// the colors, so a theme change (every step of a live preview) only
-  /// recolors it.
-  static final _geometries = <(bool, int), _HelixGeometry>{};
-  late final _HelixGeometry _source;
-  late final Int32List _colors;
-  ui.Vertices? _vertices;
-  Float32List? _positions;
-  Float64List? _edgeFeathers;
-  final _motionWeights = Float64List(8);
-  final _widthWeights = Float64List(12);
-  final _positionWeights = Float64List(12);
-  final _tiles = <int, _HelixMesh>{};
-  (double, double, double)? _scale;
-  double? _motion;
-
-  ui.Vertices verticesFor(
-    double pitch,
-    double height,
-    double pixelRatio,
-    double progress,
-  ) {
-    final scale = (pitch, height, pixelRatio);
-    if (_positions == null || _scale != scale) {
-      _positions = Float32List.fromList(_source.positions);
-      final feathers = Float64List(_source.rows.length);
-      final slopeScale = math.pow(0.29 * math.pi * 2 * height / pitch, 2);
-      for (var row = 0; row < _source.rows.length; row++) {
-        final sine = _source.rows[row].$3;
-        feathers[row] =
-            0.75 *
-            math.sqrt(1 + slopeScale * (1 - sine * sine)) /
-            (height * pixelRatio);
-      }
-      _edgeFeathers = feathers;
-      _scale = scale;
-      _motion = null;
-    }
-    // Two- and three-beat sways share a seamless four-rotation cycle. The
-    // native upload runs only when motion/size changes, including on resume.
-    final motion = progress % 4.0;
-    if (_vertices == null || _motion != motion) {
-      for (var ribbon = 0; ribbon < 2; ribbon++) {
-        final phase =
-            motion * math.pi * (ribbon == 0 ? 1.0 : 1.5) +
-            (ribbon == 0 ? 0.4 : 1.7);
-        final offset = ribbon * 4;
-        _motionWeights[offset] =
-            (ribbon == 0 ? 0.025 : 0.022) * math.sin(phase);
-        _motionWeights[offset + 1] = 0.017 * math.cos(phase);
-        _motionWeights[offset + 2] = 0.006 * math.cos(phase * 2);
-        _motionWeights[offset + 3] = 0.006 * math.sin(phase * 2);
-        final rotation = progress % 1.0;
-        _source.profiles[ribbon].writeWeights(
-          _widthWeights,
-          ribbon,
-          rotation,
-          phase,
-        );
-        _source.motionProfiles[ribbon].writeWeights(
-          _positionWeights,
-          ribbon,
-          rotation,
-          -phase,
-        );
-      }
-      final positions = _positions!;
-      for (var row = 0; row < _source.rows.length; row++) {
-        final (offset, center, sine, sine2, cosine2, ribbon) =
-            _source.rows[row];
-        final weight = ribbon * 4;
-        var sway =
-            sine * _motionWeights[weight] +
-            _motionWeights[weight + 1] +
-            sine2 * _motionWeights[weight + 2] +
-            cosine2 * _motionWeights[weight + 3];
-        var noise = 0.0;
-        for (var band = 0; band < _HelixRandomProfile.bands; band++) {
-          final basis = row * 6 + band * 2;
-          final coefficient = ribbon * 6 + band * 2;
-          noise +=
-              _source.widthBasis[basis] * _widthWeights[coefficient] +
-              _source.widthBasis[basis + 1] * _widthWeights[coefficient + 1];
-          sway +=
-              0.018 *
-              (_source.motionBasis[basis] * _positionWeights[coefficient] +
-                  _source.motionBasis[basis + 1] *
-                      _positionWeights[coefficient + 1]);
-        }
-        // The normalized noise is bounded: this smooth range needs no hard
-        // clipping that would introduce corners in the changing outline.
-        final factor = 1.325 + noise * 0.475;
-        // Plus 2 px across, 1 px a side, so even thin sections keep body;
-        // less on bars too thin to spare it without closing the gaps.
-        final width =
-            (_source.positions[offset] - center).abs() * factor +
-            math.min(1 / height, 0.04);
-        // Keep the fringe near one physical pixel as the ribbon broadens,
-        // with a solid core preserved when a randomized section is thin.
-        final feather = math.min(_edgeFeathers![row], width * 0.38);
-        for (var column = 0; column < _HelixGeometry.ridges.length; column++) {
-          final edge =
-              column == 0 || column == _HelixGeometry.ridges.length - 1;
-          positions[offset + column * 2] =
-              center +
-              sway +
-              _HelixGeometry.ridges[column] * (width - (edge ? 0 : feather));
-        }
-      }
-      _vertices?.dispose();
-      _vertices = ui.Vertices.raw(
-        ui.VertexMode.triangles,
-        positions,
-        colors: _colors,
-        indices: _source.indices,
-      );
-      _motion = motion;
-    }
-    return _vertices!;
-  }
-
-  ui.Vertices verticesForTile(
-    int tile,
-    double pitch,
-    double height,
-    double pixelRatio,
-    double progress,
-  ) {
-    final mesh = tile == 0
-        ? this
-        : _tiles.putIfAbsent(
-            tile,
-            () => _HelixMesh(
-              primary,
-              accent,
-              lightweight,
-              turnOffset: tile * turns,
-            ),
-          );
-    return mesh.verticesFor(pitch, height, pixelRatio, progress);
-  }
-
-  void retainTiles(int count) {
-    for (final tile in _tiles.keys.where((tile) => tile >= count).toList()) {
-      _tiles.remove(tile)!.dispose();
-    }
-  }
-
-  bool matches(Color p, Color a, bool preview) =>
-      primary == p && accent == a && lightweight == preview;
-
-  void dispose() {
-    for (final tile in _tiles.values) {
-      tile.dispose();
-    }
-    _tiles.clear();
-    _vertices?.dispose();
-    _vertices = null;
-    _positions = null;
-    _edgeFeathers = null;
-    _motion = null;
-  }
-}
-
-class _HelixGeometry(int segments, {int turnOffset = 0}) {
-  this {
-    final points = <double>[];
-    final triangles = <int>[];
-    final lighting = <(bool, double, double, bool)>[];
-    final bases = <double>[];
-    final motionBases = <double>[];
-    profiles = [
-      _HelixRandomProfile(0x48454c49),
-      _HelixRandomProfile(0x52494242),
-    ];
-    motionProfiles = [
-      _HelixRandomProfile(0x53574159, gentle: true),
-      _HelixRandomProfile(0x464c4558, gentle: true),
-    ];
-    rows = <(int, double, double, double, double, int)>[];
-    // Overscan both ends so phase shifts cannot expose missing ribbon tiles.
-    for (var half = -5; half <= _HelixMesh.turns * 2 + 1; half++) {
-      final front = half.isOdd ? 0 : 1;
-      for (final ribbon in [1 - front, front]) {
-        final start = lighting.length;
-        for (var row = 0; row <= segments; row++) {
-          final x = 0.25 + half * 0.5 + row / segments * 0.5;
-          final angle = x * math.pi * 2 + ribbon * math.pi;
-          final sine = math.sin(angle);
-          final cosine = math.cos(angle);
-          final center = 0.5 + 0.29 * sine;
-          rows.add((
-            points.length + 1,
-            center,
-            sine,
-            math.sin(angle * 2),
-            math.cos(angle * 2),
-            ribbon,
-          ));
-          // Continue random profiles in world coordinates across mesh tiles.
-          final worldX = x + turnOffset;
-          for (final frequency in profiles[ribbon].frequencies) {
-            final spatialPhase = worldX * frequency * math.pi * 2;
-            bases.addAll([math.sin(spatialPhase), math.cos(spatialPhase)]);
-          }
-          for (final frequency in motionProfiles[ribbon].frequencies) {
-            final spatialPhase = worldX * frequency * math.pi * 2;
-            motionBases.addAll([
-              math.sin(spatialPhase),
-              math.cos(spatialPhase),
-            ]);
-          }
-          // Broad narrowing keeps the outer turn convex: even a smooth
-          // but steep width change can overpower the centerline's curvature
-          // and create a dent. Randomized width is applied separately.
-          final width = (0.072 + 0.050 * cosine * cosine) * 1.5;
-          final facing = (cosine + 1) * 0.5;
-          for (var column = 0; column < ridges.length; column++) {
-            final ridge = ridges[column];
-            final edge = column == 0 || column == ridges.length - 1;
-            points.add(x);
-            points.add(center + ridge * width);
-            final reflection = (1 - (ridge - sine * 0.3).abs() / 0.8).clamp(
-              0.0,
-              1.0,
-            );
-            final highlight = reflection * (0.08 + facing * 0.20);
-            final shadow = (1 - facing) * 0.30 + ridge * ridge * 0.13;
-            lighting.add((ribbon == 0, highlight, shadow, edge));
-          }
-        }
-        for (var row = 0; row < segments; row++) {
-          for (var column = 0; column < ridges.length - 1; column++) {
-            final a = start + row * ridges.length + column;
-            final b = a + ridges.length;
-            triangles.addAll([a, b, a + 1, a + 1, b, b + 1]);
-          }
-        }
-      }
-    }
-    positions = Float32List.fromList(points);
-    indices = Uint16List.fromList(triangles);
-    shades = lighting;
-    widthBasis = Float64List.fromList(bases);
-    motionBasis = Float64List.fromList(motionBases);
-  }
-
-  static const ridges = [-1.0, -1.0, -0.7, 0.0, 0.7, 1.0, 1.0];
-  late final Float32List positions;
-  late final Uint16List indices;
-  late final List<(bool, double, double, bool)> shades;
-  late final List<(int, double, double, double, double, int)> rows;
-  late final List<_HelixRandomProfile> profiles;
-  late final List<_HelixRandomProfile> motionProfiles;
-  late final Float64List widthBasis;
-  late final Float64List motionBasis;
-}
-
-/// Stable random spatial frequencies/phases create different, smooth width
-/// and motion profiles without per-frame random sampling.
-class _HelixRandomProfile(int seed, {bool gentle = false}) {
-  this {
-    final random = math.Random(seed);
-    frequencies = [
-      0.35 + random.nextDouble() * 0.20,
-      0.78 + random.nextDouble() * 0.24,
-      1.35 + random.nextDouble() * 0.40,
-    ];
-    if (gentle) {
-      for (var i = 0; i < bands; i++) {
-        frequencies[i] *= 0.6;
-      }
-    }
-    phases = List.generate(bands, (_) => random.nextDouble() * math.pi * 2);
-    weights = [
-      0.60 + random.nextDouble() * 0.08,
-      0.24 + random.nextDouble() * 0.05,
-      0.12 + random.nextDouble() * 0.04,
-    ];
-    final sum = weights.reduce((a, b) => a + b);
-    for (var i = 0; i < bands; i++) {
-      weights[i] /= sum;
-    }
-  }
-
-  void writeWeights(
-    Float64List output,
-    int ribbon,
-    double rotation,
-    double phase,
-  ) {
-    for (var band = 0; band < bands; band++) {
-      // Keep the random fields anchored across rotation wraps; temporal
-      // phases retain a seamless loop while each ribbon moves independently.
-      final angle =
-          phases[band] +
-          rotation * math.pi * 2 * frequencies[band] +
-          phase * (band + 1) * (band == 1 ? -1 : 1);
-      final offset = ribbon * 6 + band * 2;
-      output[offset] = weights[band] * math.cos(angle);
-      output[offset + 1] = weights[band] * math.sin(angle);
-    }
-  }
-
-  static const bands = 3;
-  late final List<double> frequencies;
-  late final List<double> phases;
-  late final List<double> weights;
-}
-
-/// Fixed, shared projection geometry with a palette-specific native mesh.
-/// State owns the native resource so theme changes and unmounting release it.
-class _SpiralMesh(
+/// The Barber Pole's two ribbons: fixed, shared projection geometry with a
+/// palette-specific native mesh. State owns the native resource so theme
+/// changes and unmounting release it.
+class _PoleMesh(
   final Color primary,
   final Color accent,
   final bool lightweight,
+
+  /// Whether the stripes curve as a turning pole shows them, or run
+  /// straight.
+  final bool curved,
 ) {
   this {
-    _source = lightweight ? _previewGeometry : _geometry;
+    _source = _geometries[(lightweight, curved)] ??= lightweight
+        ? _PoleGeometry(12, _previewStops, curved: curved)
+        : _PoleGeometry(20, _stops, curved: curved);
     _colors = Int32List(_source.shading.length);
     final seamColor = Color.lerp(primary, accent, 0.5)!;
     for (var i = 0; i < _colors.length; i++) {
@@ -1213,27 +961,31 @@ class _SpiralMesh(
   }
 
   static const turns = 6;
-  static final _geometry = _SpiralGeometry(20, const [
+  // Stops crowd toward each edge, where the crease between the ribbons
+  // shades over a few pixels.
+  static const _stops = <double>[
     0,
     0,
+    .015,
     .04,
-    .2,
+    .08,
+    .15,
+    .3,
     .45,
     .7,
+    .85,
+    .92,
     .96,
+    .985,
     1,
     1,
-  ]);
-  static final _previewGeometry = _SpiralGeometry(12, const [
-    0,
-    0,
-    .06,
-    .45,
-    .94,
-    1,
-    1,
-  ]);
-  late final _SpiralGeometry _source;
+  ];
+  static const _previewStops = <double>[0, 0, .03, .1, .45, .9, .97, 1, 1];
+
+  /// Each geometry, by lightness and stripe shape. None depends on the
+  /// colors, so a theme change only recolors it.
+  static final _geometries = <(bool, bool), _PoleGeometry>{};
+  late final _PoleGeometry _source;
   late final Int32List _colors;
   ui.Vertices? _vertices;
   (double, double, double)? _scale;
@@ -1266,8 +1018,8 @@ class _SpiralMesh(
     return _vertices!;
   }
 
-  bool matches(Color p, Color a, bool preview) =>
-      primary == p && accent == a && lightweight == preview;
+  bool matches(Color p, Color a, bool preview, bool curve) =>
+      primary == p && accent == a && lightweight == preview && curved == curve;
 
   void dispose() {
     _vertices?.dispose();
@@ -1275,20 +1027,28 @@ class _SpiralMesh(
   }
 }
 
-class _SpiralGeometry(int rows, List<double> ridgeStops) {
+/// Two ribbons wound around a pole, [rows] high from its top to its bottom,
+/// with columns across each ribbon at [ridgeStops]. [curved] edges follow
+/// the projection of a helix on a cylinder; straight ones join the same
+/// ends.
+class _PoleGeometry(int rows, List<double> ridgeStops, {required bool curved}) {
+  /// How quickly the crease fades into a ribbon, as a share of its width.
+  static const _crease = .035;
+
   this {
     final points = <double>[];
     final triangles = <int>[];
     final shades = <(bool, double, double, bool)>[];
     final insets = <(int, double, int)>[];
     edgeSlopes = List.generate(rows + 1, (row) {
+      if (!curved) return .5;
       final angle = -math.pi / 2 + row / rows * math.pi;
       final facing = math.max(math.cos(angle), math.sin(math.pi / (rows * 2)));
       return 1 / (math.pi * facing);
     }, growable: false);
     // Two leading turns cover the phase shift plus the projected helix bow.
     // One leading turn leaves the left edge uncovered near the cycle's end.
-    for (var turn = -2; turn <= _SpiralMesh.turns + 1; turn++) {
+    for (var turn = -2; turn <= _PoleMesh.turns + 1; turn++) {
       for (var ribbon = 0; ribbon < 2; ribbon++) {
         final start = shades.length;
         for (var row = 0; row <= rows; row++) {
@@ -1302,11 +1062,16 @@ class _SpiralGeometry(int rows, List<double> ridgeStops) {
               // near the cylinder's ends, where its projected slope is steep.
               insets.add((points.length, 1 - ridge * 2, row));
             }
-            final x = turn + ribbon * .5 + ridge * .5 + angle / (math.pi * 2);
+            // Half a turn from the top to the bottom, either way.
+            final slant = curved ? angle / (math.pi * 2) : (y - .5) * .5;
+            final x = turn + ribbon * .5 + ridge * .5 + slant;
             points.addAll([x, y]);
             final raised = math.sin(ridge * math.pi);
-            final highlight = raised * facing * .26;
-            final shadow = (1 - facing) * .38 + (1 - raised) * .14;
+            // A soft sheen along each ribbon's crown, and a faint narrow
+            // crease where the ribbons meet, which sets them apart in depth.
+            final crease = math.exp(-math.min(ridge, 1 - ridge) / _crease);
+            final highlight = raised * raised * facing * .12;
+            final shadow = (1 - facing) * .38 + crease * .08;
             final seam = column == 0 || column == ridgeStops.length - 1;
             shades.add((ribbon == 0, highlight, shadow, seam));
           }
@@ -1339,7 +1104,6 @@ class const GradientEffectPreview({
   super.key,
   required final GradientAnimation effect,
   final bool isSelected = false,
-  final bool isPlaying = true,
   final VoidCallback? onTap,
 }) extends StatelessWidget {
   @override
@@ -1355,7 +1119,6 @@ class const GradientEffectPreview({
           child: AnimatedGradientBar(
             theme: context.appTheme,
             animationStyle: effect,
-            isPlaying: isPlaying,
             autoPauseWhenNotVisible: true,
             optimizeForPreview: true,
           ),

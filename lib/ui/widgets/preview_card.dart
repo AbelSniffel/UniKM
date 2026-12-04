@@ -68,14 +68,16 @@ class const PreviewCard({
   final VoidCallback? onDoubleTap,
 
   /// A large icon in the bottom-right corner, which lights up to show the
-  /// card is selected, in place of the corner dot: a pale tint of the accent
-  /// glowing in the same colour, which stands out even where the accent
-  /// matches the background under it.
+  /// card is selected, in place of the corner dot: it turns
+  /// [selectedIconColor] and glows in the same colour.
   final IconData? icon,
 
   /// Null lets a menu grid provide the height.
   final double? height = defaultHeight,
   final Color? backgroundIconColor,
+
+  /// The [icon]'s colour while the card is selected; the accent by default.
+  final Color? selectedIconColor,
 
   /// Interactive preview content above the card ink (for example a switch).
   final Widget? foreground,
@@ -83,6 +85,9 @@ class const PreviewCard({
 }) extends StatefulWidget {
   /// A card's height in Settings.
   static const double defaultHeight = 68;
+
+  /// How strongly a selected card's [icon] glows.
+  static const double iconGlow = 0.45;
 
   @override
   State<PreviewCard> createState() => _PreviewCardState();
@@ -159,8 +164,8 @@ class _PreviewCardState extends State<PreviewCard> {
     // rounds that corner in line with the border and only its top-right
     // corner is its own.
     final scrim = theme.background.withValues(alpha: 0.6);
-    // A selected icon's colour and glow: a pale tint of the accent.
-    final litIcon = Color.lerp(theme.accent, Colors.white, 0.6)!;
+    // A selected icon's colour, and its glow's.
+    final litIcon = widget.selectedIconColor ?? theme.accent;
     final label = onSelection(
       (t) => Container(
         key: const ValueKey('preview-card-label'),
@@ -231,8 +236,10 @@ class _PreviewCardState extends State<PreviewCard> {
                               ? null
                               : [
                                   Shadow(
-                                    color: litIcon.withValues(alpha: 0.9 * t),
-                                    blurRadius: 12,
+                                    color: litIcon.withValues(
+                                      alpha: PreviewCard.iconGlow * t,
+                                    ),
+                                    blurRadius: 10,
                                   ),
                                 ],
                         ),

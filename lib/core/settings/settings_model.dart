@@ -67,14 +67,13 @@ enum GradientAnimation(final String displayName, final String description) {
   heart('Heart', 'Expanding heartbeat pulse'),
   scanner('Scanner', 'Bouncing scanner beam'),
   wave('Wave', 'Layered wave bands flowing across the bar'),
-  barberPole(
-    'Barber Pole',
-    'Moving diagonal theme colors with softly rounded shading',
+  blobs(
+    'Bubbles',
+    'A row of wobbling bubbles: first color, mix, second color, mix',
   ),
-  spiral('Spiral', 'Raised theme-color ribbons rotating around the bar axis'),
-  helix(
-    'Helix',
-    'Two twisting ribbons alternate over and under around a shared axis',
+  barberPole(
+    'Stripes',
+    'Raised theme-color stripes turning around the bar, straight or curved',
   ),
 }
 
@@ -154,6 +153,8 @@ class SettingsKeys._() {
   static const String gradientAnimationSpeed = 'gradient_animation_speed';
   // When true, gradient bars will swap the theme primary and accent colors
   static const String swapGradientColors = 'swap_gradient_colors';
+  // When true, the Barber Pole's stripes curve as a turning pole shows them
+  static const String curvedPoleStripes = 'curved_pole_stripes';
 
   // Game List
   static const String gameListViewMode = 'game_list_view_mode';
@@ -180,7 +181,6 @@ class SettingsKeys._() {
 
   // Device Sync
   static const String syncEnabled = 'sync_enabled';
-  static const String syncAutoOnStartup = 'sync_auto_on_startup';
   static const String syncDeviceId = 'sync_device_id';
   static const String syncTrustedPeersJson = 'sync_trusted_peers_json';
   static const String syncRevokedPeersJson = 'sync_revoked_peers_json';
@@ -255,7 +255,6 @@ class DefaultSettings._() {
 
   // Device Sync
   static const bool syncEnabled = false;
-  static const bool syncAutoOnStartup = false;
   static const String syncDeviceId = '';
   static const String syncTrustedPeersJson = '[]';
   static const String syncLastSyncAtIso = '';
@@ -276,6 +275,7 @@ Map<String, Object> get settingDefaults => {
   SettingsKeys.customThemes: <String>[],
   // Swap primary & accent used by gradient bars (off by default)
   SettingsKeys.swapGradientColors: false,
+  SettingsKeys.curvedPoleStripes: false,
   SettingsKeys.patternStrength: 1.0,
   SettingsKeys.seasonalPattern: true,
   SettingsKeys.showSeasonalPatterns: false,
@@ -295,7 +295,6 @@ Map<String, Object> get settingDefaults => {
   SettingsKeys.databasePath: '',
   SettingsKeys.recentDatabasePaths: const <String>[],
   SettingsKeys.syncEnabled: DefaultSettings.syncEnabled,
-  SettingsKeys.syncAutoOnStartup: DefaultSettings.syncAutoOnStartup,
   SettingsKeys.syncDeviceId: DefaultSettings.syncDeviceId,
   SettingsKeys.syncTrustedPeersJson: DefaultSettings.syncTrustedPeersJson,
   SettingsKeys.syncRevokedPeersJson: '[]',

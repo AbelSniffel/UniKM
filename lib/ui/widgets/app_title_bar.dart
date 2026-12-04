@@ -5,6 +5,7 @@ import 'package:window_manager/window_manager.dart';
 import '../../core/constants/app_constants.dart';
 import '../../core/theme/app_theme.dart';
 import '../../providers/app_providers.dart';
+import '../dialogs/backup_dialogs.dart' show createManualBackup;
 import '../dialogs/device_sync_dialog.dart';
 import '../dialogs/import_export_dialog.dart';
 import '../pages/settings_sections/database_section.dart'
@@ -95,11 +96,12 @@ class const AppTitleBar({super.key}) extends ConsumerWidget {
   }
 }
 
-/// Menu button with Import/Export options
-class const _MenuButton() extends StatelessWidget {
+/// Menu button with database options: import, export, change and back up.
+class const _MenuButton() extends ConsumerWidget {
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final theme = context.appTheme;
+    final databaseSwitching = ref.watch(databaseSwitchingProvider);
     return AppMenuAnchor(
       menuChildren: [
         for (final (icon, label, open) in <(IconData, String, VoidCallback)>[
@@ -125,6 +127,12 @@ class const _MenuButton() extends StatelessWidget {
             onPressed: open,
             child: Text(label),
           ),
+        appMenuItem(
+          theme,
+          leading: const Icon(Icons.backup, size: 18),
+          onPressed: databaseSwitching ? null : () => createManualBackup(ref),
+          child: const Text('Create Backup'),
+        ),
       ],
       builder: (context, controller, _) => _TitleBarActionButton(
         icon: Icons.menu,
@@ -144,7 +152,7 @@ class const _SyncButton() extends ConsumerWidget {
     );
 
     return Tooltip(
-      message: 'Device Sync',
+      message: 'Devices',
       child: _TitleBarActionButton(
         icon: icon,
         color: color?.withValues(alpha: 0.9),
