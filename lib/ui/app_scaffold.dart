@@ -20,6 +20,7 @@ import '../app/application/update_controller.dart';
 import '../providers/app_providers.dart';
 import '../core/models/device_sync_models.dart';
 import 'dialogs/incoming_pair_dialog.dart';
+import 'dialogs/old_app_dialog.dart';
 import 'dialogs/update_dialog.dart';
 import 'dialogs/dialog_gallery.dart' show withDialogGallery;
 import 'pages/add_games_page.dart';
@@ -75,6 +76,10 @@ class _AppScaffoldState extends ConsumerState<AppScaffold>
     _initWindow();
     _initAutoBackup();
     _initAutoUpdateChecks();
+    // UniKM 1.3.0 still installed beside this app holds the library.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) unawaited(showOldAppDialogIfInstalled(context, ref));
+    });
   }
 
   @override
@@ -563,6 +568,8 @@ class _AppScaffoldState extends ConsumerState<AppScaffold>
                   width: navWidth,
                   child: panel,
                 )
+              : position == NavBarPosition.bottom
+              ? _KeyboardLift(child: panel)
               : panel,
         ),
       );
@@ -613,6 +620,10 @@ class _AppScaffoldState extends ConsumerState<AppScaffold>
           : null,
       child: Scaffold(
         backgroundColor: theme.background,
+        // The soft keyboard's slide must not resize the shell each frame:
+        // _KeyboardLift moves the bottom panel with it, and
+        // _KeyboardInsetPages makes room for it in one step.
+        resizeToAvoidBottomInset: false,
         body: Stack(
           children: [
             Column(
@@ -640,7 +651,9 @@ class _AppScaffoldState extends ConsumerState<AppScaffold>
                                   // A fainter copy of the panels' pattern.
                                   child: PanelPatternSurface(
                                     page: true,
-                                    child: pagesStack,
+                                    child: _KeyboardInsetPages(
+                                      child: pagesStack,
+                                    ),
                                   ),
                                 ),
                               ),
@@ -717,6 +730,87 @@ class _AppScaffoldState extends ConsumerState<AppScaffold>
 /// Keeping all four position slots alive in the widget tree lets the outgoing
 /// panel play its exit animation at the same time as the incoming panel slides
 /// in, instead of the old panel instantly disappearing when the key changes.
+/// Moves the bottom navigation panel up with the soft keyboard, frame by
+/// frame, as a paint-only offset: nothing is laid out again on the way.
+class const _KeyboardLift({required final Widget child})
+    extends StatelessWidget {
+  @override
+  Widget build(BuildContext context) => Transform.translate(
+    offset: Offset(0, -MediaQuery.viewInsetsOf(context).bottom),
+    child: RepaintBoundary(child: child),
+  );
+}
+
+/// Keeps the pages clear of the soft keyboard without following its slide.
+///
+/// The keyboard reports a new inset on every frame of its animation. Resizing
+/// the shell for each one relaid out the whole page every frame, which
+/// stuttered on Android. [_KeyboardLift] now carries the bottom panel up
+/// with the keyboard, and the pages give up the keyboard's room in one step
+/// once it has settled, behind the panel and keyboard where it does not
+/// show. A closing keyboard frees the room at once, so the page is already
+/// there as the keyboard slides away.
+class const _KeyboardInsetPages({required final Widget child})
+    extends StatefulWidget {
+  @override
+  State<_KeyboardInsetPages> createState() => _KeyboardInsetPagesState();
+}
+
+class _KeyboardInsetPagesState extends State<_KeyboardInsetPages> {
+  /// Longer than the gap between two frames of the keyboard's slide.
+  static const _settleDelay = Duration(milliseconds: 80);
+
+  double _applied = 0;
+  double _latest = 0;
+  Timer? _settleTimer;
+
+  @override
+  void dispose() {
+    _settleTimer?.cancel();
+    super.dispose();
+  }
+
+  void _settle() {
+    if (!mounted || _latest == _applied) return;
+    final grew = _latest > _applied;
+    setState(() => _applied = _latest);
+    if (!grew) return;
+    // The focused field asked to be shown while the pages were still full
+    // height, so ask again once they have made room.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      FocusManager.instance.primaryFocus?.context
+          ?.findRenderObject()
+          ?.showOnScreen(
+            duration: const Duration(milliseconds: 150),
+            curve: Curves.easeOut,
+          );
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final inset = MediaQuery.viewInsetsOf(context).bottom;
+    if (inset != _latest) {
+      _latest = inset;
+      // Closing (or a shorter keyboard): give the room back now.
+      if (inset < _applied) _applied = 0;
+      _settleTimer?.cancel();
+      _settleTimer = Timer(_settleDelay, _settle);
+    }
+    // The pages' own MediaQuery no longer changes on each frame of the slide,
+    // so retained pages do not rebuild with it.
+    return Padding(
+      padding: EdgeInsets.only(bottom: _applied),
+      child: MediaQuery.removeViewInsets(
+        context: context,
+        removeBottom: true,
+        child: widget.child,
+      ),
+    );
+  }
+}
+
 class const _NavPositionSlot({
   super.key,
   required final NavBarPosition position,

@@ -190,12 +190,6 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         (settings) => (settings.navBarPosition, settings.navBarAppearance),
       ),
     );
-    // Narrow windows swap the section rail for a picker beside the search bar.
-    final narrow = isVeryNarrowAppLayout(
-      MediaQuery.sizeOf(context).width,
-      position: navigation.$1,
-      appearance: navigation.$2,
-    );
     final searchQuery = ref.watch(settingsPageSearchQueryProvider);
     final isSearching = searchQuery.isNotEmpty;
     final effectiveSection = isSearching ? 'all' : selectedSection;
@@ -207,25 +201,75 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
       isSearching: isSearching,
       onSectionSelected: selectSection,
     );
-    final body = _SettingsPageBody(
-      sectionIndex: _settingsRailSections.indexWhere(
-        (section) => section.$1 == effectiveSection,
-      ),
-      scrollController: _contentScrollController,
-      searchController: _searchController,
-      searchQuery: searchQuery,
-      selectedSection: selectedSection,
-      showSectionPicker: narrow,
-      onSectionSelected: isSearching ? null : selectSection,
-      onSearchChanged: (value) => ref
-          .read(settingsPageSearchQueryProvider.notifier)
-          .set(value.trim().toLowerCase()),
-      sections: effectiveSection == 'all'
-          ? _settingsSections
-          : _settingsSections.where((s) => s.id == selectedSection).toList(),
+    final sectionIndex = _settingsRailSections.indexWhere(
+      (section) => section.$1 == effectiveSection,
     );
+    final sections = effectiveSection == 'all'
+        ? _settingsSections
+        : _settingsSections.where((s) => s.id == selectedSection).toList();
+    void onSearchChanged(String value) => ref
+        .read(settingsPageSearchQueryProvider.notifier)
+        .set(value.trim().toLowerCase());
 
-    return Row(children: [if (!narrow) rail, body]);
+    // Narrow windows swap the section rail for a picker beside the search
+    // bar. Only crossing that width builds the page again: every other
+    // resize step just lays out the sections already built.
+    return _NarrowLayoutBuilder(
+      isNarrow: (width) => isVeryNarrowAppLayout(
+        width,
+        position: navigation.$1,
+        appearance: navigation.$2,
+      ),
+      builder: (narrow) => Row(
+        children: [
+          if (!narrow) rail,
+          _SettingsPageBody(
+            sectionIndex: sectionIndex,
+            scrollController: _contentScrollController,
+            searchController: _searchController,
+            searchQuery: searchQuery,
+            selectedSection: selectedSection,
+            showSectionPicker: narrow,
+            onSectionSelected: isSearching ? null : selectSection,
+            onSearchChanged: onSearchChanged,
+            sections: sections,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Builds [builder]'s tree for whether the window [isNarrow], and builds it
+/// again only when that answer changes or the page rebuilds, not on each
+/// step of a window resize. [builder] must not look anything up through a
+/// context: it would not be rebuilt when that changed.
+class const _NarrowLayoutBuilder({
+  required final bool Function(double width) isNarrow,
+  required final Widget Function(bool narrow) builder,
+}) extends StatefulWidget {
+  @override
+  State<_NarrowLayoutBuilder> createState() => _NarrowLayoutBuilderState();
+}
+
+class _NarrowLayoutBuilderState extends State<_NarrowLayoutBuilder> {
+  Widget? _built;
+  bool? _narrow;
+
+  @override
+  void didUpdateWidget(_NarrowLayoutBuilder oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _built = null;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final narrow = widget.isNarrow(MediaQuery.sizeOf(context).width);
+    if (_built == null || narrow != _narrow) {
+      _narrow = narrow;
+      _built = widget.builder(narrow);
+    }
+    return _built!;
   }
 }
 

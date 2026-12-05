@@ -48,6 +48,12 @@ class _UniKMBootstrapState extends ConsumerState<UniKMBootstrap>
   Object? _error;
   bool _booting = true;
 
+  /// A one-time step the open is taking, shown instead of the plain loading
+  /// message; null for a plain open.
+  DatabaseOpenStage? _openStage;
+  int _coversDone = 0;
+  int _coversTotal = 0;
+
   bool _bootstrapStarted = false;
   final Completer<BuildContext> _materialContextCompleter =
       Completer<BuildContext>();
@@ -143,13 +149,37 @@ class _UniKMBootstrapState extends ConsumerState<UniKMBootstrap>
   void _setBooting(bool booting, [Object? error]) => setState(() {
     _booting = booting;
     _error = error;
+    _openStage = null;
   });
+
+  /// Shows what a slow first open of an older database is doing.
+  void _showOpenProgress(
+    DatabaseOpenStage stage, {
+    int done = 0,
+    int total = 0,
+  }) {
+    if (!mounted) return;
+    setState(() {
+      _openStage = stage;
+      _coversDone = done;
+      _coversTotal = total;
+    });
+  }
+
+  String get _loadingMessage => switch (_openStage) {
+    null => 'Loading Database…',
+    DatabaseOpenStage.upgrading => 'Upgrading database to the new format…',
+    DatabaseOpenStage.movingCovers when _coversTotal > 0 =>
+      'Moving cover images ($_coversDone of $_coversTotal)…',
+    DatabaseOpenStage.movingCovers => 'Moving cover images…',
+  };
 
   /// Opens the configured database again from the start.
   Future<void> _restartBootstrap() {
     setState(() {
       _booting = true;
       _error = null;
+      _openStage = null;
       _bootstrapStarted = false;
     });
     return _bootstrap();
@@ -264,6 +294,7 @@ class _UniKMBootstrapState extends ConsumerState<UniKMBootstrap>
             final opened = await _sessionLoader.openEncrypted(
               baseDbPath,
               password,
+              onProgress: _showOpenProgress,
             );
             _activateDatabase(opened.database, opened.encryptedSession);
             break;
@@ -272,7 +303,10 @@ class _UniKMBootstrapState extends ConsumerState<UniKMBootstrap>
           }
         }
       } else {
-        final opened = await _sessionLoader.openPlain(baseDbPath);
+        final opened = await _sessionLoader.openPlain(
+          baseDbPath,
+          onProgress: _showOpenProgress,
+        );
         _activateDatabase(opened.database, null);
       }
 
@@ -484,6 +518,7 @@ class _UniKMBootstrapState extends ConsumerState<UniKMBootstrap>
               final opened = await _sessionLoader.openEncrypted(
                 baseDbPath,
                 password,
+                onProgress: _showOpenProgress,
               );
               newDb = opened.database;
               newSession = opened.encryptedSession;
@@ -499,6 +534,7 @@ class _UniKMBootstrapState extends ConsumerState<UniKMBootstrap>
           final opened = await _sessionLoader.openPlain(
             baseDbPath,
             mustExist: true,
+            onProgress: _showOpenProgress,
           );
           newDb = opened.database;
         }
@@ -602,9 +638,19 @@ class _UniKMBootstrapState extends ConsumerState<UniKMBootstrap>
                     const AppCircularProgressIndicator.page(),
                     const SizedBox(height: 16),
                     Text(
-                      'Loading Database…',
+                      _loadingMessage,
                       style: TextStyle(color: theme.textSecondary),
                     ),
+                    if (_openStage != null) ...[
+                      const SizedBox(height: kElementVSpacing),
+                      Text(
+                        'This happens once after an update.',
+                        style: TextStyle(
+                          color: theme.textSecondary,
+                          fontSize: 12,
+                        ),
+                      ),
+                    ],
                   ],
                 ),
               ),

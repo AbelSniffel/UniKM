@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Backup and device transfer from Android 12. Fingerprint unlock's stored
+     passwords (flutter_secure_storage namespace unikm_biometric_unlock) are
+     wrapped by a keystore key that is never copied, so they stay behind; the
+     restored app then asks for the password and can be paired again. -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="unikm_biometric_unlock.xml" />
+        <exclude domain="sharedpref" path="FlutterSecureKeyStorage:unikm_biometric_unlock.xml" />
+        <exclude domain="sharedpref" path="FlutterSecureStorageConfiguration:unikm_biometric_unlock.xml" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="unikm_biometric_unlock.xml" />
+        <exclude domain="sharedpref" path="FlutterSecureKeyStorage:unikm_biometric_unlock.xml" />
+        <exclude domain="sharedpref" path="FlutterSecureStorageConfiguration:unikm_biometric_unlock.xml" />
+    </device-transfer>
+</data-extraction-rules>

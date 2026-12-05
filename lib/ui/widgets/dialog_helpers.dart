@@ -141,6 +141,9 @@ class const DialogHeader({
 
   /// Defaults to the theme's primary text colour.
   final Color? titleColor,
+
+  /// Wraps a long title onto more lines instead of cutting it short.
+  final bool wrap = false,
 }) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
@@ -159,7 +162,7 @@ class const DialogHeader({
               fontSize: 16,
               fontWeight: FontWeight.w700,
             ),
-            overflow: TextOverflow.ellipsis,
+            overflow: wrap ? null : TextOverflow.ellipsis,
           ),
         ),
       ],

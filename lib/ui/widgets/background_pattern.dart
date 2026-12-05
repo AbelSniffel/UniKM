@@ -21,13 +21,22 @@ import '../../providers/app_providers.dart';
 /// band, when their height is finite), what one of its tiles depends on
 /// besides the pattern ([scope], with [id] telling layers apart), and how
 /// it paints an area around its origin.
+///
+/// A layer in a single color has it as its [tint] and paints in the ink it
+/// is given: white in its tiles, which take the color as they are drawn, so
+/// a theme change keeps them, or the color itself when painted directly.
+/// A tile it draws nothing in has [_blank] as its scope, and is skipped.
 typedef _Layer = ({
   Object id,
   Offset origin,
   Rect bounds,
   Object? Function(Rect tile) scope,
-  void Function(Canvas canvas, Rect area) paint,
+  Color? tint,
+  void Function(Canvas canvas, Rect area, Color ink) paint,
 });
+
+/// A [_Layer]'s scope for a tile it draws nothing in.
+const _blank = #blank;
 
 /// A part of a pattern that moves or changes while it animates: its layer
 /// in each of its [phases], which one shows a time in ([phase], in
@@ -203,10 +212,39 @@ class _RenderPanelPatternSurface(
   static void _recolorStale() {
     _recolorTimer = null;
     for (final surface in [..._stale]) {
-      surface
-        .._clearRecording()
-        ..markNeedsPaint();
+      surface._recordAgain();
     }
+  }
+
+  /// The window height Christmas's scene is sized for. While the window is
+  /// dragged to new heights, frame after frame, the scene keeps the size it
+  /// had, standing on the moving bottom edge, and is drawn at its new size
+  /// once the drag rests for [_sceneSettle]: redrawing the scene at every
+  /// step of a drag made each frame several times slower on a weak GPU. A
+  /// single change, like maximizing, resizes it at once.
+  static double? _sceneHeight;
+  static DateTime? _heightChangedAt;
+  static Timer? _sceneTimer;
+  static const _sceneSettle = Duration(milliseconds: 200);
+
+  static double _sceneHeightFor(double height) {
+    final current = _sceneHeight;
+    if (current == null || current == height) return _sceneHeight = height;
+    final now = clock.now();
+    final last = _heightChangedAt;
+    _heightChangedAt = now;
+    if (last == null || now.difference(last) > _sceneSettle) {
+      return _sceneHeight = height;
+    }
+    _sceneTimer?.cancel();
+    _sceneTimer = Timer(_sceneSettle, () {
+      _sceneTimer = null;
+      _sceneHeight = null;
+      for (final surface in _surfaces) {
+        if (surface._recording != null) surface._recordAgain();
+      }
+    });
+    return current;
   }
 
   /// Links nothing, for a surface outside any [PanelPatternWindow].
@@ -248,10 +286,7 @@ class _RenderPanelPatternSurface(
   set recolorLater(bool value) {
     if (value == _recolorLater) return;
     _recolorLater = value;
-    if (!value && _stale.contains(this)) {
-      _clearRecording();
-      markNeedsPaint();
-    }
+    if (!value && _stale.contains(this)) _recordAgain();
   }
 
   // Painted under the recording, whose tiles hold only the pattern; a page
@@ -274,8 +309,9 @@ class _RenderPanelPatternSurface(
       _recolorTimer = Timer(_recolorDelay, _recolorStale);
       return;
     }
-    _clearRecording();
     if (wasVisible != value.isVisible) markNeedsCompositingBitsUpdate();
+    if (value.isVisible) return _recordAgain();
+    _clearRecording();
     markNeedsPaint();
   }
 
@@ -310,6 +346,14 @@ class _RenderPanelPatternSurface(
         recorded.top <= area.top &&
         recorded.right >= area.right &&
         recorded.bottom >= area.bottom;
+  }
+
+  /// Records again when next painted. The tiles stay held until then, so
+  /// the new recording keeps those it shares with this one, like a tinted
+  /// layer's across a theme change.
+  void _recordAgain() {
+    _recordedArea = null;
+    markNeedsPaint();
   }
 
   void _clearRecording() {
@@ -378,6 +422,10 @@ class _RenderPanelPatternSurface(
       _stopAnimating();
       _carried = Duration.zero;
       _elapsed = 0;
+      _sceneTimer?.cancel();
+      _sceneTimer = null;
+      _sceneHeight = null;
+      _heightChangedAt = null;
     }
     _window = null;
     // Redrawn in its current colors if it attaches again.
@@ -398,13 +446,18 @@ class _RenderPanelPatternSurface(
   void _record(Rect area) {
     final recorded = area.inflate(_margin);
     final window = _windowSize;
-    final pattern = _pattern._key;
+    final pattern = _pattern;
     final recorder = ui.PictureRecorder();
     // Hold the new tiles before letting go of the old, to keep shared ones.
     final tiles = _PatternTiles.paint(
       Canvas(recorder),
       pattern,
-      _pattern._layers(window),
+      _pattern._layers(
+        window,
+        sceneHeight: pattern.style == NavPanelOverlayStyle.christmas
+            ? _sceneHeightFor(window.height)
+            : null,
+      ),
       recorded,
       _pixelRatio,
     );
@@ -538,7 +591,9 @@ int get debugPatternTilesDrawn => _PatternTiles._drawn;
 /// them shares. A square is a whole number of physical pixels, placed on
 /// physical pixels, and holds only the pattern: a surface paints its color
 /// under it, so a color change keeps the tiles. A layer drawn in a band has
-/// one row of tiles, as tall as the band.
+/// one row of tiles, as tall as the band. A tinted layer's tiles hold its
+/// shapes in white and take its tint as they are drawn, so they serve every
+/// theme.
 abstract final class _PatternTiles {
   /// A tile's side, in physical pixels.
   static const _side = 512;
@@ -554,11 +609,11 @@ abstract final class _PatternTiles {
   static final _paint = Paint()..filterQuality = FilterQuality.none;
   static var _drawn = 0;
 
-  /// Draws [layers] of the [pattern] (its key) over [area] of the window
-  /// and returns the tiles it holds, for [release].
+  /// Draws [layers] of the [pattern] over [area] of the window and returns
+  /// the tiles it holds, for [release].
   static List<Record> paint(
     Canvas canvas,
-    Record pattern,
+    BackgroundPatternPainter pattern,
     List<_Layer> layers,
     Rect area,
     double pixelRatio,
@@ -572,6 +627,17 @@ abstract final class _PatternTiles {
     for (final layer in layers) {
       final origin = Offset(snap(layer.origin.dx), snap(layer.origin.dy));
       final bounds = layer.bounds;
+      final tint = layer.tint;
+      final shapes = tint == null ? pattern._key : pattern._shapes;
+      // White tiles are already in their tint.
+      final paint = tint == null || tint == Colors.white
+          ? _paint
+          : (Paint()
+              ..filterQuality = FilterQuality.none
+              ..colorFilter = ColorFilter.mode(
+                tint.withValues(alpha: 1),
+                BlendMode.srcIn,
+              ));
       final local = area.shift(-origin).intersect(bounds);
       if (local.isEmpty) continue;
       final band = bounds.height.isFinite;
@@ -594,14 +660,16 @@ abstract final class _PatternTiles {
             extent,
             height,
           );
-          final key = (pattern, pixelRatio, layer.id, x, y, layer.scope(tile));
+          final scope = layer.scope(tile);
+          if (scope == _blank) continue;
+          final key = (shapes, pixelRatio, layer.id, x, y, scope);
           _holders[key] = (_holders[key] ?? 0) + 1;
           _unheld.remove(key);
           held.add(key);
           canvas.drawImage(
             _images[key] ??= _draw(layer, tile, pixelRatio, pixels),
             (origin + tile.topLeft) * pixelRatio,
-            _paint,
+            paint,
           );
         }
       }
@@ -621,7 +689,7 @@ abstract final class _PatternTiles {
     final canvas = Canvas(recorder)
       ..scale(pixelRatio)
       ..translate(-tile.left, -tile.top);
-    layer.paint(canvas, tile);
+    layer.paint(canvas, tile, Colors.white);
     final picture = recorder.endRecording();
     final image = picture.toImageSync(_side, height);
     picture.dispose();
@@ -689,7 +757,7 @@ class const BackgroundPatternPainter({
       canvas
         ..save()
         ..translate(layer.origin.dx, layer.origin.dy);
-      layer.paint(canvas, local);
+      layer.paint(canvas, local, layer.tint ?? Colors.white);
       canvas.restore();
     }
   }
@@ -705,8 +773,10 @@ class const BackgroundPatternPainter({
   /// tiles: Christmas's and Halloween's scenes on the bottom edge, with
   /// Halloween's webs in the top corners; other styles' one layer, fixed to
   /// the window's origin.
-  List<_Layer> _layers(Size window) => switch (style) {
-    NavPanelOverlayStyle.christmas => _ground(window),
+  /// Christmas's scene is sized for a window [sceneHeight] tall, while a
+  /// drag settles; the window's own height by default.
+  List<_Layer> _layers(Size window, {double? sceneHeight}) => switch (style) {
+    NavPanelOverlayStyle.christmas => _ground(window, sceneHeight),
     NavPanelOverlayStyle.halloween => [..._graveyard(window), ..._webs(window)],
     _ => [
       (
@@ -714,7 +784,8 @@ class const BackgroundPatternPainter({
         origin: Offset.zero,
         bounds: _everywhere,
         scope: (_) => null,
-        paint: _paintField,
+        tint: null,
+        paint: (canvas, area, _) => _paintField(canvas, area),
       ),
     ],
   };
@@ -754,8 +825,10 @@ class const BackgroundPatternPainter({
   /// size follows the window, which stops changing once the window is tall
   /// enough, so a resize moves its tiles rather than redrawing them; only
   /// the top row, whose stars stay clear of the lights, follows its height.
-  List<_Layer> _ground(Size window) {
-    final size = _sceneSize(window);
+  List<_Layer> _ground(Size window, [double? sceneHeight]) {
+    final size = _sceneSize(
+      sceneHeight == null ? window : Size(window.width, sceneHeight),
+    );
     // Up to the topper's glow; stars stay clear of the lights.
     return _scene(
       window,
@@ -802,14 +875,17 @@ class const BackgroundPatternPainter({
           final last = (tile.bottom / cell).ceil() + 1;
           return (band.clamp(first, last), clear?.clamp(first, last));
         },
-        paint: (canvas, area) => _paintGlints(canvas, area, clear, band),
+        tint: theme.accent,
+        paint: (canvas, area, ink) =>
+            _paintGlints(canvas, area, clear, band, ink),
       ),
       (
         id: id,
         origin: origin,
         bounds: Rect.fromLTRB(double.negativeInfinity, top, double.infinity, 0),
         scope: (_) => (height, from),
-        paint: (canvas, area) => paint(canvas, area, from),
+        tint: null,
+        paint: (canvas, area, _) => paint(canvas, area, from),
       ),
     ];
   }
@@ -850,7 +926,9 @@ class const BackgroundPatternPainter({
               origin: Offset.zero,
               bounds: _everywhere,
               scope: (_) => null,
-              paint: (canvas, area) => _paintFlurry(canvas, area, index),
+              tint: theme.accent,
+              paint: (canvas, area, ink) =>
+                  _paintFlurry(canvas, area, index, ink),
             ),
           ],
           span: Offset(0, flurry.cell * flurry.rows),
@@ -897,7 +975,8 @@ class const BackgroundPatternPainter({
         final last = (tile.right / _bulbGap).ceil() + 1;
         return (phase, bulbs.clamp(first, last));
       },
-      paint: (canvas, area) => _paintLights(canvas, area, bulbs, phase),
+      tint: null,
+      paint: (canvas, area, _) => _paintLights(canvas, area, bulbs, phase),
     );
   }
 
@@ -1147,7 +1226,8 @@ class const BackgroundPatternPainter({
           origin: corner,
           bounds: Rect.fromPoints(Offset.zero, into * span).inflate(4),
           scope: (_) => span,
-          paint: (canvas, area) {
+          tint: null,
+          paint: (canvas, area, _) {
             final silk = Path();
             _addWeb(silk, Offset.zero, into, span);
             canvas.drawPath(silk, _silk);
@@ -1573,8 +1653,10 @@ class const BackgroundPatternPainter({
               double.infinity,
               0,
             ),
-            scope: (tile) => _lanterns(tile, size).isEmpty ? null : size,
-            paint: (canvas, area) => _paintLanterns(canvas, area, size, phase),
+            scope: (tile) => _lanterns(tile, size).isEmpty ? _blank : size,
+            tint: null,
+            paint: (canvas, area, _) =>
+                _paintLanterns(canvas, area, size, phase),
           ),
       ],
       span: Offset.zero,
@@ -1635,7 +1717,8 @@ class const BackgroundPatternPainter({
             0,
           ),
           scope: (_) => size,
-          paint: (canvas, area) => _paintFog(canvas, area, size),
+          tint: Colors.white,
+          paint: (canvas, area, _) => _paintFog(canvas, area, size),
         ),
       ],
       span: const Offset(-_fogPeriod, 0),
@@ -1701,7 +1784,9 @@ class const BackgroundPatternPainter({
             (tile.top / cell).floor() - 1,
             (tile.bottom / cell).ceil() + 1,
           ),
-          paint: (canvas, area) => _paintSwarm(canvas, area, swarm, rows),
+          tint: theme.secondary,
+          paint: (canvas, area, ink) =>
+              _paintSwarm(canvas, area, swarm, rows, ink),
         ),
       ],
       span: Offset(speed.sign * period, 0),
@@ -1710,7 +1795,7 @@ class const BackgroundPatternPainter({
     );
   }
 
-  void _paintSwarm(Canvas canvas, Rect area, int swarm, int rows) {
+  void _paintSwarm(Canvas canvas, Rect area, int swarm, int rows, Color ink) {
     final (:cell, :size, :cols, :alpha, :fill, speed: _) = _swarms[swarm];
     final bats = Path();
     for (
@@ -1745,7 +1830,7 @@ class const BackgroundPatternPainter({
     }
     canvas.drawPath(
       bats,
-      Paint()..color = _tone(theme.secondary, _tierAlphas.first * alpha),
+      Paint()..color = _tone(ink, _tierAlphas.first * alpha),
     );
   }
 
@@ -1900,8 +1985,9 @@ class const BackgroundPatternPainter({
             double.infinity,
             0,
           ),
-          scope: (tile) => _ghostsIn(tile, size, group).isEmpty ? null : size,
-          paint: (canvas, area) => _paintGhosts(canvas, area, size, group),
+          scope: (tile) => _ghostsIn(tile, size, group).isEmpty ? _blank : size,
+          tint: null,
+          paint: (canvas, area, _) => _paintGhosts(canvas, area, size, group),
         ),
       ],
       span: const Offset(0, _hover),
@@ -1980,7 +2066,8 @@ class const BackgroundPatternPainter({
             hang.dy + radius * 3,
           ),
           scope: (_) => (reach, radius),
-          paint: (canvas, area) {
+          tint: null,
+          paint: (canvas, area, _) {
             // From the window's top edge, however far it has lowered.
             final top = math.max(-drop, area.top);
             final body = Path();
@@ -2171,9 +2258,12 @@ class const BackgroundPatternPainter({
     ]) {
       canvas.drawPath(path, cover..color = color);
     }
-    canvas.restore();
-    _glow(canvas, topper, theme.accent, large * 1.5, 4 + big * 0.06);
-    canvas.drawPath(topper, Paint()..color = theme.accent);
+    // A little brighter than the brightest star in the sky, as nearer, and
+    // in place of the tree's tip, which would show through it.
+    _glow(canvas, topper, theme.accent, medium * 1.9, 4 + big * 0.06);
+    canvas
+      ..drawPath(topper, cover..color = _tone(theme.accent, medium * 2.75))
+      ..restore();
   }
 
   /// Adds a mountain range standing on the ground to [rock], with snow on
@@ -2272,7 +2362,7 @@ class const BackgroundPatternPainter({
   /// sideways by its own amount and each flake sits anywhere in its cell,
   /// at its own size and turn, so neither rows nor columns show; rows
   /// repeat after the flurry's period.
-  void _paintFlurry(Canvas canvas, Rect area, int flurry) {
+  void _paintFlurry(Canvas canvas, Rect area, int flurry, Color ink) {
     final (:cell, :size, :rows, :alpha, :fill, speed: _) = _flurries[flurry];
     final flakes = Path();
     for (
@@ -2305,7 +2395,7 @@ class const BackgroundPatternPainter({
     canvas.drawPath(
       flakes,
       Paint()
-        ..color = _tone(theme.accent, _tierAlphas.first * alpha)
+        ..color = _tone(ink, _tierAlphas.first * alpha)
         ..style = PaintingStyle.stroke
         ..strokeWidth = size < 10 ? 1.2 : 1.6
         ..strokeCap = StrokeCap.round,
@@ -2340,8 +2430,15 @@ class const BackgroundPatternPainter({
 
   /// Tiny stars over [area] in the rows of their grid [from] one row [to]
   /// another (either open): mostly small and faint, a few larger ones
-  /// glowing.
-  void _paintGlints(Canvas canvas, Rect area, int? from, [int? to]) {
+  /// glowing. In [ink], the accent unless given.
+  void _paintGlints(
+    Canvas canvas,
+    Rect area,
+    int? from, [
+    int? to,
+    Color? ink,
+  ]) {
+    final color = ink ?? theme.accent;
     final [bright, faint] = [Path(), Path()];
     _scatterStars(
       area,
@@ -2352,10 +2449,10 @@ class const BackgroundPatternPainter({
           _addStar(size > 0.6 ? bright : faint, center, radius),
     );
     final medium = _tierAlphas[1];
-    _glow(canvas, bright, theme.accent, medium * 1.4, 3);
+    _glow(canvas, bright, color, medium * 1.4, 3);
     canvas
-      ..drawPath(bright, Paint()..color = _tone(theme.accent, medium * 1.3))
-      ..drawPath(faint, Paint()..color = _tone(theme.accent, medium * 0.8));
+      ..drawPath(bright, Paint()..color = _tone(color, medium * 1.3))
+      ..drawPath(faint, Paint()..color = _tone(color, medium * 0.8));
   }
 
   /// Half the span between the lights' hooks: a bulb hangs at every hook
@@ -2486,10 +2583,12 @@ class const BackgroundPatternPainter({
     style,
   );
 
+  /// What this draws, but not in which colors: what tinted layers' tiles
+  /// depend on.
+  Record get _shapes => (preview, strength, angle, wave, style);
+
   /// Whether this draws the same shapes as [other], only in other colors.
-  bool sameShapes(BackgroundPatternPainter other) =>
-      (preview, strength, angle, wave, style) ==
-      (other.preview, other.strength, other.angle, other.wave, other.style);
+  bool sameShapes(BackgroundPatternPainter other) => _shapes == other._shapes;
 
   @override
   bool shouldRepaint(covariant BackgroundPatternPainter oldDelegate) =>

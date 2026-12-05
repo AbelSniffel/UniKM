@@ -72,15 +72,9 @@ final gameLibraryScrollOffsetProvider = sessionValueProvider(0.0);
 /// library, or on very narrow layouts in the panel below the toolbar. Both
 /// follow this one state, so changing layout keeps them open or closed.
 ///
-/// Null until the library first shows, then set by its layout: open as a
-/// sidebar, closed below the toolbar, where it would cover the library. Read
-/// it through [homeFiltersOpen].
-final homeFiltersOpenProvider = sessionValueProvider<bool?>(null);
-
-/// Whether the library's filters are open, given whether the layout is very
-/// narrow until [homeFiltersOpenProvider] is set.
-bool homeFiltersOpen(bool? open, {required bool veryNarrow}) =>
-    open ?? !veryNarrow;
+/// Closed at launch, so the library starts with its full width; only the
+/// filters button opens it. Kept for the app session, not saved.
+final homeFiltersOpenProvider = sessionValueProvider(false);
 
 final settingsPageSelectedSectionProvider = sessionValueProvider('all');
 

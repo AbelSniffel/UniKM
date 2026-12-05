@@ -172,6 +172,10 @@ class DeviceSyncNotifier extends AsyncNotifier<DeviceSyncSnapshot> {
     // from the transport layer.
     _eventsSub = service.syncEvents.listen(_onSyncEvent);
 
+    // Loading may save settings straight away, such as the device ID a fresh
+    // install creates. Riverpod refuses writes to other providers while this
+    // build runs synchronously, so the load starts after a microtask.
+    await Future<void>.microtask(() {});
     final snapshot = await service.loadSnapshot();
     _ensureBackgroundTimer(snapshot);
     if (snapshot.enabled) {

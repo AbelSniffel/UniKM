@@ -8,6 +8,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/services/deadline_notification_service.dart';
 import '../../core/settings/settings_model.dart';
+import '../../features/sync/domain/sync_ports.dart';
 import '../../providers/app_providers.dart';
 import '../../app/application/update_controller.dart';
 import '../dialogs/dialog_gallery.dart';
@@ -363,7 +364,8 @@ class _DevWindowOverlayState extends ConsumerState<DevWindowOverlay> {
               () => _firewallAction(
                 (sync) => sync.grantFirewallAccess(),
                 'Could not add firewall rules.',
-                command: 'sudo ufw allow 45871/udp && sudo ufw allow 45872/tcp',
+                command:
+                    'sudo ufw allow ${SyncPorts.discovery}/udp && sudo ufw allow ${SyncPorts.transfer}/tcp',
                 success:
                     'Firewall rules added for UniKM (ufw/firewalld/iptables).',
               ),
@@ -374,7 +376,8 @@ class _DevWindowOverlayState extends ConsumerState<DevWindowOverlay> {
               () => _firewallAction(
                 (sync) => sync.clearLinuxFirewallAccess(),
                 'Could not remove firewall rules.',
-                command: 'sudo ufw delete allow 45871/udp && sudo ufw delete allow 45872/tcp',
+                command:
+                    'sudo ufw delete allow ${SyncPorts.discovery}/udp && sudo ufw delete allow ${SyncPorts.transfer}/tcp',
                 success: 'Firewall rules removed for UniKM.',
               ),
             ),

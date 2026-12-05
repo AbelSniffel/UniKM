@@ -143,6 +143,16 @@ Future<void> showImportDialog(BuildContext context) => showAppDialog<void>(
   builder: (ctx) => const ImportDialog(),
 );
 
+/// Imports [path] at once, merging it into the library, with the Import
+/// dialog showing its progress; true once it succeeded.
+Future<bool> importFileNow(BuildContext context, String path) async =>
+    await showAppDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => ImportDialog(initialFile: path),
+    ) ??
+    false;
+
 /// Export dialog
 class const ExportDialog({super.key}) extends ConsumerStatefulWidget {
   @override
@@ -352,7 +362,12 @@ class _ExportDialogState extends ConsumerState<ExportDialog> {
 }
 
 /// Import dialog
-class const ImportDialog({super.key}) extends ConsumerStatefulWidget {
+class const ImportDialog({
+  super.key,
+
+  /// Selected and imported at once, in Merge mode.
+  final String? initialFile,
+}) extends ConsumerStatefulWidget {
   @override
   ConsumerState<ImportDialog> createState() => _ImportDialogState();
 }
@@ -373,6 +388,24 @@ class _ImportDialogState extends ConsumerState<ImportDialog> {
   double? _importProgress;
   String _importSummary = 'Import completed';
   LegacyDbConversionResult? _legacyConversion;
+
+  @override
+  void initState() {
+    super.initState();
+    final initialFile = widget.initialFile;
+    if (initialFile == null) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted) return;
+      await _handleSelectedFilePath(initialFile);
+      if (!mounted) return;
+      if (_selectedFile == initialFile) {
+        await _import();
+      } else {
+        // Not a file it imports; its error is showing.
+        Navigator.pop(context, false);
+      }
+    });
+  }
 
   void _checkImport() {
     if (_cancelRequested ||
@@ -635,7 +668,7 @@ class _ImportDialogState extends ConsumerState<ImportDialog> {
           dbPath: _selectedFile!,
         );
       }
-      if (mounted) Navigator.pop(context);
+      if (mounted) Navigator.pop(context, true);
     } catch (error) {
       final cancelled = error is ImportCancelled;
       if (cancelled) {

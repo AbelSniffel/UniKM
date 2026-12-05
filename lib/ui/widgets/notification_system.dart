@@ -4,6 +4,7 @@ library;
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:clock/clock.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:material_ui/material_ui.dart';
@@ -230,7 +231,7 @@ class NotificationManager._() {
       onSecondaryAction: onSecondaryAction,
       dismissible: dismissible,
       autoDismiss: autoDismisses
-          ? (start: DateTime.now(), length: dismissAfter)
+          ? (start: clock.now(), length: dismissAfter)
           : null,
     );
 
@@ -267,7 +268,7 @@ class NotificationManager._() {
         ? changed
         : changed.copyWith(
             autoDismiss: reschedules
-                ? (start: DateTime.now(), length: autoDismissAfter)
+                ? (start: clock.now(), length: autoDismissAfter)
                 : null,
             clearAutoDismiss: !reschedules,
           );
@@ -295,7 +296,7 @@ class NotificationManager._() {
       return;
     }
     _dismissTimers.remove(id)?.cancel();
-    _pausedElapsed[id] = DateTime.now().difference(schedule.start);
+    _pausedElapsed[id] = clock.now().difference(schedule.start);
   }
 
   /// Carries on a paused auto-dismiss for the time it had left.
@@ -308,7 +309,7 @@ class NotificationManager._() {
     // Moving the start keeps the countdown line where it stopped.
     _notifications[index] = _notifications[index].copyWith(
       autoDismiss: (
-        start: DateTime.now().subtract(elapsed),
+        start: clock.now().subtract(elapsed),
         length: schedule.length,
       ),
     );
@@ -553,7 +554,7 @@ class _NotificationToastState extends State<NotificationToast>
       _countdown.stop();
       return;
     }
-    final elapsed = DateTime.now().difference(schedule.start);
+    final elapsed = clock.now().difference(schedule.start);
     _countdown
       ..duration = schedule.length
       ..value = elapsed.inMicroseconds / schedule.length.inMicroseconds

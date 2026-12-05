@@ -49,10 +49,7 @@ class _HomeHeaderState extends ConsumerState<HomeHeader>
   final ScrollController _filtersScrollController = ScrollController();
   late final AnimationController _filterPanelController;
 
-  bool get _filtersOpen => homeFiltersOpen(
-    ref.read(homeFiltersOpenProvider),
-    veryNarrow: widget.isVeryNarrowLayout,
-  );
+  bool get _filtersOpen => ref.read(homeFiltersOpenProvider);
 
   @override
   void initState() {
@@ -62,14 +59,6 @@ class _HomeHeaderState extends ConsumerState<HomeHeader>
       duration: kFilterExpandAnimation,
       value: _filtersOpen ? 1 : 0,
     );
-    // The first layout settles the shared state; it cannot change while the
-    // tree builds.
-    if (ref.read(homeFiltersOpenProvider) == null) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted || ref.read(homeFiltersOpenProvider) != null) return;
-        ref.read(homeFiltersOpenProvider.notifier).set(_filtersOpen);
-      });
-    }
   }
 
   @override
@@ -101,13 +90,10 @@ class _HomeHeaderState extends ConsumerState<HomeHeader>
   Widget build(BuildContext context) {
     // Follows the shared state while wide too, so the panel is already open
     // or closed when the layout turns very narrow.
-    ref.listen<bool?>(
+    ref.listen<bool>(
       homeFiltersOpenProvider,
-      (_, open) => animateHomeFilterReveal(
-        context,
-        _filterPanelController,
-        show: homeFiltersOpen(open, veryNarrow: widget.isVeryNarrowLayout),
-      ),
+      (_, open) =>
+          animateHomeFilterReveal(context, _filterPanelController, show: open),
     );
     final theme = ref.watch(themeProvider);
     final platformFilter = ref.watch(
@@ -179,9 +165,8 @@ class _HomeHeaderState extends ConsumerState<HomeHeader>
                                   child: Consumer(
                                     builder: (context, ref, panel) =>
                                         IgnorePointer(
-                                          ignoring: !homeFiltersOpen(
-                                            ref.watch(homeFiltersOpenProvider),
-                                            veryNarrow: true,
+                                          ignoring: !ref.watch(
+                                            homeFiltersOpenProvider,
                                           ),
                                           child: panel,
                                         ),
@@ -295,10 +280,7 @@ class _HomeHeaderState extends ConsumerState<HomeHeader>
           _showFiltersContextMenu(details.globalPosition, theme, filters),
       child: Consumer(
         builder: (context, ref, _) => button(
-          homeFiltersOpen(
-            ref.watch(homeFiltersOpenProvider),
-            veryNarrow: widget.isVeryNarrowLayout,
-          ),
+          ref.watch(homeFiltersOpenProvider),
           // While open, a chevron towards the filters: up to the panel
           // below the toolbar, or right to the sidebar.
           widget.isVeryNarrowLayout ? Icons.expand_less : Icons.chevron_right,

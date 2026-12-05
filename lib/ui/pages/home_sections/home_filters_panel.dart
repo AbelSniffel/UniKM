@@ -396,16 +396,13 @@ class _HomeFilterSidebarLayoutState
     with SingleTickerProviderStateMixin {
   late final AnimationController _controller;
 
-  bool _open(bool? open) =>
-      homeFiltersOpen(open, veryNarrow: !widget.showSidebar);
-
   @override
   void initState() {
     super.initState();
     _controller = AnimationController(
       vsync: this,
       duration: kFilterExpandAnimation,
-      value: _open(ref.read(homeFiltersOpenProvider)) ? 1 : 0,
+      value: ref.read(homeFiltersOpenProvider) ? 1 : 0,
     );
   }
 
@@ -417,12 +414,11 @@ class _HomeFilterSidebarLayoutState
 
   @override
   Widget build(BuildContext context) {
-    ref.listen<bool?>(
+    ref.listen<bool>(
       homeFiltersOpenProvider,
-      (_, open) =>
-          animateHomeFilterReveal(context, _controller, show: _open(open)),
+      (_, open) => animateHomeFilterReveal(context, _controller, show: open),
     );
-    final open = _open(ref.watch(homeFiltersOpenProvider));
+    final open = ref.watch(homeFiltersOpenProvider);
     // Built once here, so each frame of the slide only moves them.
     final library = widget.child;
     final sidebar = ExcludeFocus(

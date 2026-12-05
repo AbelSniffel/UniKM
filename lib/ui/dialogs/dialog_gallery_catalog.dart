@@ -13,6 +13,7 @@ import '../../core/services/steam_service.dart';
 import '../../core/services/update_service.dart';
 import '../../core/settings/settings_model.dart';
 import '../../core/theme/app_theme.dart';
+import '../../features/sync/domain/sync_ports.dart';
 import '../../models/game.dart';
 import '../../providers/app_providers.dart';
 import '../pages/add_games_page.dart';
@@ -32,6 +33,7 @@ import 'game_editor_dialog.dart';
 import 'import_export_dialog.dart';
 import 'incoming_pair_dialog.dart';
 import 'legacy_conversion_dialog.dart';
+import 'old_app_dialog.dart';
 import 'steam_lookup_dialog.dart';
 import 'update_dialog.dart';
 
@@ -86,7 +88,7 @@ const galleryPeer = DiscoveredSyncPeer(
   id: 'preview-laptop',
   name: 'Living room laptop',
   host: '192.0.2.10',
-  port: 45871,
+  port: SyncPorts.discovery,
   deviceType: SyncDeviceType.desktop,
 );
 final galleryBackup = BackupInfo(
@@ -288,6 +290,7 @@ List<DialogGalleryEntry> buildDialogGalleryCatalog() => [
     ),
   ),
   DialogGalleryEntry('device-sync', 'Devices', showDeviceSyncDialog),
+  DialogGalleryEntry('old-app', 'Move from UniKM 1.3.0', showOldAppDialog),
   DialogGalleryEntry(
     'sync-direction',
     'Sync direction',

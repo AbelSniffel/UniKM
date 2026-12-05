@@ -56,8 +56,12 @@ class AppDatabase extends _$AppDatabase {
   /// Constructor for opening a specific database file
   AppDatabase.fromFile(File file) : super(_nativeConnection(file));
 
+  /// The schema this build writes; files with a lower version are upgraded
+  /// when opened.
+  static const int currentSchemaVersion = 10;
+
   @override
-  int get schemaVersion => 10;
+  int get schemaVersion => currentSchemaVersion;
 
   /// Initialize database with defaults (call once at app startup)
   Future<void> initDefaults() async {

@@ -1,0 +1,27 @@
+name: Portable Linux
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.0'
+          channel: stable
+          cache: true
+      - name: Install Linux build dependencies
+        run: sudo apt-get update && sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev libstdc++-12-dev binutils
+      - run: flutter pub get
+      - run: flutter build linux --release
+      - name: Verify portable CPU requirements
+        run: bash tools/check_linux_isa.sh build/linux/x64/release/bundle
+      - name: Archive complete application bundle
+        run: tar -czf UniKM_Linux_Portable.tar.gz -C build/linux/x64/release/bundle .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: UniKM-Linux-Portable
+          path: UniKM_Linux_Portable.tar.gz

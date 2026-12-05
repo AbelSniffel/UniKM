@@ -17,6 +17,7 @@ import '../../providers/app_providers.dart';
 import '../../features/sync/domain/sync_ports.dart';
 import '../../features/sync/domain/sync_revocation.dart';
 
+import '../constants/app_constants.dart';
 import '../database/database.dart';
 import '../models/device_sync_models.dart';
 import '../settings/settings_model.dart';
@@ -1430,12 +1431,7 @@ class DeviceSyncService({
     required String? remoteDbName,
   }) async {
     final name = (remoteDbName ?? '').trim();
-    final currentBasePath = _setting<String>(SettingsKeys.databasePath).trim();
-    if (name.isEmpty ||
-        currentBasePath.isEmpty ||
-        p.basename(currentBasePath) == name) {
-      return;
-    }
+    if (name.isEmpty || _currentDatabaseName() == name) return;
     if (!isValidSyncDatabaseFileName(name)) {
       throw DeviceSyncException(
         'Remote database file "$name" is not a valid filename on this device.',
@@ -2085,9 +2081,10 @@ class DeviceSyncService({
 
     // Bind to all network interfaces (0.0.0.0) to enable LAN discovery.
     // This will trigger Windows Firewall prompt on first run for portable versions.
-    final socket = await RawDatagramSocket.bind(
-      InternetAddress.anyIPv4,
+    final socket = await _bindSyncPort(
+      'discovery',
       discoveryPort,
+      () => RawDatagramSocket.bind(InternetAddress.anyIPv4, discoveryPort),
     );
     if (!_foreground || epoch != _networkEpoch) {
       socket.close();
@@ -2181,28 +2178,47 @@ class DeviceSyncService({
 
   Future<void> _initializeSyncServer() async {
     final epoch = _networkEpoch;
+    // Bind to all network interfaces (0.0.0.0) to accept connections from LAN.
+    // This will trigger Windows Firewall prompt on first run, allowing users
+    // to grant network access for the portable version of the app.
+    final server = await _bindSyncPort(
+      'transfer',
+      transferPort,
+      () => ServerSocket.bind(InternetAddress.anyIPv4, transferPort),
+    );
+    if (!_foreground || epoch != _networkEpoch) {
+      await server.close();
+      return;
+    }
+    _syncServer = server;
+    server.listen(
+      _handleIncomingSyncConnection,
+      onError: (_) {},
+      cancelOnError: false,
+    );
+  }
+
+  /// Binds one of the sync ports, logging the real error and naming the port
+  /// when another program holds it: EADDRINUSE is 98 on Linux and Android,
+  /// 48 on macOS and 10048 on Windows. With no OS error, dart:io refused a
+  /// second bind of the port within this process.
+  Future<T> _bindSyncPort<T>(
+    String role,
+    int port,
+    Future<T> Function() bind,
+  ) async {
     try {
-      // Bind to all network interfaces (0.0.0.0) to accept connections from LAN.
-      // This will trigger Windows Firewall prompt on first run, allowing users
-      // to grant network access for the portable version of the app.
-      _syncServer = await ServerSocket.bind(
-        InternetAddress.anyIPv4,
-        transferPort,
-      );
-      if (!_foreground || epoch != _networkEpoch) {
-        await _syncServer?.close();
-        _syncServer = null;
-        return;
-      }
-      _syncServer!.listen(
-        _handleIncomingSyncConnection,
-        onError: (_) {},
-        cancelOnError: false,
-      );
-    } catch (_) {
-      _syncServer = null;
-      throw const DeviceSyncException(
-        'Could not start device sync. The transfer port may already be in use.',
+      return await bind();
+    } on SocketException catch (error) {
+      AppLog.w('Sync $role port $port bind failed', error: error, name: 'Sync');
+      final os = error.osError;
+      final inUse = os == null || const {98, 48, 10048}.contains(os.errorCode);
+      throw DeviceSyncException(
+        inUse
+            ? 'Could not start device sync. The $role port ($port) is in use '
+                  'by another program, or UniKM is already running.'
+            : 'Could not start device sync. The $role port ($port) could not '
+                  'be opened: ${os.message}',
       );
     }
   }
@@ -2648,12 +2664,12 @@ class DeviceSyncService({
     final token = _uuid.v4();
     final completer = Completer<_PeerPingResult>();
 
-    // Route pong replies through the already-open responder socket (port
-    // 45871) rather than a new ephemeral port.  Windows Firewall has a
-    // persistent rule for the responder socket and allows replies to it;
-    // replies to short-lived ephemeral ports are often silently dropped,
-    // which is why the ping always appeared to fail on Windows even when
-    // the peer was reachable.
+    // Route pong replies through the already-open responder socket
+    // ([SyncPorts.discovery]) rather than a new ephemeral port. Windows
+    // Firewall has a persistent rule for the responder socket and allows
+    // replies to it; replies to short-lived ephemeral ports are often
+    // silently dropped, which is why the ping always appeared to fail on
+    // Windows even when the peer was reachable.
     final responderPort = _responderSocket?.port;
     final useResponderPort = responderPort != null && responderPort > 0;
     if (useResponderPort) {
@@ -2808,12 +2824,12 @@ class DeviceSyncService({
     return revisionId.isEmpty ? 'initial' : revisionId;
   }
 
-  /// Returns just the filename (e.g. "UniKM_Games.db") of the active database
-  /// so peers can detect when they are using different database files.
+  /// The file name of the active database, such as "keys.db", so peers can
+  /// tell when they use different database files. No saved path is the
+  /// default database: a fresh install opens it without saving its path.
   String _currentDatabaseName() {
     final path = _setting<String>(SettingsKeys.databasePath).trim();
-    if (path.isEmpty) return '';
-    return p.basename(path);
+    return path.isEmpty ? kDatabaseName : p.basename(path);
   }
 
   /// One announcement when this device comes online (start, resume, enable)

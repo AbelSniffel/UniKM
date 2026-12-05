@@ -74,6 +74,26 @@ abstract final class CoverImages {
     throw StateError('unreachable');
   }
 
+  /// Renames [old] to [title]'s cover name in [dir], as [store] would name
+  /// it; null when that name is taken or the rename fails.
+  static Future<File?> _renameInto(
+    Directory dir,
+    String title,
+    String extension,
+    File old,
+  ) async {
+    final name = stem(title);
+    if (name.isEmpty) return null;
+    final ext = extension.isEmpty ? '.img' : extension.toLowerCase();
+    final file = File(p.join(dir.path, '$name$ext'));
+    if (await file.exists()) return null;
+    try {
+      return await old.rename(file.path);
+    } on FileSystemException {
+      return null;
+    }
+  }
+
   static const _legacyFolders = ['steam', 'sync'];
 
   /// Moves covers out of the old `images/steam` (Steam app ID names) and
@@ -84,9 +104,13 @@ abstract final class CoverImages {
   /// Other databases sharing the folder may still point at the old paths, so
   /// a missing old file is looked up in [root] by title or file name, and
   /// files no game here uses move to [root] unchanged.
+  ///
+  /// [onProgress] gets (covers done, covers total), first with 0 done, only
+  /// when there is something to move.
   static Future<void> migrateLegacyFolders(
     AppDatabase db, {
     Directory? root,
+    void Function(int done, int total)? onProgress,
   }) async {
     final dir = root ?? await directory();
     final legacy = {
@@ -98,18 +122,40 @@ abstract final class CoverImages {
               ..addColumns([games.id, games.title, games.coverImage])
               ..where(games.coverImage.like('%images%')))
             .get();
+    final pending = [
+      for (final row in rows)
+        if (SyncEntryFingerprint.coverFile(row.read(games.coverImage)!)
+            case final old when legacy.contains(p.normalize(old.parent.path)))
+          (row: row, old: old),
+    ];
+    // A file only one game uses is renamed in place: copying, hashing and
+    // flushing every cover made the first 1.4.0 launch slow on large
+    // libraries. Shared files are copied, so each game finds its own.
+    final uses = <String, int>{};
+    for (final (:old, row: _) in pending) {
+      uses.update(old.path, (n) => n + 1, ifAbsent: () => 1);
+    }
+    if (pending.isNotEmpty ||
+        legacy.any((path) => Directory(path).existsSync())) {
+      onProgress?.call(0, pending.length);
+    }
     final updates = <int, String>{};
     final moved = <String>{};
-    for (final row in rows) {
-      final cover = row.read(games.coverImage)!;
-      final old = SyncEntryFingerprint.coverFile(cover);
-      if (!legacy.contains(p.normalize(old.parent.path))) continue;
+    var done = 0;
+    for (final (:row, :old) in pending) {
+      if (done > 0 && done % 20 == 0) onProgress?.call(done, pending.length);
+      done++;
       final title = row.read(games.title)!;
       final ext = p.extension(old.path);
       File? target;
       if (await old.exists()) {
-        target = (await store(dir, title, ext, await old.readAsBytes())).file;
-        moved.add(old.path);
+        target = uses[old.path] == 1
+            ? await _renameInto(dir, title, ext, old)
+            : null;
+        if (target == null) {
+          target = (await store(dir, title, ext, await old.readAsBytes())).file;
+          moved.add(old.path);
+        }
       } else {
         for (final name in {'${stem(title)}$ext', p.basename(old.path)}) {
           final file = File(p.join(dir.path, name));
