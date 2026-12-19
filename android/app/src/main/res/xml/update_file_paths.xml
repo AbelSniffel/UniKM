@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Downloaded update APKs live in the cache directory (path_provider's
+     temporary directory), shared with the system package installer. -->
+<paths>
+    <cache-path name="updates" path="." />
+</paths>

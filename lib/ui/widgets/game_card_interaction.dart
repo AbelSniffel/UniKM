@@ -1,25 +1,26 @@
-/// Pointer and selection interaction mixin for GameCard.
+/// Pointer and selection interaction mixin for the library cards ([GameTile]).
 ///
-/// Owns all pointer-tracking fields and event handlers so they can be removed
-/// from [_GameCardState].  Uses an abstract [cardGame] getter so this file
-/// does not import game_card.dart, avoiding a circular dependency.
+/// Owns all pointer-tracking fields, event handlers and the context menu.
+/// Uses an abstract [cardGame] getter, the card's game.
 library;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../models/game.dart';
 import '../../providers/app_providers.dart';
-import '../dialogs/game_details_dialog.dart';
-import '../widgets/notification_system.dart';
+import 'game_selection_actions.dart';
+import 'popup_menu_helpers.dart';
 
 /// Mixin that adds pointer-tracking and selection-orchestration logic to any
 /// [ConsumerState].  The host state must implement [cardGame].
-mixin GameCardInteractionMixin<T extends ConsumerStatefulWidget> on ConsumerState<T> {
-  /// The [Game] this card represents.  Implemented by [_GameCardState] as
-  /// `widget.game`.
+mixin GameCardInteractionMixin<T extends ConsumerStatefulWidget>
+    on ConsumerState<T> {
+  /// The [Game] this card represents.
   Game get cardGame;
+  bool get dragSelectionHandledByParent => false;
   static const double _dragStartSlop = 6.0;
 
   // ── Pointer tracking state ─────────────────────────────────────────────────
@@ -32,25 +33,23 @@ mixin GameCardInteractionMixin<T extends ConsumerStatefulWidget> on ConsumerStat
 
   // ── Keyboard modifier helpers ─────────────────────────────────────────────
 
-  bool get isCtrlPressed {
-    final keys = HardwareKeyboard.instance.logicalKeysPressed;
-    return keys.contains(LogicalKeyboardKey.controlLeft) ||
-        keys.contains(LogicalKeyboardKey.controlRight) ||
-        keys.contains(LogicalKeyboardKey.metaLeft) ||
-        keys.contains(LogicalKeyboardKey.metaRight);
-  }
+  bool get isCtrlPressed =>
+      HardwareKeyboard.instance.isControlPressed ||
+      HardwareKeyboard.instance.isMetaPressed;
 
-  bool get isShiftPressed {
-    final keys = HardwareKeyboard.instance.logicalKeysPressed;
-    return keys.contains(LogicalKeyboardKey.shiftLeft) ||
-        keys.contains(LogicalKeyboardKey.shiftRight);
-  }
+  bool get isShiftPressed => HardwareKeyboard.instance.isShiftPressed;
+
+  /// Makes this card the anchor for the next range selection.
+  void _markLastSelected() =>
+      ref.read(lastSelectedGameIdProvider.notifier).set(cardGame.id);
 
   // ── Tap / double-tap / long-press ─────────────────────────────────────────
 
   void handleTap() {
     final notifier = ref.read(gamesProvider.notifier);
-    final selectedIds = ref.read(gamesProvider.select((s) => s.selectedGameIds));
+    final selectedIds = ref.read(
+      gamesProvider.select((s) => s.selectedGameIds),
+    );
     final lastId = ref.read(lastSelectedGameIdProvider);
     final isMultiSelectModeEnabled = ref.read(selectionMultiSelectModeProvider);
 
@@ -61,47 +60,33 @@ mixin GameCardInteractionMixin<T extends ConsumerStatefulWidget> on ConsumerStat
       notifier.selectRange(lastId, cardGame.id);
     } else if (ctrlDown) {
       notifier.toggleGameSelection(cardGame.id);
-      ref.read(lastSelectedGameIdProvider.notifier).setLastSelectedGameId(cardGame.id);
+      _markLastSelected();
     } else {
       if (!selectedIds.contains(cardGame.id) || selectedIds.length != 1) {
         notifier.clearSelection();
         notifier.selectGame(cardGame.id);
       }
-      ref.read(lastSelectedGameIdProvider.notifier).setLastSelectedGameId(cardGame.id);
+      _markLastSelected();
     }
   }
 
   void handleDoubleTap() {
-    if (ref.read(deviceSyncServiceProvider).isReceiverSyncInFlight) {
-      NotificationManager.instance.warning(
-        'Cannot edit games while device sync is in progress',
-      );
-      return;
-    }
-    if (ref.read(batchFetchProvider).isActive) {
-      NotificationManager.instance.warning(
-        'Cannot edit games while Steam data fetch is in progress',
-      );
-      return;
-    }
     final allGames = ref.read(gamesProvider.select((s) => s.filteredGames));
-    final selectedIds = ref.read(gamesProvider.select((s) => s.selectedGameIds));
-
-    final List<int> idsToPass;
-    if (selectedIds.contains(cardGame.id) && selectedIds.length > 1) {
-      idsToPass = allGames
-          .where((g) => selectedIds.contains(g.id))
-          .map((g) => g.id)
-          .toList();
-    } else {
-      idsToPass = [cardGame.id];
-    }
-
-    showGameDetailsDialog(
+    final selectedIds = ref.read(
+      gamesProvider.select((s) => s.selectedGameIds),
+    );
+    // A double-tap inside a multi-selection opens all of it.
+    final targets = selectedIds.contains(cardGame.id) && selectedIds.length > 1
+        ? [
+            for (final game in allGames)
+              if (selectedIds.contains(game.id)) game,
+          ]
+        : [cardGame];
+    GameSelectionActions.openDetails(
       context,
-      cardGame,
-      gameIds: idsToPass,
-      onViewedGame: (gameId) => markGameAsViewed(ref, gameId),
+      ref,
+      targets: targets,
+      initialGame: cardGame,
     );
   }
 
@@ -111,12 +96,13 @@ mixin GameCardInteractionMixin<T extends ConsumerStatefulWidget> on ConsumerStat
 
     _primaryPointerHandledByLongPress = true;
     ref.read(gamesProvider.notifier).toggleGameSelection(cardGame.id);
-    ref.read(lastSelectedGameIdProvider.notifier).setLastSelectedGameId(cardGame.id);
+    _markLastSelected();
   }
 
   // ── Drag-selection ────────────────────────────────────────────────────────
 
   void handleDragSelectionEvent(PointerEvent event) {
+    if (dragSelectionHandledByParent) return;
     if (event.kind != PointerDeviceKind.mouse) return;
     if ((event.buttons & kPrimaryMouseButton) == 0) return;
 
@@ -125,7 +111,9 @@ mixin GameCardInteractionMixin<T extends ConsumerStatefulWidget> on ConsumerStat
     if (dragState.visitedIds.contains(cardGame.id)) return;
 
     final notifier = ref.read(gamesProvider.notifier);
-    final selectedIds = ref.read(gamesProvider.select((s) => s.selectedGameIds));
+    final selectedIds = ref.read(
+      gamesProvider.select((s) => s.selectedGameIds),
+    );
 
     if (isShiftPressed || isCtrlPressed) {
       notifier.toggleGameSelection(cardGame.id);
@@ -147,7 +135,7 @@ mixin GameCardInteractionMixin<T extends ConsumerStatefulWidget> on ConsumerStat
     }
 
     ref.read(dragSelectionProvider.notifier).markVisited(cardGame.id);
-    ref.read(lastSelectedGameIdProvider.notifier).setLastSelectedGameId(cardGame.id);
+    _markLastSelected();
   }
 
   // ── Pointer event handlers ────────────────────────────────────────────────
@@ -175,12 +163,11 @@ mixin GameCardInteractionMixin<T extends ConsumerStatefulWidget> on ConsumerStat
         (event.position - downPosition).distance > _dragStartSlop) {
       _primaryPointerExceededSlop = true;
 
-      if (event.kind == PointerDeviceKind.mouse &&
+      if (!dragSelectionHandledByParent &&
+          event.kind == PointerDeviceKind.mouse &&
           (isCtrlPressed || ref.read(selectionMultiSelectModeProvider))) {
-        final dragNotifier = ref.read(dragSelectionProvider.notifier);
-        final dragState = ref.read(dragSelectionProvider);
-        if (!dragState.isActive) {
-          dragNotifier.start(startId: cardGame.id);
+        if (!ref.read(dragSelectionProvider).isActive) {
+          ref.read(dragSelectionProvider.notifier).start();
           handleDragSelectionEvent(event);
         }
       }
@@ -198,6 +185,116 @@ mixin GameCardInteractionMixin<T extends ConsumerStatefulWidget> on ConsumerStat
   void handlePointerCancel(PointerCancelEvent event) {
     if (event.pointer != _activePrimaryPointer) return;
     _resetPrimaryPointerTracking();
+  }
+
+  // ── Context menu ──────────────────────────────────────────────────────────
+
+  /// The games a menu choice acts on: the selection, if it holds this card.
+  List<Game> _targetGames() =>
+      ref.read(gamesProvider).selectedGameIds.contains(cardGame.id)
+      ? ref.read(selectedGamesProvider)
+      : [cardGame];
+
+  void showContextMenu(Offset position) {
+    final selectedIds = ref.read(
+      gamesProvider.select((s) => s.selectedGameIds),
+    );
+    if (!selectedIds.contains(cardGame.id)) {
+      ref.read(gamesProvider.notifier).clearSelection();
+      ref.read(gamesProvider.notifier).selectGame(cardGame.id);
+      ref.read(lastSelectedGameIdProvider.notifier).set(cardGame.id);
+    }
+
+    final theme = ref.read(themeProvider);
+    final game = cardGame;
+    final targetGames = _targetGames();
+    final count = targetGames.length;
+    final suffix = count > 1 ? ' ($count)' : '';
+    final isFetching = ref.read(batchFetchProvider).isActive;
+    final hasSteamTargets = targetGames.any((g) => g.platform == 'Steam');
+
+    // Items with a [lockedLabel] are disabled while a Steam fetch runs.
+    Widget item(
+      IconData icon,
+      String label,
+      VoidCallback onPressed, {
+      Color? iconColor,
+      Color? color,
+      String? lockedLabel,
+    }) {
+      final enabled = lockedLabel == null || !isFetching;
+      return appMenuItem(
+        theme,
+        leading: Icon(
+          enabled ? icon : Icons.lock_rounded,
+          size: 18,
+          color: enabled ? iconColor : theme.textHint,
+        ),
+        color: enabled ? color : null,
+        // The menu runs its choice a frame after closing.
+        onPressed: enabled
+            ? () {
+                if (context.mounted) onPressed();
+              }
+            : null,
+        child: Text(enabled ? '$label$suffix' : '$lockedLabel (Locked)$suffix'),
+      );
+    }
+
+    showAppContextMenu(
+      context: context,
+      theme: theme,
+      position: position,
+      menuChildren: [
+        item(
+          Icons.copy_all,
+          'Copy',
+          () => GameSelectionActions.showCopyDialog(context, ref, targetGames),
+        ),
+        appMenuDivider(theme),
+        item(
+          Icons.edit_outlined,
+          'Game Editor',
+          handleDoubleTap,
+          lockedLabel: 'Game Editor',
+        ),
+        if (hasSteamTargets) ...[
+          item(
+            Icons.open_in_new,
+            'Open Steam Page',
+            () => GameSelectionActions.openSteamPages(ref, targetGames),
+          ),
+          item(
+            Icons.cloud_download,
+            'Fetch Steam Data',
+            () =>
+                GameSelectionActions.fetchSteamData(context, ref, targetGames),
+            iconColor: theme.accent,
+            lockedLabel: 'Fetch Steam Data',
+          ),
+        ],
+        appMenuDivider(theme),
+        item(
+          game.isUsed ? Icons.radio_button_unchecked : Icons.check_circle,
+          game.isUsed ? 'Mark as Unused' : 'Mark as Used',
+          () => GameSelectionActions.toggleUsed(ref, targetGames, !game.isUsed),
+          lockedLabel: 'Mark as Used/Unused',
+        ),
+        appMenuDivider(theme),
+        item(
+          Icons.delete_outline,
+          'Delete',
+          () => GameSelectionActions.deleteGames(
+            context,
+            ref,
+            theme,
+            targetGames,
+          ),
+          color: theme.error,
+          lockedLabel: 'Delete',
+        ),
+      ],
+    );
   }
 
   // ── Internal ──────────────────────────────────────────────────────────────

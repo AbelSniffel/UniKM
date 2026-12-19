@@ -6,76 +6,93 @@
 library;
 
 import 'dart:io';
+import 'dart:isolate';
+
+import 'package:sqlite3/sqlite3.dart';
+
+import '../../shared/storage/encrypted_save_coordinator.dart';
 
 import '../database/database.dart';
 import 'encryption_manager.dart';
 
-class EncryptedDbSession {
-  EncryptedDbSession({
-    required this.baseDbPath,
-    required this.tempDbPath,
-    required this.password,
-  }) : encryptionManager = EncryptionManager(baseDbPath);
-
+class EncryptedDbSession({
   /// Base path (without `.enc`) used by [EncryptionManager].
-  final String baseDbPath;
+  required final String baseDbPath,
 
   /// Temporary plaintext SQLite database file path.
-  final String tempDbPath;
+  required final String tempDbPath,
 
   /// Password used to decrypt/encrypt for this session (in-memory only).
-  final String password;
+  required final String password,
+
+  /// The manager that decrypted the file: saves reuse its derived key.
+  EncryptionManager? manager,
+}) {
+  this : encryptionManager = manager ?? EncryptionManager(baseDbPath);
 
   final EncryptionManager encryptionManager;
 
-  DateTime? _lastPersistedAt;
+  late final _saves = EncryptedSaveCoordinator(_writeSnapshot);
+  bool _closing = false;
 
   File get tempFile => File(tempDbPath);
 
-  /// Persist the current temp database back into the encrypted `.enc` file.
-  Future<void> persistFromTemp() async {
-    await encryptionManager.reencryptFromTemp(tempDbPath, password);
-    _lastPersistedAt = DateTime.now();
-  }
-
-  bool shouldPersistOnClose({Duration threshold = const Duration(seconds: 2)}) {
-    final last = _lastPersistedAt;
-    if (last == null) return true;
-    return DateTime.now().difference(last) > threshold;
-  }
-
-  /// Close the database, persist, and clean up temp files.
-  Future<void> closeAndPersist(AppDatabase db) async {
+  Future<void> _writeSnapshot() async {
+    // Use a separate SQLite connection so WAL contents are included. VACUUM
+    // INTO produces a consistent database even while the app connection is open.
+    // Inside the copy's own folder, so a crash mid-save leaves nothing that
+    // EncryptionManager.deleteAbandonedTempCopies does not also delete.
+    final snapshotDirectory = await tempFile.parent.createTemp('snapshot_');
+    final snapshotPath = '${snapshotDirectory.path}/snapshot.db';
+    final sourcePath = tempDbPath;
     try {
-      await db.close();
+      await Isolate.run(() {
+        final source = sqlite3.open(sourcePath, mode: OpenMode.readOnly);
+        try {
+          source.execute('PRAGMA busy_timeout = 5000');
+          source.execute("VACUUM INTO '${snapshotPath.replaceAll("'", "''")}'");
+        } finally {
+          source.close();
+        }
+      });
+      await encryptionManager.reencryptFromTemp(snapshotPath, password);
     } finally {
-      if (shouldPersistOnClose()) {
-        await persistFromTemp();
-      }
-      if (encryptionManager.isEncrypted) {
-        await encryptionManager.deletePlaintextDatabaseFile(
-          throwOnFailure: false,
-        );
-      }
-      // Clean up temp file and directory after database is closed
-      await _cleanupTempFiles();
+      await snapshotDirectory.delete(recursive: true);
     }
   }
-  
-  /// Clean up temp files (call only after database is closed)
-  Future<void> _cleanupTempFiles() async {
+
+  Future<void> persistFromTemp() {
+    if (_closing) {
+      return Future.error(StateError('Database session is closing'));
+    }
+    return _saves.save();
+  }
+
+  /// Closes [db] and saves it into the encrypted file. If the save fails the
+  /// decrypted copy, which holds every edit, is kept and saves stay allowed,
+  /// so the caller can open it again and retry.
+  Future<void> closeAndPersist(AppDatabase db) async {
+    _closing = true;
+    // Let accepted saves finish; the final snapshot covers any that failed.
+    await _saves.flush().catchError((Object _) {});
+    await db.close();
     try {
-      final file = File(tempDbPath);
-      if (await file.exists()) {
-        await file.delete();
-      }
-      // Also try to delete the temp directory
-      final dir = file.parent;
-      if (await dir.exists() && dir.path.contains('UniKM_db_')) {
-        await dir.delete();
-      }
-    } catch (e) {
-      // Best effort cleanup - ignore errors
+      // Always capture a final snapshot: legacy writers do not all mark
+      // revisions.
+      await _saves.save();
+    } catch (_) {
+      _closing = false;
+      rethrow;
     }
+    if (encryptionManager.isEncrypted) {
+      await encryptionManager.deletePlaintextDatabaseFile(
+        throwOnFailure: false,
+      );
+    }
+    await _cleanupTempFiles();
   }
+
+  /// Clean up temp files (call only after database is closed)
+  Future<void> _cleanupTempFiles() =>
+      EncryptionManager.releaseTempCopy(tempDbPath);
 }

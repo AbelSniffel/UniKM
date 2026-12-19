@@ -1,0 +1,354 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
+import 'package:path/path.dart' as p;
+
+import '../domain/sync_ports.dart';
+
+class const WindowsFirewallCheckResult({
+  required final bool available,
+  final bool hasPrivateAllow = false,
+  final bool hasPublicAllow = false,
+}) {
+  bool get fullyAllowed => hasPrivateAllow && hasPublicAllow;
+}
+
+class const LinuxFirewallCheckResult({
+  required final bool available,
+  final bool active = false,
+  final bool udpPortAllowed = false,
+  final bool tcpPortAllowed = false,
+}) {
+  bool get fullyAllowed => udpPortAllowed && tcpPortAllowed;
+}
+
+typedef FirewallProcessRunner = Future<ProcessResult> Function(
+  String executable,
+  List<String> arguments, {
+  required bool runInShell,
+});
+
+/// Owns platform firewall inspection and commands independently of pairing,
+/// discovery, and database synchronization. Existing service methods delegate
+/// here so callers retain their public API.
+class SyncFirewall({FirewallProcessRunner? runProcess}) {
+  this : _runProcess = runProcess ?? Process.run;
+
+  final FirewallProcessRunner _runProcess;
+
+  static const String _firewallAppRuleName = 'UniKM';
+  static const String _legacyUdpRuleName = 'UniKM Device Sync (UDP Discovery)';
+  static const String _legacyTcpRuleName = 'UniKM Device Sync (TCP Transfer)';
+
+  String _normalizeWindowsPath(String value) =>
+      p.normalize(value).replaceAll('/', r'\').toLowerCase().trim();
+
+  Future<WindowsFirewallCheckResult?> checkWindowsFirewallAccess() async {
+    if (kIsWeb || !Platform.isWindows) return null;
+
+    final executablePath = _normalizeWindowsPath(Platform.resolvedExecutable);
+    try {
+      final result = await _runProcess('netsh.exe', [
+        'advfirewall',
+        'firewall',
+        'show',
+        'rule',
+        'name=all',
+        'verbose',
+      ], runInShell: true);
+
+      final output = (result.stdout as String).trim();
+      if (output.isEmpty) {
+        return const WindowsFirewallCheckResult(available: false);
+      }
+
+      var hasPrivateAllow = false;
+      var hasPublicAllow = false;
+
+      var currentProgram = '';
+      var currentProfiles = '';
+      var currentAction = '';
+
+      void commitRule() {
+        if (currentProgram == executablePath && currentAction == 'allow') {
+          final all = currentProfiles.contains('all');
+          hasPrivateAllow |= all || currentProfiles.contains('private');
+          hasPublicAllow |= all || currentProfiles.contains('public');
+        }
+
+        currentProgram = '';
+        currentProfiles = '';
+        currentAction = '';
+      }
+
+      for (final rawLine in const LineSplitter().convert(output)) {
+        final line = rawLine.trim();
+        if (line.isEmpty) continue;
+
+        final lower = line.toLowerCase();
+        if (lower.startsWith('rule name:')) {
+          commitRule();
+          continue;
+        }
+
+        final delimiter = line.indexOf(':');
+        if (delimiter <= 0) continue;
+
+        final value = line.substring(delimiter + 1).trim();
+        if (lower.startsWith('program:')) {
+          currentProgram = _normalizeWindowsPath(value);
+          continue;
+        }
+
+        if (lower.startsWith('profiles:') || lower.startsWith('profile:')) {
+          currentProfiles = value.toLowerCase();
+          continue;
+        }
+
+        if (lower.startsWith('action:')) {
+          final action = value.toLowerCase();
+          currentAction = action.contains('allow') ? 'allow' : action;
+        }
+      }
+
+      commitRule();
+
+      return WindowsFirewallCheckResult(
+        available: true,
+        hasPrivateAllow: hasPrivateAllow,
+        hasPublicAllow: hasPublicAllow,
+      );
+    } catch (_) {
+      return const WindowsFirewallCheckResult(available: false);
+    }
+  }
+
+  Future<bool> grantWindowsFirewallAccess() async {
+    if (kIsWeb || !Platform.isWindows) return false;
+
+    final appPath = Platform.resolvedExecutable;
+    final scriptPath = p.join(
+      Directory.systemTemp.path,
+      'unikm_firewall_${DateTime.now().millisecondsSinceEpoch}.cmd',
+    );
+    final scriptFile = File(scriptPath);
+
+    try {
+      final lines = <String>[
+        '@echo off',
+        'netsh advfirewall firewall delete rule name="$_firewallAppRuleName"',
+        'netsh advfirewall firewall delete rule name="$_legacyUdpRuleName"',
+        'netsh advfirewall firewall delete rule name="$_legacyTcpRuleName"',
+        'netsh firewall delete allowedprogram program="$appPath"',
+        'netsh advfirewall firewall add rule name="$_firewallAppRuleName" dir=in action=allow enable=yes profile=private,public program="$appPath" remoteip=LocalSubnet',
+        'exit /b %ERRORLEVEL%',
+      ];
+      await scriptFile.writeAsString(lines.join('\r\n'), flush: true);
+
+      final quotedScriptPath = scriptPath.replaceAll("'", "''");
+      final elevateCommand =
+          "\$p = Start-Process -FilePath '$quotedScriptPath' -Verb RunAs -Wait -PassThru; "
+          'exit \$p.ExitCode';
+
+      final result = await _runProcess('powershell.exe', [
+        '-NoProfile',
+        '-NonInteractive',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-Command',
+        elevateCommand,
+      ], runInShell: true);
+      return result.exitCode == 0;
+    } catch (_) {
+      return false;
+    } finally {
+      try {
+        if (await scriptFile.exists()) await scriptFile.delete();
+      } catch (_) {}
+    }
+  }
+
+  Future<bool> openWindowsFirewallAllowedApps() async {
+    if (kIsWeb || !Platform.isWindows) return false;
+
+    try {
+      await Process.start('control.exe', [
+        '/name',
+        'Microsoft.WindowsFirewall',
+        '/page',
+        'pageConfigureApps',
+      ], runInShell: true);
+      return true;
+    } catch (_) {
+      try {
+        await Process.start('control.exe', ['firewall.cpl'], runInShell: true);
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }
+  }
+
+  Future<bool> openWindowsFirewallAdvancedSettings() async {
+    if (kIsWeb || !Platform.isWindows) return false;
+
+    try {
+      await Process.start('wf.msc', const [], runInShell: true);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<LinuxFirewallCheckResult?> checkLinuxFirewallAccess() async {
+    if (kIsWeb || !Platform.isLinux) return null;
+    // A tool's exit code and lower-case output, or null when it is not
+    // installed: through the shell a missing tool exits 127.
+    Future<(int, String)?> run(String tool, List<String> arguments) async {
+      try {
+        final result = await _runProcess(tool, arguments, runInShell: true);
+        if (result.exitCode == 127) return null;
+        return (
+          result.exitCode,
+          (result.stdout as String).trim().toLowerCase(),
+        );
+      } on ProcessException {
+        return null;
+      }
+    }
+
+    final udp = '${SyncPorts.discovery}';
+    final tcp = '${SyncPorts.transfer}';
+
+    // ufw (Ubuntu, Debian). Without root it fails and prints nothing, so the
+    // next tool is asked.
+    if (await run('ufw', ['status']) case (0, final status)) {
+      if (!RegExp(r'^status: active$', multiLine: true).hasMatch(status)) {
+        return const LinuxFirewallCheckResult(available: true);
+      }
+      return LinuxFirewallCheckResult(
+        available: true,
+        active: true,
+        udpPortAllowed: status.contains(udp),
+        tcpPortAllowed: status.contains(tcp),
+      );
+    }
+
+    // firewalld (Fedora, RHEL, CentOS).
+    if (await run('firewall-cmd', ['--state']) case (_, final state)) {
+      if (state != 'running') {
+        return const LinuxFirewallCheckResult(available: true);
+      }
+      Future<bool> open(String port) async =>
+          (await run('firewall-cmd', ['--query-port=$port']))?.$2 == 'yes';
+      return LinuxFirewallCheckResult(
+        available: true,
+        active: true,
+        udpPortAllowed: await open('$udp/udp'),
+        tcpPortAllowed: await open('$tcp/tcp'),
+      );
+    }
+
+    // iptables, as a last resort.
+    if (await run('iptables', ['-L', '-n']) case (0, final rules)
+        when rules.isNotEmpty) {
+      final hasRule = rules.contains(udp) || rules.contains(tcp);
+      return LinuxFirewallCheckResult(
+        available: true,
+        active: true,
+        udpPortAllowed: hasRule,
+        tcpPortAllowed: hasRule,
+      );
+    }
+
+    return const LinuxFirewallCheckResult(available: false);
+  }
+
+  /// Try to run a command with elevated privileges.
+  /// Attempts pkexec first (graphical polkit dialog), then sudo -n (cached
+  /// credentials). Returns true if the command succeeded (exit code 0).
+  Future<bool> _runWithElevation(String command, List<String> args) async {
+    // Try pkexec (graphical polkit prompt)
+    try {
+      final result = await _runProcess('pkexec', [
+        command,
+        ...args,
+      ], runInShell: true);
+      if (result.exitCode == 0) return true;
+      // Exit 126 = auth cancelled by user, 127 = pkexec not found — fall through
+      if (result.exitCode != 126 && result.exitCode != 127) return false;
+    } catch (_) {}
+
+    // Fallback: sudo -n (non-interactive, requires cached credentials)
+    try {
+      final result = await _runProcess('sudo', [
+        '-n',
+        command,
+        ...args,
+      ], runInShell: true);
+      if (result.exitCode == 0) return true;
+    } catch (_) {}
+
+    return false;
+  }
+
+  // Each Linux firewall tool in the order tried, with the rule arguments for
+  // a port. Grant and clear share them so both always name the same rules for
+  // the discovery (UDP) and transfer (TCP) ports.
+  static List<(String, List<String> Function(int port, String protocol))>
+  _linuxRuleTools({required bool add}) => [
+    (
+      'ufw',
+      (port, protocol) => [
+        if (!add) 'delete',
+        ...'allow from any to any port $port proto $protocol'.split(' '),
+      ],
+    ),
+    (
+      'firewall-cmd',
+      (port, protocol) => [
+        '--${add ? 'add' : 'remove'}-port=$port/$protocol',
+        '--permanent',
+      ],
+    ),
+    (
+      'iptables',
+      (port, protocol) => [
+        add ? '-A' : '-D',
+        ...'INPUT -p $protocol --dport $port -j ACCEPT'.split(' '),
+      ],
+    ),
+  ];
+
+  /// Adds the rules with the first tool that accepts the discovery rule, or
+  /// removes them with every tool. True when any discovery rule changed.
+  Future<bool> _applyLinuxRules({required bool add}) async {
+    var anyApplied = false;
+    // [_runWithElevation] reports failures rather than throwing them.
+    for (final (tool, rule) in _linuxRuleTools(add: add)) {
+      if (await _runWithElevation(tool, rule(SyncPorts.discovery, 'udp'))) {
+        anyApplied = true;
+      } else if (add) {
+        continue;
+      }
+      await _runWithElevation(tool, rule(SyncPorts.transfer, 'tcp'));
+      if (tool == 'firewall-cmd' && anyApplied) {
+        await _runWithElevation(tool, ['--reload']);
+      }
+      if (add) return true;
+    }
+    return anyApplied;
+  }
+
+  Future<bool> grantLinuxFirewallAccess() async {
+    if (kIsWeb || !Platform.isLinux) return false;
+    return _applyLinuxRules(add: true);
+  }
+
+  /// Remove the firewall rules added by [grantLinuxFirewallAccess].
+  Future<bool> clearLinuxFirewallAccess() async {
+    if (kIsWeb || !Platform.isLinux) return false;
+    return _applyLinuxRules(add: false);
+  }
+}

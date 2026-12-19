@@ -3,39 +3,30 @@ library;
 
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/settings/settings_model.dart';
 import '../../../core/services/update_service.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../providers/app_providers.dart';
-import '../../../core/constants/app_constants.dart';
+import '../../widgets/password_field.dart';
 import 'settings_common.dart';
+import 'settings_control_cards.dart';
 
 /// Updates settings section
-class UpdatesSection extends ConsumerStatefulWidget {
-  const UpdatesSection({
-    super.key,
-    required this.theme,
-    this.searchQuery = '',
-    required this.matchesSearch,
-    this.attachesToAbove = false,
-  });
-
-  final AppThemeData theme;
-  final String searchQuery;
-  final bool Function(String) matchesSearch;
-  final bool attachesToAbove;
-
+class const UpdatesSection({
+  super.key,
+  final String searchQuery = '',
+  final bool attachesToAbove = false,
+}) extends ConsumerStatefulWidget {
   static const SettingTextSpec includePrereleaseSpec = SettingTextSpec(
-    label: 'Include pre-release versions',
-    description: 'Get beta updates before stable release',
+    label: 'Pre-releases',
+    icon: Icons.science_outlined,
   );
   static const SettingTextSpec autoCheckSpec = SettingTextSpec(
-    label: 'Automatic Update Check',
-    description:
-        'Control background update checks and view the next scheduled run',
+    label: 'Update Checker',
+    icon: Icons.update,
   );
   static const SettingTextSpec repositorySpec = SettingTextSpec(
     label: 'Repository',
@@ -48,25 +39,22 @@ class UpdatesSection extends ConsumerStatefulWidget {
 
   static const List<SettingsSearchGroup> searchGroups = [
     SettingsSearchGroup(
-      title: 'Update Preferences',
+      title: 'Update Settings',
       settings: [autoCheckSpec, includePrereleaseSpec],
       extraTexts: [
         'Next check in',
-        'Automatic update check is disabled',
         'Enable',
         'Disable',
+        'Update Preferences',
+        'beta',
+        'Automatic Update Checks',
       ],
     ),
     SettingsSearchGroup(
       title: 'GitHub Repository & API',
       settings: [repositorySpec, githubTokenSpec],
-      extraTexts: ['A personal access token increases GitHub API rate limits.'],
+      info: 'A personal access token increases GitHub API rate limits.',
     ),
-  ];
-
-  static List<String> get sectionSearchTexts => [
-    'Update Settings',
-    ...searchGroups.expand((group) => group.indexTexts),
   ];
 
   @override
@@ -86,13 +74,7 @@ class _UpdatesSectionState extends ConsumerState<UpdatesSection> {
     _repoController.text = updates.updateRepo;
     _tokenController.text = updates.githubApiToken;
     _countdownTicker = Timer.periodic(const Duration(seconds: 30), (_) {
-      if (!mounted) {
-        return;
-      }
-
-      setState(() {
-        _now = DateTime.now();
-      });
+      if (mounted) setState(() => _now = DateTime.now());
     });
   }
 
@@ -107,177 +89,102 @@ class _UpdatesSectionState extends ConsumerState<UpdatesSection> {
   String _formatNextUpdateTime(DateTime nextTime) {
     final diff = nextTime.difference(_now);
 
-    if (diff.isNegative) {
-      return 'Running now...';
-    }
+    if (diff.isNegative) return 'Running now...';
 
-    if (diff.inMinutes < 1) {
-      return 'In less than a minute';
-    }
+    if (diff.inMinutes < 1) return 'In less than a minute';
 
-    if (diff.inMinutes == 1) {
-      return 'In 1 minute';
-    }
+    if (diff.inMinutes == 1) return 'In 1 minute';
 
-    if (diff.inMinutes < 60) {
-      return 'In ${diff.inMinutes} minutes';
-    }
+    if (diff.inMinutes < 60) return 'In ${diff.inMinutes} minutes';
 
     final hours = diff.inHours;
     final minutes = diff.inMinutes % 60;
-    if (minutes == 0) {
-      return 'In $hours hour${hours > 1 ? 's' : ''}';
-    }
+    if (minutes == 0) return 'In $hours hour${hours > 1 ? 's' : ''}';
 
     return 'In $hours hour${hours > 1 ? 's' : ''} $minutes min';
   }
 
-  String _automaticUpdateCheckDescription({
+  /// When the next check runs; nothing while checks are off.
+  String? _automaticUpdateCheckDescription({
     required bool autoCheckEnabled,
     required DateTime? nextUpdateCheck,
   }) {
-    if (!autoCheckEnabled) {
-      return 'Automatic update check is disabled';
-    }
-    if (nextUpdateCheck == null) {
-      return 'Next check is being scheduled';
-    }
+    if (!autoCheckEnabled) return null;
+    if (nextUpdateCheck == null) return 'Next check is being scheduled';
 
     final relativeLabel = _formatNextUpdateTime(nextUpdateCheck);
-    if (relativeLabel == 'Running now...') {
-      return 'Next check is running now';
-    }
+    if (relativeLabel == 'Running now...') return 'Next check is running now';
 
     return 'Next check ${relativeLabel[0].toLowerCase()}${relativeLabel.substring(1)}';
   }
 
   @override
   Widget build(BuildContext context) {
+    final theme = context.appTheme;
     final updates = ref.watch(updatesSettingsProvider);
     final nextUpdateCheck = ref.watch(nextAutoUpdateTimeProvider);
     final settingsNotifier = ref.read(settingsProvider.notifier);
-    final isSearching = widget.searchQuery.trim().isNotEmpty;
-
-    final showUpdatePreferences = shouldShowSettingsGroup(
-      query: widget.searchQuery,
-      matchesSearch: widget.matchesSearch,
-      group: UpdatesSection.searchGroups[0],
-    );
-
-    final showGithubGroup = shouldShowSettingsGroup(
-      query: widget.searchQuery,
-      matchesSearch: widget.matchesSearch,
-      group: UpdatesSection.searchGroups[1],
-    );
-
-    if (isSearching && !showUpdatePreferences && !showGithubGroup) {
-      return const SizedBox.shrink();
-    }
-
     return SettingsSectionGroups(
       attachesToAbove: widget.attachesToAbove,
       entries: [
-        buildTitlelessSectionEntry(
-          visible: showUpdatePreferences,
-          theme: widget.theme,
-          searchQuery: widget.searchQuery,
-          isSearchMatch: isSearching,
-          childBuilder: () => SettingsStatusActionCard(
-            theme: widget.theme,
-            icon: Icons.schedule,
-            iconColor: widget.theme.accent,
-            title: UpdatesSection.autoCheckSpec.label,
-            subtitle: _automaticUpdateCheckDescription(
-              autoCheckEnabled: updates.autoCheckEnabled,
-              nextUpdateCheck: nextUpdateCheck,
-            ),
-            titleColor: widget.theme.textPrimary,
-            stretchActionsWhenStacked: true,
-            actions: [
-              ElevatedButton(
-                onPressed: () => settingsNotifier.setSetting(
-                  SettingsKeys.autoUpdateCheck,
-                  !updates.autoCheckEnabled,
-                ),
-                child: Text(updates.autoCheckEnabled ? 'Disable' : 'Enable'),
-              ),
-            ],
-          ),
-        ),
         buildSearchableSectionEntry(
-          visible: showUpdatePreferences,
-          theme: widget.theme,
           group: UpdatesSection.searchGroups[0],
-          titleIcon: Icons.download_rounded,
           searchQuery: widget.searchQuery,
-          matchesSearch: widget.matchesSearch,
-          childBuilder: () => buildSpecToggleSettingList(
-            theme: widget.theme,
-            entries: [
-              (
-                spec: UpdatesSection.includePrereleaseSpec,
+          // The panel's header already says Updates.
+          showTitle: false,
+          // One per row, as the next check's time makes the first card
+          // taller, as far apart as wrapped cards.
+          childBuilder: () => Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            spacing: 8,
+            children: [
+              SettingsToggleCard(
+                label: UpdatesSection.autoCheckSpec.label,
+                icon: UpdatesSection.autoCheckSpec.icon,
+                description: _automaticUpdateCheckDescription(
+                  autoCheckEnabled: updates.autoCheckEnabled,
+                  nextUpdateCheck: nextUpdateCheck,
+                ),
+                value: updates.autoCheckEnabled,
+                onChanged: settingsNotifier.setter(
+                  SettingsKeys.autoUpdateCheck,
+                ),
+              ),
+              SettingsToggleCard(
+                label: UpdatesSection.includePrereleaseSpec.label,
+                icon: UpdatesSection.includePrereleaseSpec.icon,
                 value: updates.includePrerelease,
-                onChanged: (value) => settingsNotifier.setSetting(
+                onChanged: settingsNotifier.setter(
                   SettingsKeys.includePreReleases,
-                  value,
                 ),
               ),
             ],
           ),
         ),
         buildSearchableSectionEntry(
-          visible: showGithubGroup,
-          theme: widget.theme,
           group: UpdatesSection.searchGroups[1],
           titleIcon: Icons.code,
           searchQuery: widget.searchQuery,
-          matchesSearch: widget.matchesSearch,
+          // Labelled inside the box, like the password dialogs' fields.
           childBuilder: () => Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
+            spacing: 12,
             children: [
-              Text(
-                UpdatesSection.repositorySpec.label,
-                style: TextStyle(
-                  color: widget.theme.textSecondary,
-                  fontSize: 13,
-                  fontWeight: FontWeight.w500,
-                ),
-              ),
-              const SizedBox(height: kElementVSpacing),
-              ThemedTextField(
-                theme: widget.theme,
+              TextField(
                 controller: _repoController,
-                hintText: UpdatesSection.repositorySpec.description,
-                onChanged: (value) {
-                  settingsNotifier.setSetting(SettingsKeys.updateRepo, value);
-                },
-              ),
-              const SizedBox(height: 16),
-              Text(
-                UpdatesSection.githubTokenSpec.label,
-                style: TextStyle(
-                  color: widget.theme.textSecondary,
-                  fontSize: 13,
-                  fontWeight: FontWeight.w500,
+                decoration: InputDecoration(
+                  labelText: UpdatesSection.repositorySpec.label,
+                  hintText: UpdatesSection.repositorySpec.description,
+                  hintStyle: TextStyle(color: theme.textHint),
+                  border: theme.resolveInputBorder(labelInside: true),
                 ),
+                onChanged: settingsNotifier.setter(SettingsKeys.updateRepo),
               ),
-              const SizedBox(height: kElementVSpacing),
-              ThemedTextField(
-                theme: widget.theme,
+              PasswordField(
                 controller: _tokenController,
-                obscureText: true,
+                labelText: UpdatesSection.githubTokenSpec.label,
                 hintText: UpdatesSection.githubTokenSpec.description,
-                onChanged: (value) {
-                  settingsNotifier.setSetting(
-                    SettingsKeys.githubApiToken,
-                    value,
-                  );
-                },
-              ),
-              const SizedBox(height: kElementVSpacing),
-              Text(
-                'A personal access token increases GitHub API rate limits.',
-                style: TextStyle(color: widget.theme.textHint, fontSize: 12),
+                onChanged: settingsNotifier.setter(SettingsKeys.githubApiToken),
               ),
             ],
           ),

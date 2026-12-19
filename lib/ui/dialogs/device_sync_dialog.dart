@@ -3,190 +3,258 @@ library;
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/models/device_sync_models.dart';
+import '../../core/constants/app_constants.dart';
 import '../../core/theme/app_theme.dart';
+import '../../core/utils/format_utils.dart';
 import '../../providers/app_providers.dart';
-import '../pages/settings_sections/settings_common.dart';
 import '../widgets/app_progress_indicator.dart';
 import '../widgets/dialog_helpers.dart';
+import '../widgets/tinted_card.dart';
+import '../widgets/tinted_tiles.dart';
 import '../widgets/notification_system.dart';
 import '../widgets/pair_code_widgets.dart';
-import '../widgets/section_groupbox.dart';
+import '../widgets/toggle_switch.dart';
 
-Future<void> showDeviceSyncDialog(BuildContext context) {
-  return showDialog<void>(
-    context: context,
-    builder: (_) => const _DeviceSyncDialog(),
-  );
-}
+Future<void> showDeviceSyncDialog(BuildContext context) => showAppDialog<void>(
+  context: context,
+  builder: (_) => const _DeviceSyncDialog(),
+);
 
 /// Shows the sync direction choice dialog for a trusted peer.
 ///
-/// Returns `true` when the user chooses "This Device" (push),
-/// `false` for "Remote Device" (pull), or `null` if dismissed.
-Future<bool?> _showChooseSyncDirectionDialog({
+/// Returns `true` when the user chooses "Send",
+/// `false` for "Receive", or `null` if dismissed.
+Future<bool?> showChooseSyncDirectionDialog({
   required BuildContext context,
   required AppThemeData theme,
   required bool hasMismatch,
-}) {
-  return showDialog<bool>(
-    context: context,
-    barrierDismissible: true,
-    builder: (ctx) => ThemedAlertDialog(
-      theme: theme,
-      title: DialogHeader(
-        icon: hasMismatch ? Icons.warning_amber_rounded : Icons.sync,
-        title: hasMismatch ? 'Database Mismatch' : 'Choose Sync Direction',
-        theme: theme,
-      ),
-      content: Text(
-        hasMismatch
-            ? 'These devices have different database files. '
-                  'Choose which device\'s data to sync from — changes will be merged in. '
-                  'If you choose Remote Device, this device will switch to the remote database filename before syncing.'
-            : 'Choose which device\'s data to sync from. '
-                  'Changes from the selected device will be merged in.',
-        style: TextStyle(color: theme.textSecondary),
-      ),
-      actions: [
-        Row(
-          children: [
-            Expanded(
-              child: OutlinedButton.icon(
-                onPressed: () => Navigator.pop(ctx, false),
-                icon: const Icon(Icons.download),
-                label: const Text('Remote Device'),
-              ),
-            ),
-            const SizedBox(width: 8),
-            Expanded(
-              child: ElevatedButton.icon(
-                onPressed: () => Navigator.pop(ctx, true),
-                icon: const Icon(Icons.upload),
-                label: const Text('This Device'),
-              ),
-            ),
-          ],
-        ),
-      ],
-    ),
-  );
-}
-
-void _showOutgoingPairCodeDialog({
-  required BuildContext context,
-  required AppThemeData theme,
   required String peerName,
-  required String verificationCode,
+  required String peerId,
+}) => showAppDialog<bool>(
+  context: context,
+  builder: (ctx) => ThemedAlertDialog(
+    maxWidth: kCompactDialogWidth,
+    title: DialogHeader(icon: Icons.sync, title: 'Sync Library'),
+    contentSpacing: 8,
+    contentChildren: [
+      TintedHeading(title: 'Sync with $peerName'),
+      Consumer(
+        builder: (context, ref, _) {
+          final lastSync = ref.watch(syncPeerLastSyncProvider(peerId));
+          return Text(
+            'Last sync: ${lastSync.when(data: _formatLastSync, loading: () => 'Checking…', error: (_, _) => 'Unavailable')}',
+            style: TextStyle(color: theme.textSecondary, fontSize: 12),
+          );
+        },
+      ),
+      if (hasMismatch)
+        DialogBanner.warning(
+          message:
+              'Different database files. Receiving will switch this device to $peerName\'s database filename before merging changes.',
+        ),
+      // Each direction merges its changes into the other library.
+      TintedOptionTile(
+        icon: Icons.download,
+        title: 'Receive',
+        subtitle: 'Merge $peerName\'s changes into this library',
+        onTap: () => Navigator.pop(ctx, false),
+      ),
+      TintedOptionTile(
+        icon: Icons.upload,
+        title: 'Send',
+        subtitle: 'Merge this library\'s changes into $peerName',
+        onTap: () => Navigator.pop(ctx, true),
+      ),
+    ],
+  ),
+);
+
+String _formatLastSync(DateTime? value) =>
+    value == null ? 'Never' : formatDateTimeMinutes(value.toLocal());
+
+/// Shows the code this device shows while pairing with [peerName]. Completes
+/// with whether the user confirmed that [peerName] shows the same code.
+/// [onCancel] runs if the user cancels; the dialog closes on its own once
+/// [pairingResult] completes.
+Future<bool> showOutgoingPairCodeDialog({
+  required BuildContext context,
+  required String peerName,
+  required String code,
   required void Function() onCancel,
   required Future<void> pairingResult,
 }) {
-  if (!context.mounted) return;
-
-  // Captured on the first builder call so we can close from outside.
-  BuildContext? dialogCtx;
-  bool cancelTriggered = false;
-
-  void maybeClose() {
-    final ctx = dialogCtx;
-    if (ctx != null && ctx.mounted) Navigator.of(ctx).maybePop();
-  }
-
-  showDialog<void>(
+  if (!context.mounted) return Future.value(false);
+  final confirmed = Completer<bool>();
+  showAppDialog<void>(
     context: context,
     barrierDismissible: false,
-    builder: (ctx) {
-      dialogCtx ??= ctx;
-      return DialogInteractionScope(
-        enableEnterToPrimary: false,
-        onDismiss: () {
-          if (cancelTriggered) return;
-          cancelTriggered = true;
-          maybeClose();
-          onCancel();
-        },
-        child: ThemedAlertDialog(
-          theme: theme,
-          title: DialogHeader(
-            icon: Icons.verified_user,
-            title: 'Pairing Code',
-            theme: theme,
-          ),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                'Enter this code on $peerName to complete pairing.',
-                style: TextStyle(color: theme.textSecondary),
-              ),
-              const SizedBox(height: 12),
-              PairCodeDisplay(
-                code: verificationCode,
-                theme: theme,
-              ),
-              const SizedBox(height: 8),
-              Text(
-                'This dialog will close automatically when pairing completes.',
-                style: TextStyle(color: theme.textSecondary, fontSize: 12),
-              ),
-            ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: () {
-                if (cancelTriggered) return;
-                cancelTriggered = true;
-                maybeClose();
-                onCancel();
-              },
-              child: const Text('Cancel'),
-            ),
-          ],
-        ),
-      );
-    },
+    builder: (_) => _OutgoingPairDialog(
+      peerName: peerName,
+      code: code,
+      confirmed: confirmed,
+      onCancel: onCancel,
+      pairingResult: pairingResult,
+    ),
   );
-
-  // Auto-close when pairing either succeeds or fails.
-  // Use then/onError instead of whenComplete so the error is swallowed here
-  // (it is already handled by the caller's catch block), preventing an
-  // unhandled-future-error crash when the user cancels.
-  pairingResult.then<void>((_) => maybeClose(), onError: (_) => maybeClose());
+  return confirmed.future;
 }
 
-class _DeviceSyncDialog extends ConsumerStatefulWidget {
-  const _DeviceSyncDialog();
+class const _OutgoingPairDialog({
+  required final String peerName,
+  required final String code,
+  required final Completer<bool> confirmed,
+  required final void Function() onCancel,
+  required final Future<void> pairingResult,
+}) extends StatefulWidget {
+  @override
+  State<_OutgoingPairDialog> createState() => _OutgoingPairDialogState();
+}
 
+class _OutgoingPairDialogState extends State<_OutgoingPairDialog> {
+  @override
+  void initState() {
+    super.initState();
+    // The caller reports the outcome; errors are swallowed here only.
+    widget.pairingResult.then<void>((_) => _close(), onError: (_) => _close());
+  }
+
+  @override
+  void dispose() {
+    if (!widget.confirmed.isCompleted) widget.confirmed.complete(false);
+    super.dispose();
+  }
+
+  void _close() {
+    if (mounted) Navigator.of(context).maybePop();
+  }
+
+  void _confirm() {
+    if (widget.confirmed.isCompleted) return;
+    setState(() => widget.confirmed.complete(true));
+  }
+
+  void _cancel() {
+    if (!widget.confirmed.isCompleted) widget.confirmed.complete(false);
+    widget.onCancel();
+    _close();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = context.appTheme;
+    final waiting = widget.confirmed.isCompleted;
+    return DialogInteractionScope(
+      onPrimaryAction: waiting ? null : _confirm,
+      onDismiss: _cancel,
+      child: ThemedAlertDialog(
+        title: DialogHeader(icon: Icons.verified_user, title: 'Pairing Code'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'Check that ${widget.peerName} shows the same code, then '
+              'confirm on both devices.',
+              style: TextStyle(color: theme.textSecondary),
+            ),
+            const SizedBox(height: 12),
+            PairCodeDisplay(code: widget.code),
+            // A warning until confirmed, so the check is not skipped.
+            if (waiting) ...[
+              const SizedBox(height: 8),
+              Text(
+                'Waiting for ${widget.peerName} to confirm...',
+                style: TextStyle(color: theme.textSecondary, fontSize: 12),
+              ),
+            ] else ...[
+              const SizedBox(height: kDialogSpacing),
+              const DialogBanner.warning(
+                message:
+                    'If the codes differ, cancel: another device may be '
+                    'intercepting the connection.',
+              ),
+            ],
+          ],
+        ),
+        actions: [
+          OutlinedButton(onPressed: _cancel, child: const Text('Cancel')),
+          ElevatedButton(
+            onPressed: waiting ? null : _confirm,
+            child: const Text('Codes Match'),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class const _DeviceSyncDialog() extends ConsumerStatefulWidget {
   @override
   ConsumerState<_DeviceSyncDialog> createState() => _DeviceSyncDialogState();
 }
 
 class _DeviceSyncDialogState extends ConsumerState<_DeviceSyncDialog> {
+  bool _refreshing = false;
+
+  Future<void> _refreshDiscovery() async {
+    if (_refreshing) return;
+    final notifier = ref.read(deviceSyncProvider.notifier);
+    setState(() => _refreshing = true);
+    try {
+      await notifier.discoverPeers();
+    } finally {
+      if (mounted) setState(() => _refreshing = false);
+    }
+  }
+
+  // Discovery runs only while this dialog is open. Captured up front so
+  // dispose never reads providers.
+  late final DeviceSyncNotifier _notifier;
+
   @override
   void initState() {
     super.initState();
+    _notifier = ref.read(deviceSyncProvider.notifier);
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      final snapshot = ref.read(deviceSyncProvider).asData?.value;
-      if (snapshot?.enabled == true) {
-        unawaited(ref.read(deviceSyncProvider.notifier).discoverPeers());
-      }
+      if (!mounted) return;
+      // Scans wait while sync is off and start when it is turned on.
+      _notifier.startDiscovery();
     });
+  }
+
+  @override
+  void dispose() {
+    _notifier.stopDiscovery();
+    super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
     final theme = ref.watch(themeProvider);
     final syncAsync = ref.watch(deviceSyncProvider);
-    final isWindows =
-        !kIsWeb && defaultTargetPlatform == TargetPlatform.windows;
+    final isDesktop =
+        !kIsWeb &&
+        (defaultTargetPlatform == TargetPlatform.windows ||
+            defaultTargetPlatform == TargetPlatform.linux ||
+            defaultTargetPlatform == TargetPlatform.macOS ||
+            defaultTargetPlatform == TargetPlatform.fuchsia);
     final notifier = ref.read(deviceSyncProvider.notifier);
+    final snapshot = syncAsync.asData?.value;
+    final isRefreshing =
+        _refreshing || snapshot?.status == DeviceSyncStatus.discovering;
+    final canRefresh =
+        snapshot != null &&
+        snapshot.enabled &&
+        !isRefreshing &&
+        snapshot.status != DeviceSyncStatus.syncing &&
+        snapshot.status != DeviceSyncStatus.connecting;
 
     Future<void> grantFirewallAccess() async {
-      final granted = await notifier.grantWindowsFirewallAccess();
+      final granted = await notifier.grantFirewallAccess();
       if (granted) {
         NotificationManager.instance.success(
           'Firewall rules added for UniKM. Rechecked firewall status.',
@@ -201,89 +269,77 @@ class _DeviceSyncDialogState extends ConsumerState<_DeviceSyncDialog> {
     }
 
     return ThemedAlertDialog(
-      theme: theme,
       maxWidth: 680,
-      title: DialogHeader(icon: Icons.lan, title: 'Device Sync', theme: theme),
+      title: DialogHeader(icon: Icons.devices, title: 'Devices'),
       titleActions: [
-        if (isWindows)
+        Tooltip(
+          message: 'Device Sync',
+          child: Semantics(
+            label: 'Device Sync',
+            child: AppToggleSwitch(
+              value: syncAsync.asData?.value.enabled ?? false,
+              onChanged: syncAsync.asData == null ? null : notifier.setEnabled,
+            ),
+          ),
+        ),
+        if (isDesktop)
           IconButton(
-            icon: const Icon(Icons.admin_panel_settings_outlined),
             tooltip: 'Grant Firewall Access',
+            icon: const Icon(Icons.admin_panel_settings_outlined),
             onPressed: grantFirewallAccess,
           ),
       ],
       content: syncAsync.when(
         loading: () => const SizedBox(
           height: 160,
-          child: Center(
-            child: SizedBox(
-              width: 24,
-              height: 24,
-              child: AppCircularProgressIndicator(),
-            ),
-          ),
+          child: Center(child: AppCircularProgressIndicator(size: 24)),
         ),
-        error: (error, _) => _ErrorView(error: error.toString(), theme: theme),
+        error: (error, _) => _ErrorView(error: error.toString()),
         data: (sync) => _SyncContent(sync: sync, theme: theme),
       ),
       actions: [
-        TextButton(
-          onPressed: () => Navigator.of(context).pop(),
-          child: const Text('Close'),
+        // While a scan runs, the disabled button shows it is searching.
+        ElevatedButton.icon(
+          onPressed: canRefresh ? _refreshDiscovery : null,
+          icon: isRefreshing
+              ? const AppCircularProgressIndicator(size: 16, strokeWidth: 2)
+              : null,
+          label: Text(isRefreshing ? 'Searching…' : 'Refresh'),
         ),
       ],
     );
   }
 }
 
-class _SyncContent extends ConsumerWidget {
-  const _SyncContent({required this.sync, required this.theme});
+class const _SyncContent({
+  required final DeviceSyncSnapshot sync,
+  required final AppThemeData theme,
+}) extends ConsumerWidget {
+  static const _placeholderNames = {
+    '',
+    'localhost',
+    '127.0.0.1',
+    '::1',
+    '0.0.0.0',
+    'unknown',
+  };
+  static const _genericDeviceNames = {
+    '',
+    'unikm device',
+    'mobile device',
+    'desktop device',
+    'android device',
+    'ios device',
+    'windows pc',
+    'linux pc',
+    'mac',
+  };
 
-  final DeviceSyncSnapshot sync;
-  final AppThemeData theme;
+  bool _isPlaceholderName(String value) =>
+      _placeholderNames.contains(value.toLowerCase());
 
-  String _formatLastSync(DateTime? value) {
-    if (value == null) return 'Never';
-    final local = value.toLocal();
-    return '${local.year}-${local.month.toString().padLeft(2, '0')}-${local.day.toString().padLeft(2, '0')} '
-        '${local.hour.toString().padLeft(2, '0')}:${local.minute.toString().padLeft(2, '0')}';
-  }
-
-  IconData _statusIcon(DeviceSyncStatus status) {
-    return switch (status) {
-      DeviceSyncStatus.discovering => Icons.radar,
-      DeviceSyncStatus.syncing => Icons.sync,
-      DeviceSyncStatus.error => Icons.link_off,
-      _ => Icons.link,
-    };
-  }
-
-  bool _isPlaceholderName(String? value) {
-    final normalized = value?.trim().toLowerCase() ?? '';
-    if (normalized.isEmpty) {
-      return true;
-    }
-    return normalized == 'localhost' ||
-        normalized == '127.0.0.1' ||
-        normalized == '::1' ||
-        normalized == '0.0.0.0' ||
-        normalized == 'unknown';
-  }
-
-  bool _isGenericDeviceName(String? value) {
-    final normalized = value?.trim().toLowerCase() ?? '';
-    if (normalized.isEmpty) {
-      return true;
-    }
-    return normalized == 'unikm device' ||
-        normalized == 'mobile device' ||
-        normalized == 'desktop device' ||
-        normalized == 'android device' ||
-        normalized == 'ios device' ||
-        normalized == 'windows pc' ||
-        normalized == 'linux pc' ||
-        normalized == 'mac';
-  }
+  bool _isGenericDeviceName(String value) =>
+      _genericDeviceNames.contains(value.toLowerCase());
 
   String _preferredPeerName(String primary, String? secondary) {
     final first = primary.trim();
@@ -293,90 +349,65 @@ class _SyncContent extends ConsumerWidget {
     final secondUsable =
         !_isPlaceholderName(second) && !_isGenericDeviceName(second);
 
-    if (firstUsable) {
-      return first;
-    }
-    if (secondUsable) {
-      return second;
-    }
-    if (!_isPlaceholderName(first)) {
-      return first;
-    }
-    if (!_isPlaceholderName(second)) {
-      return second;
-    }
+    if (firstUsable) return first;
+    if (secondUsable) return second;
+    if (!_isPlaceholderName(first)) return first;
+    if (!_isPlaceholderName(second)) return second;
     return 'UniKM Device';
   }
 
   SyncDeviceType _effectiveDeviceType(_UnifiedDeviceRow row) {
     final trustedType = row.trusted?.deviceType ?? SyncDeviceType.unknown;
-    if (trustedType != SyncDeviceType.unknown) {
-      return trustedType;
-    }
+    if (trustedType != SyncDeviceType.unknown) return trustedType;
 
     final discoveredType = row.discovered?.deviceType ?? SyncDeviceType.unknown;
-    if (discoveredType != SyncDeviceType.unknown) {
-      return discoveredType;
-    }
+    if (discoveredType != SyncDeviceType.unknown) return discoveredType;
 
     final lower = row.name.toLowerCase();
-    final looksMobile =
-        lower.contains('iphone') ||
-        lower.contains('ipad') ||
-        lower.contains('android') ||
-        lower.contains('pixel') ||
-        lower.contains('galaxy') ||
-        lower.contains('phone') ||
-        lower.contains('mobile');
-    return looksMobile ? SyncDeviceType.mobile : SyncDeviceType.desktop;
+    const mobileHints = [
+      'iphone',
+      'ipad',
+      'android',
+      'pixel',
+      'galaxy',
+      'phone',
+      'mobile',
+    ];
+    return mobileHints.any(lower.contains)
+        ? SyncDeviceType.mobile
+        : SyncDeviceType.desktop;
   }
 
-  IconData _deviceTypeIcon(_UnifiedDeviceRow row) {
-    return _effectiveDeviceType(row) == SyncDeviceType.mobile
-        ? Icons.smartphone
-        : Icons.desktop_windows;
-  }
+  IconData _deviceTypeIcon(_UnifiedDeviceRow row) =>
+      _effectiveDeviceType(row) == SyncDeviceType.mobile
+      ? Icons.smartphone
+      : Icons.desktop_windows;
 
-  ({IconData icon, Color color, String label}) _deviceVisual(
-    _UnifiedDeviceRow row,
-  ) {
+  ({Color color, String label}) _deviceVisual(_UnifiedDeviceRow row) {
+    if (row.discovered?.isSyncCompatible == false) {
+      return (color: theme.textSecondary, label: 'Incompatible sync version');
+    }
     if (row.pendingRequest != null) {
-      return (
-        icon: Icons.handshake,
-        color: theme.accent,
-        label: 'Incoming Pair Request',
-      );
+      return (color: theme.accent, label: 'Incoming Pair Request');
     }
 
     if (row.trusted != null) {
-      if (!sync.enabled) {
-        return (icon: Icons.link, color: theme.textSecondary, label: 'Trusted');
-      }
+      if (!sync.enabled) return (color: theme.textSecondary, label: 'Trusted');
       // DB mismatch takes highest priority — warn regardless of online state.
       if (sync.dbMismatchPeerIds.contains(row.id)) {
-        return (icon: Icons.link, color: Colors.orange, label: 'DB Mismatch');
+        return (color: Colors.orange, label: 'DB Mismatch');
       }
       // Sync is currently in progress with this specific device.
       if (sync.activeSyncPeerId == row.id) {
-        return (icon: Icons.sync, color: theme.secondary, label: 'Syncing...');
+        return (color: theme.accent, label: 'Syncing...');
       }
       // Device responded to the last discovery scan — it is reachable.
-      if (row.discovered != null) {
-        return (icon: Icons.link, color: theme.secondary, label: 'Online');
-      }
+      if (row.discovered != null) return (color: theme.accent, label: 'Online');
       // Trusted but did not respond to discovery — offline.
-      return (
-        icon: Icons.link_off,
-        color: theme.textSecondary,
-        label: 'Offline',
-      );
+      return (color: theme.textSecondary, label: 'Offline');
     }
 
-    return (
-      icon: Icons.devices,
-      color: theme.textSecondary,
-      label: 'Discovered',
-    );
+    return (color: theme.textSecondary, label: 'Discovered');
   }
 
   List<_UnifiedDeviceRow> _buildUnifiedRows() {
@@ -418,240 +449,103 @@ class _SyncContent extends ConsumerWidget {
       );
     }
 
-    final rows = byId.values.toList(growable: false)
-      ..sort((a, b) {
-        final aRank = a.pendingRequest != null
-            ? 0
-            : (a.trusted != null ? 1 : 2);
-        final bRank = b.pendingRequest != null
-            ? 0
-            : (b.trusted != null ? 1 : 2);
-        if (aRank != bRank) return aRank.compareTo(bRank);
-        return a.name.toLowerCase().compareTo(b.name.toLowerCase());
-      });
-    return rows;
+    int rank(_UnifiedDeviceRow row) =>
+        row.pendingRequest != null ? 0 : (row.trusted != null ? 1 : 2);
+    return byId.values.toList(growable: false)..sort(
+      (a, b) => rank(a) != rank(b)
+          ? rank(a).compareTo(rank(b))
+          : a.name.toLowerCase().compareTo(b.name.toLowerCase()),
+    );
   }
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final notifier = ref.read(deviceSyncProvider.notifier);
     final unifiedRows = _buildUnifiedRows();
-    final hasStatus =
-        sync.statusMessage != null && sync.statusMessage!.isNotEmpty;
-    final isBusy =
-        sync.status == DeviceSyncStatus.syncing ||
-        sync.status == DeviceSyncStatus.discovering ||
-        sync.status == DeviceSyncStatus.connecting;
+    final showDeviceId = ref.watch(showSyncDeviceIdProvider);
+    // The status line is a developer aid; the device rows show each state.
+    final showStatus = ref.watch(showSyncStatusProvider);
+    final statusMessage = (sync.statusMessage?.isNotEmpty ?? false)
+        ? sync.statusMessage!
+        : 'Ready.';
     // Treat messages that indicate a failure/rejection as a "broken link" state
     // even when the status itself is idle (e.g. "Pair request declined.").
     final isNegativeMessage =
         sync.statusMessage?.toLowerCase().contains('declined') == true ||
         sync.statusMessage?.toLowerCase().contains('failed') == true;
 
+    final statusColor =
+        sync.status == DeviceSyncStatus.error || isNegativeMessage
+        ? theme.error
+        : theme.secondary;
+
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
+      spacing: 8,
       children: [
-        // ── Top groupbox: device list ─────────────────────────────────────
-        SectionGroupBox(
-          title: 'Devices',
-          titleIcon: Icons.devices,
-          theme: theme,
-          groupPosition: SectionGroupPosition.first,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              // Device list
-              ConstrainedBox(
-                constraints: const BoxConstraints(maxHeight: 200),
-                child: unifiedRows.isEmpty
-                    ? Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 4),
+        ConstrainedBox(
+          constraints: const BoxConstraints(maxHeight: 260),
+          child: unifiedRows.isEmpty
+              ? Container(
+                  padding: const EdgeInsets.all(16),
+                  decoration: BoxDecoration(
+                    color: theme.accent.withValues(alpha: 0.06),
+                    borderRadius: BorderRadius.circular(theme.cornerRadius),
+                  ),
+                  child: Row(
+                    spacing: 12,
+                    children: [
+                      Icon(Icons.radar, color: theme.textHint),
+                      Expanded(
                         child: Text(
-                          'No devices found yet. Device discovery runs automatically while sync is enabled.',
+                          'No devices found yet. Searching the local network while this window is open.',
                           style: TextStyle(
                             color: theme.textSecondary,
                             fontSize: 12,
                           ),
                         ),
-                      )
-                    : ListView.builder(
-                        shrinkWrap: true,
-                        itemCount: unifiedRows.length,
-                        itemBuilder: (_, i) {
-                          final row = unifiedRows[i];
-                          final visual = _deviceVisual(row);
-                          return ListTile(
-                            dense: true,
-                            contentPadding: EdgeInsets.zero,
-                            leading: Tooltip(
-                              message: row.trusted != null
-                                  ? 'Last sync: ${_formatLastSync(sync.lastSyncAt)}'
-                                  : '',
-                              child: Icon(visual.icon, color: visual.color),
-                            ),
-                            title: Row(
-                              children: [
-                                Icon(
-                                  _deviceTypeIcon(row),
-                                  size: 16,
-                                  color: theme.textSecondary,
-                                ),
-                                const SizedBox(width: 6),
-                                Expanded(
-                                  child: Text(
-                                    row.name,
-                                    overflow: TextOverflow.ellipsis,
-                                  ),
-                                ),
-                              ],
-                            ),
-                            subtitle: Text(
-                              '${row.host}:${row.port} \u2022 ${visual.label}',
-                            ),
-                            trailing: _buildRowActions(
-                              context,
-                              row,
-                              ref,
-                              notifier,
-                            ),
-                          );
-                        },
                       ),
-              ),
-            ],
-          ),
-        ),
-        // ── Bottom groupbox: sync settings ────────────────────────────────
-        SectionGroupBox(
-          title: 'Sync Settings',
-          titleIcon: Icons.settings,
-          theme: theme,
-          groupPosition: SectionGroupPosition.last,
-          alternateBackground: true,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              ToggleSettingRow(
-                theme: theme,
-                label: 'Enable Local Device Sync',
-                description:
-                    'Allows LAN discovery and manual sync between paired devices.',
-                value: sync.enabled,
-                onChanged: (value) {
-                  notifier.setEnabled(value);
-                },
-              ),
-              if (!kIsWeb &&
-                  defaultTargetPlatform == TargetPlatform.windows) ...[
-                const SizedBox(height: 10),
-                if (sync.firewallStatusMessage != null &&
-                    sync.firewallStatusMessage!.isNotEmpty)
-                  Container(
-                    padding: const EdgeInsets.all(10),
-                    decoration: BoxDecoration(
-                      color: theme.surface.withValues(alpha: 0.4),
-                      borderRadius: BorderRadius.circular(10),
-                      border: Border.all(
-                        color: theme.warning.withValues(alpha: 0.5),
-                      ),
-                    ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        Row(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Icon(
-                              Icons.shield_outlined,
-                              color: theme.warning,
-                              size: 18,
-                            ),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: Text(
-                                sync.firewallStatusMessage!,
-                                style: TextStyle(
-                                  color: theme.textSecondary,
-                                  fontSize: 12,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 8),
-                        ElevatedButton.icon(
-                          onPressed: () async {
-                            final granted = await notifier
-                                .grantWindowsFirewallAccess();
-                            if (granted) {
-                              NotificationManager.instance.success(
-                                'Firewall rules added for UniKM. Rechecked firewall status.',
-                              );
-                              return;
-                            }
-                            if (context.mounted) {
-                              NotificationManager.instance.error(
-                                'Could not add firewall rules (request canceled or failed).',
-                              );
-                            }
-                          },
-                          icon: const Icon(
-                            Icons.admin_panel_settings_outlined,
-                            size: 16,
-                          ),
-                          label: const Text('Grant Firewall Access'),
-                        ),
-                      ],
-                    ),
+                    ],
                   ),
-              ],
-            ],
-          ),
-        ),
-        if (hasStatus)
-          Padding(
-            padding: const EdgeInsets.only(top: 8, left: 4, right: 4),
-            child: Row(
-              children: [
-                if (isBusy)
-                  const SizedBox(
-                    width: 14,
-                    height: 14,
-                    child: AppCircularProgressIndicator(strokeWidth: 2),
-                  )
-                else
-                  Icon(
-                    isNegativeMessage
-                        ? Icons.link_off
-                        : _statusIcon(sync.status),
-                    size: 14,
-                    color:
-                        (sync.status == DeviceSyncStatus.error ||
-                            isNegativeMessage)
-                        ? theme.error
-                        : theme.secondary,
-                  ),
-                const SizedBox(width: 6),
-                Expanded(
-                  child: Text(
-                    sync.statusMessage!,
-                    style: TextStyle(color: theme.textSecondary, fontSize: 12),
-                  ),
+                )
+              : ListView.separated(
+                  shrinkWrap: true,
+                  itemCount: unifiedRows.length,
+                  separatorBuilder: (_, _) => const SizedBox(height: 8),
+                  itemBuilder: (_, i) {
+                    final row = unifiedRows[i];
+                    final visual = _deviceVisual(row);
+                    return _DeviceTile(
+                      key: ValueKey(row.id),
+                      icon: _deviceTypeIcon(row),
+                      color: visual.color,
+                      name: row.name,
+                      address: '${row.host}:${row.port}',
+                      status: visual.label,
+                      pairedId: row.trusted == null ? null : row.id,
+                      actions: _buildRowActions(context, row, ref, notifier),
+                    );
+                  },
                 ),
-              ],
+        ),
+        if (showStatus)
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            decoration: BoxDecoration(
+              color: statusColor.withValues(alpha: 0.1),
+              borderRadius: BorderRadius.circular(theme.cornerRadius),
+            ),
+            child: Text(
+              statusMessage,
+              style: TextStyle(color: theme.textSecondary, fontSize: 12),
             ),
           ),
-        // ── Device ID info (between groupboxes and footer) ─────────────────
-        Padding(
-          padding: const EdgeInsets.only(top: 8, left: 4),
-          child: Text(
+        if (showDeviceId)
+          SelectableText(
             'Device ID: ${sync.deviceId}',
             style: TextStyle(color: theme.textSecondary, fontSize: 11),
           ),
-        ),
       ],
     );
   }
@@ -662,6 +556,9 @@ class _SyncContent extends ConsumerWidget {
     WidgetRef ref,
     DeviceSyncNotifier notifier,
   ) {
+    if (row.discovered?.isSyncCompatible == false) {
+      return _IncompatibleSyncInfoButton();
+    }
     if (row.pendingRequest != null) {
       // Pending requests are handled via the global Pair Request prompt
       // No action buttons shown here
@@ -670,50 +567,76 @@ class _SyncContent extends ConsumerWidget {
 
     if (row.trusted != null) {
       Future<void> runSync() async {
-        // Actively check for DB name mismatch before showing the dialog so
-        // that freshly-paired devices (where the background poll hasn't run
-        // yet) are still caught.
-        final service = ref.read(deviceSyncServiceProvider);
-        final codeResult = await service.checkSyncCode(peerId: row.id);
-        final hasMismatch = codeResult.dbNameMismatch;
-        if (hasMismatch) {
-          // Update the in-memory mismatch set so the UI reflects it.
-          notifier.addDbMismatch(row.id);
-        }
-        if (!context.mounted) return;
-        final bool? choice = await _showChooseSyncDirectionDialog(
+        // Background discovery already tracks mismatches. Opening the chooser
+        // must not wait on another network round trip; manualSync validates the
+        // live peer and database before transferring anything.
+        final hasMismatch = sync.dbMismatchPeerIds.contains(row.id);
+        final bool? choice = await showChooseSyncDirectionDialog(
           context: context,
           theme: theme,
           hasMismatch: hasMismatch,
+          peerName: row.name,
+          peerId: row.id,
         );
         if (choice == null) return;
         final isPull = !choice;
         try {
+          // The sync's progress notification reports success or failure.
           await notifier.manualSync(
             peerId: row.id,
             isPull: isPull,
             fullScan: true,
           );
-          NotificationManager.instance.success(
-            isPull ? 'Scan pull completed.' : 'Scan sync completed.',
-          );
-        } catch (error) {
-          NotificationManager.instance.error('Sync failed: $error');
-        }
+        } catch (_) {}
       }
 
       return Row(
         mainAxisSize: MainAxisSize.min,
+        spacing: kElementHSpacing,
         children: [
           IconButton(
-            onPressed: runSync,
-            tooltip: 'Scan & recover missing data',
-            icon: const Icon(Icons.manage_search),
+            onPressed:
+                sync.enabled &&
+                    row.discovered != null &&
+                    sync.activeSyncPeerId == null &&
+                    sync.status != DeviceSyncStatus.syncing &&
+                    sync.status != DeviceSyncStatus.connecting
+                ? runSync
+                : null,
+            tooltip: 'Sync',
+            // ListTile supplies an IconTheme color that otherwise also applies
+            // to disabled buttons. Resolve both states explicitly here.
+            style: IconButton.styleFrom(
+              foregroundColor: theme.accent,
+              disabledForegroundColor: theme.textPrimary.withValues(
+                alpha: 0.38,
+              ),
+            ),
+            icon: const Icon(Icons.sync),
           ),
           IconButton(
-            onPressed: () => notifier.removeTrustedPeer(row.id),
+            onPressed: () async {
+              final confirmed = await showConfirmDialog(
+                context: context,
+                theme: theme,
+                title: 'Unpair Device',
+                titleIcon: Icons.link_off,
+                message: 'Are you sure you want to unpair "${row.name}"?',
+                confirmLabel: 'Unpair',
+                showCancel: true,
+                confirmIcon: Icons.link_off,
+                destructive: true,
+              );
+              if (!confirmed || !context.mounted) return;
+              try {
+                await notifier.removeTrustedPeer(row.id);
+              } catch (error) {
+                NotificationManager.instance.error('Unpair failed: $error');
+              }
+            },
             tooltip: 'Remove',
             icon: const Icon(Icons.link_off),
+            color: theme.secondary,
           ),
         ],
       );
@@ -721,36 +644,41 @@ class _SyncContent extends ConsumerWidget {
 
     final discovered = row.discovered;
     if (discovered != null) {
-      return TextButton.icon(
+      return ElevatedButton.icon(
         onPressed: () async {
           try {
-            final pairingCompleter = Completer<void>();
+            // Only the code dialog listens, and a pairing that fails before
+            // its code shows never opens it: unhandled, the error would
+            // stop a debug session. The failure is reported below.
+            final pairingCompleter = Completer<void>()..future.ignore();
             final cancelCompleter = Completer<void>();
 
             final pairingFuture = ref
                 .read(deviceSyncProvider.notifier)
                 .requestPairing(
                   discovered,
-                  showVerificationCode: (verificationCode) {
-                    _showOutgoingPairCodeDialog(
-                      context: context,
-                      theme: theme,
-                      peerName: discovered.name,
-                      verificationCode: verificationCode,
-                      onCancel: () {
-                        if (!cancelCompleter.isCompleted) {
-                          cancelCompleter.complete();
-                        }
-                      },
-                      pairingResult: pairingCompleter.future,
-                    );
-                  },
+                  confirmCode: (code) => showOutgoingPairCodeDialog(
+                    context: context,
+                    peerName: discovered.name,
+                    code: code,
+                    onCancel: () {
+                      if (!cancelCompleter.isCompleted) {
+                        cancelCompleter.complete();
+                      }
+                    },
+                    pairingResult: pairingCompleter.future,
+                  ),
                   onUserCancel: cancelCompleter.future,
                 );
 
             await pairingFuture
-                .then((result) {
+                .then((ended) {
                   pairingCompleter.complete();
+                  // Declined, cancelled or timed out.
+                  if (ended == null) return;
+                  ended.timedOut
+                      ? NotificationManager.instance.error(ended.status)
+                      : NotificationManager.instance.info(ended.status);
                 })
                 .catchError((error) {
                   pairingCompleter.completeError(error);
@@ -769,34 +697,73 @@ class _SyncContent extends ConsumerWidget {
   }
 }
 
-class _UnifiedDeviceRow {
-  const _UnifiedDeviceRow({
-    required this.id,
-    required this.name,
-    required this.host,
-    required this.port,
-    this.discovered,
-    this.trusted,
-    this.pendingRequest,
-  });
+/// A device as a tile tinted with its state's colour (neutral grey while
+/// offline): its type icon, its name, address and state, and its actions. Paired
+/// devices show their last sync on hovering the icon.
+class const _DeviceTile({
+  super.key,
+  required final IconData icon,
+  required final Color color,
+  required final String name,
+  required final String address,
+  required final String status,
 
-  final String id;
-  final String name;
-  final String host;
-  final int port;
-  final DiscoveredSyncPeer? discovered;
-  final TrustedSyncPeer? trusted;
-  final PendingPairRequest? pendingRequest;
-}
-
-class _ErrorView extends StatelessWidget {
-  const _ErrorView({required this.error, required this.theme});
-
-  final String error;
-  final AppThemeData theme;
-
+  /// The peer id of a paired device, for its last sync.
+  required final String? pairedId,
+  required final Widget actions,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
+    final theme = context.appTheme;
+    return TintedCard(
+      color: color,
+      leading: Consumer(
+        builder: (context, ref, _) {
+          final pairedId = this.pairedId;
+          return Tooltip(
+            message: pairedId == null
+                ? ''
+                : 'Last sync: ${ref.watch(syncPeerLastSyncProvider(pairedId)).when(data: _formatLastSync, loading: () => 'Checking…', error: (_, _) => 'Unavailable')}',
+            child: TintedCard.tile(
+              theme: theme,
+              color: color,
+              child: Icon(icon, color: color, size: 20),
+            ),
+          );
+        },
+      ),
+      title: name,
+      details: Text.rich(
+        TextSpan(
+          children: [
+            TextSpan(text: '$address  ·  '),
+            TextSpan(
+              text: status,
+              style: TextStyle(color: color, fontWeight: FontWeight.w600),
+            ),
+          ],
+        ),
+        style: TintedCard.detailStyle(theme),
+      ),
+      trailing: actions,
+    );
+  }
+}
+
+class const _UnifiedDeviceRow({
+  required final String id,
+  required final String name,
+  required final String host,
+  required final int port,
+  final DiscoveredSyncPeer? discovered,
+  final TrustedSyncPeer? trusted,
+  final PendingPairRequest? pendingRequest,
+});
+
+class const _ErrorView({required final String error}) extends StatelessWidget {
+  @override
+  Widget build(BuildContext context) {
+    final theme = context.appTheme;
     return SizedBox(
       height: 120,
       child: Center(
@@ -805,6 +772,35 @@ class _ErrorView extends StatelessWidget {
           style: TextStyle(color: theme.error),
           textAlign: TextAlign.center,
         ),
+      ),
+    );
+  }
+}
+
+// Match the click-to-show info buttons used on the settings page.
+class const _IncompatibleSyncInfoButton() extends StatefulWidget {
+  @override
+  State<_IncompatibleSyncInfoButton> createState() =>
+      _IncompatibleSyncInfoButtonState();
+}
+
+class _IncompatibleSyncInfoButtonState
+    extends State<_IncompatibleSyncInfoButton> {
+  final _tooltipKey = GlobalKey<TooltipState>();
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = context.appTheme;
+    return Tooltip(
+      key: _tooltipKey,
+      message:
+          'This device is running an incompatible sync version. '
+          'Update UniKM on both devices to use pairing and device sync.',
+      child: IconButton(
+        style: theme.compactIconButtonStyle,
+        icon: const Icon(Icons.info_outline, size: 26),
+        color: theme.accent,
+        onPressed: () => _tooltipKey.currentState?.ensureTooltipVisible(),
       ),
     );
   }

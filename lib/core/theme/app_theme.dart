@@ -5,44 +5,89 @@ library;
 import 'dart:math' as math;
 import 'dart:ui' show Size, lerpDouble;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:uuid/uuid.dart';
 
 import '../constants/app_constants.dart';
-import '../settings/settings_model.dart';
+import 'theme_icons.dart';
+import 'app_slider_theme.dart';
+import 'button_depth.dart';
+import 'button_notification_pulse.dart';
+
+import 'package:flutter/foundation.dart';
+
 import '../utils/color_utils.dart';
 
 /// App theme configuration with 3 base colors
-class AppThemeData {
-  const AppThemeData({
-    this.id = '',
-    required this.name,
-    required this.baseBackground,
-    required this.baseSecondary,
-    required this.baseAccent,
-    this.iconData,
-    this.cornerRadius = 8.0,
-    this.useThemeToggleRadius = false,
-    this.scrollbarRadius = 8.0,
-    this.inputPaddingVertical = 10.0,
-    this.inputPaddingHorizontal = 12.0,
-    this.progressIndicatorStrokeWidth = 3.0,
-    this.navPanelOverlayStyle = NavPanelOverlayStyle.none,
-  });
+class const AppThemeData({
+  final String id = '',
+  required final String name,
+  required final Color baseBackground,
+  required final Color baseSecondary,
+  required final Color baseAccent,
+  final IconData? iconData,
+  final double cornerRadius = 8.0,
+}) extends ThemeExtension<AppThemeData> {
+  /// Every field, for comparing themes by value. `==` stays identity:
+  /// providers compare their states with it.
+  Record get equalityKey => (
+    id,
+    name,
+    baseBackground,
+    baseSecondary,
+    baseAccent,
+    iconData,
+    cornerRadius,
+  );
 
-  final String id;
-  final String name;
-  final Color baseBackground;
-  final Color baseSecondary;
-  final Color baseAccent;
-  final IconData? iconData;
-  final double cornerRadius;
-  final bool useThemeToggleRadius;
-  final double scrollbarRadius;
-  final double inputPaddingHorizontal;
-  final double inputPaddingVertical;
-  final double progressIndicatorStrokeWidth;
-  final NavPanelOverlayStyle navPanelOverlayStyle;
+  /// The stroke of spinners drawn in the theme.
+  double get progressIndicatorStrokeWidth => 3;
+
+  /// The radius for a corner [gap] inside one of [outer], the theme's corner
+  /// radius by default, so the two curves share a centre (see
+  /// [ConcentricRadius]). Where the gap would square it, it keeps a little
+  /// rounding: 4 px, or half the outer radius if that is less.
+  double insetRadius(double gap, {double? outer}) {
+    final radius = outer ?? cornerRadius;
+    return math.max(radius - gap, math.min(4, radius / 2));
+  }
+
+  /// The radius of a group box, settings panel or dialog: its cards' and
+  /// tiles' [cornerRadius] plus the 12 px between them and its edge, so the
+  /// curves share a centre. A small radius grows to at most three times
+  /// itself, so a square theme stays square.
+  double get panelRadius => cornerRadius + math.min(12, cornerRadius * 2);
+
+  /// Compact info-style actions, with 3px of padding around their icons.
+  /// Leave width flexible so text actions can also share this style.
+  ButtonStyle get compactIconButtonStyle => IconButton.styleFrom(
+    iconSize: 26,
+    minimumSize: const Size.square(42),
+    padding: const EdgeInsets.all(3),
+    visualDensity: VisualDensity.compact,
+    shape: RoundedRectangleBorder(
+      borderRadius: BorderRadius.circular(cornerRadius),
+    ),
+    // See the button themes in [toThemeData].
+    animationDuration: Duration.zero,
+  ).copyWith(foregroundBuilder: _growIconOnHover);
+
+  /// Grows an icon button's icon on hover or selection, as the navigation
+  /// panel's buttons do.
+  static Widget _growIconOnHover(
+    BuildContext context,
+    Set<WidgetState> states,
+    Widget? child,
+  ) => AnimatedScale(
+    scale:
+        !states.contains(WidgetState.disabled) &&
+            (states.contains(WidgetState.hovered) ||
+                states.contains(WidgetState.selected))
+        ? 1 + _AppNavigationButtonState._hoverIconBoost
+        : 1,
+    duration: const Duration(milliseconds: 100),
+    child: child,
+  );
 
   /// Get the icon for this theme
   IconData get icon => iconData ?? Icons.palette;
@@ -72,39 +117,25 @@ class AppThemeData {
       baseSecondary: parseHexColor(fallbackSecondary),
       baseAccent: parseHexColor(fallbackAccent),
       iconData: json['icon_code_point'] != null
-          ? IconData(
-              json['icon_code_point'] as int,
-              fontFamily: 'MaterialIcons',
-            )
+          ? themeIconFromCodePoint(json['icon_code_point'] as int)
           : null,
       cornerRadius: (json['corner_radius'] as num?)?.toDouble() ?? 8.0,
-      useThemeToggleRadius: (json['use_theme_toggle_radius'] as bool?) ?? false,
-      scrollbarRadius: (json['scrollbar_radius'] as num?)?.toDouble() ?? 8.0,
-      navPanelOverlayStyle: NavPanelOverlayStyle.values.firstWhere(
-        (style) =>
-            style.name == (json['nav_panel_overlay_style'] as String? ?? ''),
-        orElse: () => NavPanelOverlayStyle.none,
-      ),
     );
   }
 
   /// Convert theme to JSON map
-  Map<String, dynamic> toJson() {
-    return {
-      'id': id,
-      'name': name,
-      'base_background': colorToHex(baseBackground),
-      'base_primary': colorToHex(baseSecondary),
-      'base_accent': colorToHex(baseAccent),
-      if (iconData != null) 'icon_code_point': iconData!.codePoint,
-      'corner_radius': cornerRadius,
-      'use_theme_toggle_radius': useThemeToggleRadius,
-      'scrollbar_radius': scrollbarRadius,
-      'nav_panel_overlay_style': navPanelOverlayStyle.name,
-    };
-  }
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'name': name,
+    'base_background': colorToHex(baseBackground),
+    'base_primary': colorToHex(baseSecondary),
+    'base_accent': colorToHex(baseAccent),
+    if (iconData != null) 'icon_code_point': iconData!.codePoint,
+    'corner_radius': cornerRadius,
+  };
 
   /// Copy with new values
+  @override
   AppThemeData copyWith({
     String? id,
     String? name,
@@ -112,31 +143,26 @@ class AppThemeData {
     Color? baseSecondary,
     Color? baseAccent,
     IconData? iconData,
-    bool clearIcon = false,
     double? cornerRadius,
-    bool? useThemeToggleRadius,
-    double? scrollbarRadius,
-    double? inputPaddingHorizontal,
-    double? inputPaddingVertical,
-    double? progressIndicatorStrokeWidth,
-    NavPanelOverlayStyle? navPanelOverlayStyle,
-  }) {
-    return AppThemeData(
-      id: id ?? this.id,
-      name: name ?? this.name,
-      baseBackground: baseBackground ?? this.baseBackground,
-      baseSecondary: baseSecondary ?? this.baseSecondary,
-      baseAccent: baseAccent ?? this.baseAccent,
-      iconData: clearIcon ? null : (iconData ?? this.iconData),
-      cornerRadius: cornerRadius ?? this.cornerRadius,
-      useThemeToggleRadius: useThemeToggleRadius ?? this.useThemeToggleRadius,
-      scrollbarRadius: scrollbarRadius ?? this.scrollbarRadius,
-      inputPaddingHorizontal:
-          inputPaddingHorizontal ?? this.inputPaddingHorizontal,
-      inputPaddingVertical: inputPaddingVertical ?? this.inputPaddingVertical,
-      progressIndicatorStrokeWidth:
-          progressIndicatorStrokeWidth ?? this.progressIndicatorStrokeWidth,
-      navPanelOverlayStyle: navPanelOverlayStyle ?? this.navPanelOverlayStyle,
+  }) => AppThemeData(
+    id: id ?? this.id,
+    name: name ?? this.name,
+    baseBackground: baseBackground ?? this.baseBackground,
+    baseSecondary: baseSecondary ?? this.baseSecondary,
+    baseAccent: baseAccent ?? this.baseAccent,
+    iconData: iconData ?? this.iconData,
+    cornerRadius: cornerRadius ?? this.cornerRadius,
+  );
+
+  @override
+  AppThemeData lerp(covariant AppThemeData? other, double t) {
+    if (other == null) return this;
+    final discrete = t < 0.5 ? this : other;
+    return discrete.copyWith(
+      baseBackground: Color.lerp(baseBackground, other.baseBackground, t),
+      baseSecondary: Color.lerp(baseSecondary, other.baseSecondary, t),
+      baseAccent: Color.lerp(baseAccent, other.baseAccent, t),
+      cornerRadius: lerpDouble(cornerRadius, other.cornerRadius, t),
     );
   }
 
@@ -166,36 +192,19 @@ class AppThemeData {
   Color get textPrimary => isDark ? Colors.white : Colors.black;
 
   /// Secondary text color (slightly muted)
-  Color get textSecondary => isDark
-      ? Colors.white.withValues(alpha: 0.7)
-      : Colors.black.withValues(alpha: 0.7);
+  Color get textSecondary => textPrimary.withValues(alpha: 0.7);
 
   /// Hint/disabled text color
-  Color get textHint => isDark
-      ? Colors.white.withValues(alpha: 0.5)
-      : Colors.black.withValues(alpha: 0.5);
+  Color get textHint => textPrimary.withValues(alpha: 0.5);
 
   /// Surface color (cards, dialogs)
-  Color get surface =>
-      blendColors(baseBackground, isDark ? Colors.white : Colors.black, 0.08);
-
-  /// Surface variant (slightly different surface)
-  Color get surfaceVariant =>
-      blendColors(baseBackground, isDark ? Colors.white : Colors.black, 0.12);
-
-  /// Elevated surface (for elevated cards)
-  Color get surfaceElevated =>
-      blendColors(baseBackground, isDark ? Colors.white : Colors.black, 0.16);
+  Color get surface => blendColors(baseBackground, textPrimary, 0.08);
 
   /// Border color
-  Color get border => isDark
-      ? Colors.white.withValues(alpha: 0.15)
-      : Colors.black.withValues(alpha: 0.15);
+  Color get border => textPrimary.withValues(alpha: 0.08);
 
   /// Divider color
-  Color get divider => isDark
-      ? Colors.white.withValues(alpha: 0.1)
-      : Colors.black.withValues(alpha: 0.1);
+  Color get divider => textPrimary.withValues(alpha: 0.1);
 
   // Convenience aliases
   /// Background color (alias for baseBackground)
@@ -205,27 +214,26 @@ class AppThemeData {
   Color get secondary => baseSecondary;
 
   /// Primary button background
-  Color get primaryButton => baseAccent;
-
-  /// Primary button hover
-  Color get primaryButtonHover => blendColors(baseAccent, Colors.white, 0.1);
-
-  /// Primary button pressed
-  Color get primaryButtonPressed => blendColors(baseAccent, Colors.black, 0.1);
+  Color get primaryButton => tabSelected;
 
   /// Primary button background when disabled.
   ///
-  /// Keep a visible accent tint instead of falling back to Flutter's generic
-  /// grey so disabled actions still feel attached to the active theme.
-  Color get primaryButtonDisabled =>
-      blendColors(baseAccent, surface, isDark ? 0.72 : 0.8);
+  /// A faint fill makes disabled actions distinct from ready buttons.
+  Color get primaryButtonDisabled => primaryButton.withValues(alpha: 0.18);
 
-  /// Primary button text
-  Color get primaryButtonText => contrastColor(baseSecondary);
+  /// Text and icons on [primaryButton] (tabs, elevated buttons, accent
+  /// fills): black or white, whichever reads on that fill, so light accents
+  /// in custom themes stay legible.
+  Color get primaryButtonText => contrastColor(primaryButton);
+
+  /// Text and icons on [secondary] (and [error]) fills.
+  Color get onSecondaryText => contrastColor(baseSecondary);
+
+  /// Icons on solid [accent] fills, such as the selection check.
+  Color get onAccentText => contrastColor(baseAccent);
 
   /// Primary button foreground when disabled.
-  Color get primaryButtonDisabledText =>
-      contrastColor(primaryButtonDisabled).withValues(alpha: 0.78);
+  Color get primaryButtonDisabledText => textSecondary.withValues(alpha: 0.5);
 
   /// Accent color (for highlights, links)
   Color get accent => baseAccent;
@@ -233,11 +241,10 @@ class AppThemeData {
   /// Accent hover
   Color get accentHover => blendColors(baseAccent, Colors.white, 0.15);
 
-  /// Shared tab indicator with a taller silhouette and flared base.
-  Decoration get tabIndicator => FlaredTabIndicator(color: accent);
-
-  /// Input field background
-  Color get inputBackground => surface.withValues(alpha: 0.0);
+  /// Input field background: a faint lift over whatever the field sits on
+  /// (the page, a groupbox or a dialog), so empty fields still read as boxes.
+  Color get inputBackground =>
+      textPrimary.withValues(alpha: isDark ? 0.06 : 0.07);
 
   /// Input field focused border
   Color get inputFocusedBorder => baseAccent;
@@ -260,6 +267,12 @@ class AppThemeData {
   /// Input field focus wrap-around amount.
   double get inputBorderWrapFocus => cornerRadius * 0.62;
 
+  /// A selected game card's overlay: a secondary tint, faded in by [t].
+  BoxDecoration selectionOverlayDecoration(double t) => BoxDecoration(
+    color: secondary.withValues(alpha: 0.55 * t),
+    borderRadius: BorderRadius.circular(cornerRadius),
+  );
+
   /// Scrollbar color
   Color get scrollbar => accent;
 
@@ -267,7 +280,7 @@ class AppThemeData {
   Color get scrollbarHover => accentHover;
 
   /// Scrollbar track color.
-  Color get scrollbarTrack => accent.withValues(alpha: isDark ? 0.05 : 0.05);
+  Color get scrollbarTrack => accent.withValues(alpha: 0.05);
 
   /// Scrollbar track hover color.
   Color get scrollbarTrackHover =>
@@ -276,11 +289,28 @@ class AppThemeData {
   /// Navigation panel background
   Color get navBackground => blendColors(baseBackground, baseAccent, 0.035);
 
+  /// Navigation groups' tint over their panel, flattened to an opaque fill.
+  /// This can cover a tinted section header without mixing with its color.
+  Color get buttonGroupBackground => Color.alphaBlend(
+    accent.withValues(alpha: 0.20),
+    navBackground.withValues(alpha: 1),
+  );
+
   /// Navigation item hover
   Color get navItemHover => baseAccent.withValues(alpha: 0.30);
 
   /// Navigation item selected
   Color get navItemSelected => baseAccent.withValues(alpha: 0.40);
+
+  /// Shared active fill for tabs and elevated buttons.
+  Color get tabSelected => Color.alphaBlend(
+    baseAccent.withValues(alpha: 0.90),
+    buttonGroupBackground,
+  );
+
+  /// Resting fill for unselected tabs and tab-colored buttons.
+  Color get tabUnselected =>
+      Color.alphaBlend(baseAccent.withValues(alpha: 0.45), navBackground);
 
   /// Selected popup menu item background
   Color get popupMenuItemSelected => baseAccent.withValues(alpha: 0.16);
@@ -290,16 +320,7 @@ class AppThemeData {
 
   /// Game card cover placeholder background (no image / loading error)
   Color get cardCoverPlaceholder =>
-      blendColors(baseBackground, isDark ? Colors.white : Colors.black, 0.10);
-
-  /// Game card hover
-  Color get cardHover => surface;
-
-  /// Game card selected
-  Color get cardSelected => blendColors(surface, baseAccent, 0.2);
-
-  /// Tag chip background
-  Color get tagBackground => surface;
+      blendColors(baseBackground, textPrimary, 0.10);
 
   // ===========================================================================
   // PRE-COMPUTED LIST CARD GRADIENT COLORS (for performance)
@@ -308,82 +329,58 @@ class AppThemeData {
   // Expando-based memoization cache. Each AppThemeData instance computes its
   // gradient/overlay values exactly once; the results stay alive as long as
   // the theme object is in use and are GC'd together with it.
-  static final _gradientCache = Expando<_AppThemeCache>();
+  static final _gradientCache =
+      Expando<({List<Color> idle, List<Color> hover, List<Color> selected})>();
 
   /// Returns (and lazily computes) the cached gradient values for this theme.
-  _AppThemeCache get _cachedGradients =>
-      _gradientCache[this] ??= _buildGradientCache();
-
-  /// Compute all expensive HSL/blend operations once per theme instance.
-  _AppThemeCache _buildGradientCache() {
-    // Pre-compute the default tag chip color (when no override is provided).
-    // Mirrors the logic in GameCard._buildTagChip's else-branch.
-    final baseBg = tagBackground.withValues(alpha: 1.0);
-    final baseBgHsl = HSLColor.fromColor(baseBg);
-    const satThreshold = 0.12;
-    final tagChipDefaultColor = baseBgHsl.saturation < satThreshold
-        ? Color.lerp(
-            baseBg,
-            _applySaturation(baseAccent, 1.05).withValues(alpha: 0.95),
-            0.72,
-          )!
-        : baseBg;
-
-    return _AppThemeCache(
-      listCardDefaultGradient: [
-        baseAccent.withValues(alpha: 0.40),
-        baseSecondary.withValues(alpha: 0.50),
-      ],
-      listCardHoverGradient: [
-        baseAccent.withValues(alpha: 0.80),
-        baseSecondary.withValues(alpha: 0.90),
-      ],
-      listCardSelectedGradient: [
-        baseAccent.withValues(alpha: 1),
-        baseSecondary.withValues(alpha: 1),
-      ],
-
-      tagChipDefaultColor: tagChipDefaultColor,
-    );
-  }
-
-  /// Apply saturation to a color
-  Color _applySaturation(Color color, double factor) {
-    final h = HSLColor.fromColor(color);
-    final newS = (h.saturation * factor).clamp(0.0, 1.0);
-    return h.withSaturation(newS).toColor();
-  }
+  ({List<Color> idle, List<Color> hover, List<Color> selected})
+  get _cachedGradients => _gradientCache[this] ??= (
+    idle: [
+      baseAccent.withValues(alpha: 0.40),
+      baseSecondary.withValues(alpha: 0.50),
+    ],
+    hover: [
+      baseAccent.withValues(alpha: 0.80),
+      baseSecondary.withValues(alpha: 0.90),
+    ],
+    selected: [
+      baseAccent.withValues(alpha: 1),
+      baseSecondary.withValues(alpha: 1),
+    ],
+  );
 
   /// Gradient colors for list card hover state — memoized, allocated once per theme.
-  List<Color> get listCardHoverGradient =>
-      _cachedGradients.listCardHoverGradient;
+  List<Color> get listCardHoverGradient => _cachedGradients.hover;
 
   /// Gradient colors for list card selected state — memoized, allocated once per theme.
-  List<Color> get listCardSelectedGradient =>
-      _cachedGradients.listCardSelectedGradient;
+  List<Color> get listCardSelectedGradient => _cachedGradients.selected;
 
   /// Gradient colors for list card default state — memoized, allocated once per theme.
-  List<Color> get listCardDefaultGradient =>
-      _cachedGradients.listCardDefaultGradient;
-
-  /// Default tag chip background color for the theme (no tag-color override).
-  /// Pre-computed once per theme via HSL saturation check, same logic as
-  /// GameCard._buildTagChip's else-branch.
-  Color get tagChipDefaultColor => _cachedGradients.tagChipDefaultColor;
+  List<Color> get listCardDefaultGradient => _cachedGradients.idle;
 
   /// Status colors
   Color get success => const Color(0xFF28A745);
   Color get warning => const Color(0xFFFFC107);
-  Color get error => const Color(0xFFDC3545);
+  Color get error => secondary;
   Color get info => const Color(0xFF17A2B8);
 
-  /// Used overlay color
-  Color get usedOverlay => Colors.black.withValues(alpha: 0.6);
+  /// Used overlays become softer as the live theme background gets lighter.
+  Color get usedOverlay => Colors.black.withValues(
+    alpha: 0.20 + 0.46 * (1 - baseBackground.computeLuminance()),
+  );
+
+  /// Cover-only grid cards need a stronger tint on light backgrounds.
+  Color get gridUsedOverlay => Colors.black.withValues(
+    alpha: 0.68 + 0.18 * (1 - baseBackground.computeLuminance()),
+  );
+  Color get slimUsedOverlay => Colors.black.withValues(
+    alpha: 0.05 + 0.13 * (1 - baseBackground.computeLuminance()),
+  );
 
   /// Deadline badge colors
-  Color get deadlineUrgent => const Color(0xFFFF4444);
-  Color get deadlineSoon => const Color(0xFFFFAA00);
-  Color get deadlineNormal => const Color(0xFF44AA44);
+  Color get deadlineUrgent => secondary;
+  Color get deadlineSoon => Color.lerp(accent, secondary, 0.5)!;
+  Color get deadlineNormal => accent;
 
   // ===========================================================================
   // CONVERT TO FLUTTER ThemeData
@@ -391,21 +388,38 @@ class AppThemeData {
 
   /// Generate Flutter ThemeData from this app theme
   ThemeData toThemeData() {
-    final inputBorder = resolveInputBorder(showTopBorder: false);
+    final inputBorder = resolveInputBorder();
+    final touch =
+        defaultTargetPlatform == TargetPlatform.android ||
+        defaultTargetPlatform == TargetPlatform.iOS;
+    final density = touch ? VisualDensity.standard : VisualDensity.compact;
+    final targetSize = touch
+        ? MaterialTapTargetSize.padded
+        : MaterialTapTargetSize.shrinkWrap;
+    final controlHeight = touch ? 48.0 : kElementHeight;
+    final rounded = RoundedRectangleBorder(
+      borderRadius: BorderRadius.circular(cornerRadius),
+    );
+    bool active(Set<WidgetState> states) =>
+        states.contains(WidgetState.dragged) ||
+        states.contains(WidgetState.hovered);
 
     return ThemeData(
       useMaterial3: true,
+      extensions: <ThemeExtension<dynamic>>[this],
+      visualDensity: density,
+      materialTapTargetSize: targetSize,
       brightness: isDark ? Brightness.dark : Brightness.light,
 
       // Colors
       colorScheme: ColorScheme(
         brightness: isDark ? Brightness.dark : Brightness.light,
         primary: baseSecondary,
-        onPrimary: primaryButtonText,
+        onPrimary: onSecondaryText,
         secondary: baseAccent,
         onSecondary: contrastColor(baseAccent),
         error: error,
-        onError: Colors.white,
+        onError: onSecondaryText,
         surface: surface,
         onSurface: textPrimary,
       ),
@@ -415,6 +429,13 @@ class AppThemeData {
       cardColor: cardBackground,
       dividerColor: divider,
       highlightColor: popupMenuItemSelected,
+
+      // Text fields' caret and its drag handles in the accent, not the
+      // scheme's primary (the secondary colour).
+      textSelectionTheme: TextSelectionThemeData(
+        cursorColor: accent,
+        selectionHandleColor: accent,
+      ),
 
       // AppBar
       appBarTheme: AppBarTheme(
@@ -428,77 +449,66 @@ class AppThemeData {
       cardTheme: CardThemeData(
         color: cardBackground,
         elevation: 0,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(cornerRadius),
-          side: BorderSide(color: border),
-        ),
+        shape: rounded,
       ),
 
-      // Buttons
+      // Buttons. Their Material would ease a new corner radius in over
+      // 200 ms while their fill, lighting and outline take it at once, so
+      // they follow the theme instantly, as everything else does.
       elevatedButtonTheme: ElevatedButtonThemeData(
-        style: ElevatedButton.styleFrom(
-          backgroundColor: primaryButton,
-          foregroundColor:
-              primaryButtonText, // add shadow for the text to improve contrast
-          disabledBackgroundColor: primaryButtonDisabled,
-          disabledForegroundColor: primaryButtonDisabledText,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(cornerRadius),
+        style: withButtonDepth(
+          ElevatedButton.styleFrom(
+            backgroundColor: primaryButton,
+            foregroundColor: primaryButtonText, // add shadow for the text to improve contrast
+            disabledBackgroundColor: primaryButtonDisabled,
+            disabledForegroundColor: primaryButtonDisabledText,
+            shape: rounded,
+            elevation: 0,
+            animationDuration: Duration.zero,
+            padding: const EdgeInsets.symmetric(
+              horizontal: kButtonPaddingHorizontal,
+            ),
+            minimumSize: Size(0, controlHeight),
+            visualDensity: density,
+            tapTargetSize: targetSize,
           ),
-          elevation: 0,
-          padding: EdgeInsets.symmetric(
-            horizontal: kButtonPaddingHorizontal,
-            vertical: 0,
-          ),
-          fixedSize: const Size.fromHeight(kElementHeight),
-          visualDensity: VisualDensity.compact,
-          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          outlined: false,
         ),
       ),
 
       outlinedButtonTheme: OutlinedButtonThemeData(
-        style: OutlinedButton.styleFrom(
-          foregroundColor: textPrimary,
-          side: BorderSide(color: border),
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(cornerRadius),
+        style: withButtonDepth(
+          OutlinedButton.styleFrom(
+            foregroundColor: textPrimary,
+            side: BorderSide(color: border),
+            shape: rounded,
+            animationDuration: Duration.zero,
+            padding: const EdgeInsets.symmetric(
+              horizontal: kButtonPaddingHorizontal,
+            ),
+            minimumSize: Size(0, controlHeight),
+            visualDensity: density,
+            tapTargetSize: targetSize,
           ),
-          padding: EdgeInsets.symmetric(
-            horizontal: kButtonPaddingHorizontal,
-            vertical: 0,
-          ),
-          fixedSize: const Size.fromHeight(kElementHeight),
-          visualDensity: VisualDensity.compact,
-          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          outlined: true,
         ),
       ),
 
       textButtonTheme: TextButtonThemeData(
         style: TextButton.styleFrom(
           foregroundColor: accent,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(cornerRadius),
+          shape: rounded,
+          animationDuration: Duration.zero,
+          padding: const EdgeInsets.symmetric(
+            horizontal: kTextButtonPaddingHorizontal,
           ),
-          padding: EdgeInsets.symmetric(
-            horizontal: kButtonPaddingHorizontal,
-            vertical: 0,
-          ),
-          fixedSize: const Size.fromHeight(kElementHeight),
-          visualDensity: VisualDensity.compact,
-          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          minimumSize: Size(0, controlHeight),
+          visualDensity: density,
+          tapTargetSize: targetSize,
         ),
       ),
 
-      iconButtonTheme: IconButtonThemeData(
-        style: IconButton.styleFrom(
-          iconSize: 26,
-          padding: const EdgeInsets.all(8),
-          minimumSize: const Size(kElementHeight, kElementHeight),
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(cornerRadius),
-          ),
-        ),
-      ),
+      iconButtonTheme: IconButtonThemeData(style: compactIconButtonStyle),
 
       // Input fields
       inputDecorationTheme: InputDecorationTheme(
@@ -507,21 +517,32 @@ class AppThemeData {
         filled: true,
         fillColor: inputBackground,
         border: inputBorder,
+        floatingLabelStyle: WidgetStateTextStyle.resolveWith(
+          (states) => TextStyle(
+            color: states.contains(WidgetState.error)
+                ? error
+                : states.contains(WidgetState.focused)
+                ? inputFocusedBorder
+                : textSecondary,
+          ),
+        ),
         suffixIconConstraints: const BoxConstraints(
           minWidth: 42,
           minHeight: kElementHeight,
         ),
-        contentPadding: EdgeInsets.symmetric(
-          horizontal: inputPaddingHorizontal,
-          vertical: inputPaddingVertical,
+        contentPadding: const EdgeInsets.symmetric(
+          horizontal: 12,
+          vertical: 10,
         ),
       ),
 
       // Dialogs
       dialogTheme: DialogThemeData(
         backgroundColor: surface,
+        // Darker than Flutter's default (54%), so a dialog stands out.
+        barrierColor: Colors.black.withValues(alpha: 0.8),
         shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(cornerRadius * 2),
+          borderRadius: BorderRadius.circular(panelRadius),
         ),
       ),
 
@@ -538,20 +559,12 @@ class AppThemeData {
 
       // Scrollbar
       scrollbarTheme: ScrollbarThemeData(
-        thumbColor: WidgetStateProperty.resolveWith((states) {
-          if (states.contains(WidgetState.dragged) ||
-              states.contains(WidgetState.hovered)) {
-            return scrollbarHover;
-          }
-          return scrollbar;
-        }),
-        trackColor: WidgetStateProperty.resolveWith((states) {
-          if (states.contains(WidgetState.dragged) ||
-              states.contains(WidgetState.hovered)) {
-            return scrollbarTrackHover;
-          }
-          return scrollbarTrack;
-        }),
+        thumbColor: WidgetStateProperty.resolveWith(
+          (states) => active(states) ? scrollbarHover : scrollbar,
+        ),
+        trackColor: WidgetStateProperty.resolveWith(
+          (states) => active(states) ? scrollbarTrackHover : scrollbarTrack,
+        ),
         trackBorderColor: WidgetStateProperty.all(Colors.transparent),
         radius: Radius.circular(cornerRadius),
         thickness: WidgetStateProperty.all(10),
@@ -561,11 +574,7 @@ class AppThemeData {
         thumbVisibility: WidgetStateProperty.resolveWith(
           (states) => states.contains(WidgetState.dragged),
         ),
-        trackVisibility: WidgetStateProperty.resolveWith(
-          (states) =>
-              states.contains(WidgetState.dragged) ||
-              states.contains(WidgetState.hovered),
-        ),
+        trackVisibility: WidgetStateProperty.resolveWith(active),
       ),
 
       progressIndicatorTheme: ProgressIndicatorThemeData(
@@ -574,62 +583,16 @@ class AppThemeData {
         linearTrackColor: surface,
       ),
 
-      // Chips
-      chipTheme: ChipThemeData(
-        backgroundColor: tagBackground,
-        labelStyle: TextStyle(color: textPrimary),
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(cornerRadius),
-        ),
-      ),
-
-      // Dropdown
-      dropdownMenuTheme: DropdownMenuThemeData(
-        inputDecorationTheme: InputDecorationTheme(
-          constraints: const BoxConstraints(maxHeight: kElementHeight),
-          //isDense: false,
-          filled: true,
-          fillColor: inputBackground,
-          border: inputBorder,
-          contentPadding: EdgeInsets.symmetric(
-            horizontal: inputPaddingHorizontal,
-            vertical: inputPaddingVertical,
-          ),
-        ),
-      ),
-
-      popupMenuTheme: PopupMenuThemeData(
-        color: surface,
-        elevation: 12,
-        menuPadding: EdgeInsets.zero,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(cornerRadius),
-          side: BorderSide(color: border),
-        ),
-      ),
-
       switchTheme: SwitchThemeData(
         materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
         splashRadius: 14,
       ),
 
-      sliderTheme: SliderThemeData(
-        activeTrackColor: accent,
-        inactiveTrackColor: border.withValues(alpha: 0.35),
-        thumbColor: accent,
-        overlayColor: accent.withValues(alpha: 0.18),
-        activeTickMarkColor: Colors.transparent,
-        inactiveTickMarkColor: Colors.transparent,
-        valueIndicatorColor: accent,
-        valueIndicatorTextStyle: TextStyle(
-          color: contrastColor(baseAccent),
-          fontWeight: FontWeight.w600,
-        ),
-        trackHeight: kSliderTrackHeight,
-        thumbShape: RoundSliderThumbShape(
-          enabledThumbRadius: kSliderIndicatorInnerDiameter / 2,
-          disabledThumbRadius: kSliderIndicatorInnerDiameter / 2,
-        ),
+      sliderTheme: buildAppSliderTheme(
+        accent: accent,
+        disabledColor: textSecondary,
+        indicatorTextColor: contrastColor(baseAccent),
+        cornerRadius: cornerRadius,
       ),
 
       // Text
@@ -653,74 +616,123 @@ class AppThemeData {
     );
   }
 
-  WidgetStateInputBorder resolveInputBorder({bool showTopBorder = false}) {
-    return WidgetStateInputBorder.resolveWith(
-      (states) => buildInputBorder(states, showTopBorder: showTopBorder),
-    );
-  }
+  /// The border of single-line fields: a faint outline, with an accent
+  /// underline that wraps up the corners on hover and focus. A field with a
+  /// label passes [labelInside], so its label floats inside the box instead
+  /// of across the top edge.
+  WidgetStateInputBorder resolveInputBorder({bool labelInside = false}) =>
+      WidgetStateInputBorder.resolveWith(
+        (states) => buildInputBorder(states, labelInside: labelInside),
+      );
 
   InputBorder buildInputBorder(
     Set<WidgetState> states, {
-    bool showTopBorder = false,
+    bool labelInside = false,
   }) {
-    final isFocused = states.contains(WidgetState.focused);
-    final isHovered = states.contains(WidgetState.hovered);
-
+    final (
+      color,
+      width,
+      glowColor,
+      glowExtent,
+      wrapExtent,
+    ) = states.contains(WidgetState.focused)
+        ? (inputFocusedBorder, 2.5, inputFocusGlow, 18.0, inputBorderWrapFocus)
+        : states.contains(WidgetState.hovered)
+        ? (inputHoverBorder, 1.5, inputHoverGlow, 12.0, inputBorderWrapHover)
+        // At rest only the outline shows; the underline fades in from a
+        // clear accent rather than from black.
+        : (
+            inputHoverBorder.withValues(alpha: 0),
+            1.0,
+            Colors.transparent,
+            0.0,
+            inputBorderWrapDefault,
+          );
     return BottomGlowInputBorder(
       borderRadius: BorderRadius.circular(cornerRadius),
-      borderSide: BorderSide(
-        color: isFocused
-            ? inputFocusedBorder
-            : isHovered
-            ? inputHoverBorder
-            : border,
-        width: isFocused
-            ? 2.5
-            : isHovered
-            ? 1.5
-            : 1.0,
-      ),
-      glowColor: isFocused
-          ? inputFocusGlow
-          : isHovered
-          ? inputHoverGlow
-          : Colors.transparent,
-      glowExtent: isFocused
-          ? 18.0
-          : isHovered
-          ? 12.0
-          : 0.0,
-      wrapExtent: isFocused
-          ? inputBorderWrapFocus
-          : isHovered
-          ? inputBorderWrapHover
-          : inputBorderWrapDefault,
-      showTopBorder: showTopBorder,
+      borderSide: BorderSide(color: color, width: width),
+      glowColor: glowColor,
+      glowExtent: glowExtent,
+      wrapExtent: wrapExtent,
+      frameColor: border,
+      labelInside: labelInside,
     );
   }
+
+  /// The border of multiline boxes such as the paste box and Notes: a whole
+  /// outline that lights up on hover, and turns thicker with a stronger
+  /// inward glow on focus. Its corners take [radius], or the theme's.
+  WidgetStateInputBorder resolveFramedInputBorder({double? radius}) =>
+      WidgetStateInputBorder.resolveWith((states) {
+        final (color, width, glowColor) = states.contains(WidgetState.focused)
+            ? (inputFocusedBorder, 2.5, inputFocusGlow)
+            : states.contains(WidgetState.hovered)
+            ? (inputHoverBorder, 1.5, inputHoverGlow)
+            : (border, 1.0, Colors.transparent);
+        return FramedInputBorder(
+          borderRadius: BorderRadius.circular(radius ?? cornerRadius),
+          borderSide: BorderSide(color: color, width: width),
+          glowColor: glowColor,
+        );
+      });
 }
 
-class BottomGlowInputBorder extends OutlineInputBorder {
-  const BottomGlowInputBorder({
-    super.borderSide = const BorderSide(),
-    super.borderRadius = const BorderRadius.all(Radius.circular(4.0)),
-    super.gapPadding = 4.0,
-    required this.glowColor,
-    this.glowExtent = 0.0,
-    this.wrapExtent = 0.0,
-    this.showTopBorder = false,
-  });
+/// The app theme in effect at this point of the tree.
+extension AppThemeContext on BuildContext {
+  AppThemeData get appTheme =>
+      Theme.of(this).extension<AppThemeData>() ?? kDarkTheme;
 
-  final Color glowColor;
-  final double glowExtent;
-  final double wrapExtent;
-  final bool showTopBorder;
+  /// [duration], or none while animations are turned off.
+  Duration motion(Duration duration) =>
+      MediaQuery.disableAnimationsOf(this) ? Duration.zero : duration;
+}
+
+/// An outline drawn as an underline that wraps up the corners by
+/// [wrapExtent], with a glow rising from it, over a 1 px [frameColor]
+/// outline of the whole box.
+class const BottomGlowInputBorder({
+  super.borderSide = const BorderSide(),
+  super.borderRadius = const BorderRadius.all(Radius.circular(4.0)),
+  super.gapPadding = 4.0,
+  required final Color glowColor,
+  final double glowExtent = 0.0,
+  final double wrapExtent = 0.0,
+  final Color frameColor = Colors.transparent,
+
+  /// Floats a field's label inside the box, below its top edge, as on an
+  /// underlined field, instead of centred on the top edge.
+  final bool labelInside = false,
+}) extends OutlineInputBorder {
+  @override
+  bool get isOutline => !labelInside;
 
   @override
-  EdgeInsetsGeometry get dimensions => EdgeInsets.only(
-    top: showTopBorder ? borderSide.width : 0.0,
-    bottom: borderSide.width,
+  bool operator ==(Object other) =>
+      other is BottomGlowInputBorder &&
+      other.borderSide == borderSide &&
+      other.borderRadius == borderRadius &&
+      other.gapPadding == gapPadding &&
+      other.glowColor == glowColor &&
+      other.glowExtent == glowExtent &&
+      other.wrapExtent == wrapExtent &&
+      other.frameColor == frameColor &&
+      other.labelInside == labelInside;
+
+  @override
+  int get hashCode => Object.hash(
+    borderSide,
+    borderRadius,
+    gapPadding,
+    glowColor,
+    glowExtent,
+    wrapExtent,
+    frameColor,
+    labelInside,
   );
+
+  @override
+  EdgeInsetsGeometry get dimensions =>
+      EdgeInsets.only(bottom: borderSide.width);
 
   @override
   BottomGlowInputBorder copyWith({
@@ -730,85 +742,67 @@ class BottomGlowInputBorder extends OutlineInputBorder {
     Color? glowColor,
     double? glowExtent,
     double? wrapExtent,
-    bool? showTopBorder,
-  }) {
-    return BottomGlowInputBorder(
-      borderSide: borderSide ?? this.borderSide,
-      borderRadius: borderRadius ?? this.borderRadius,
-      gapPadding: gapPadding ?? this.gapPadding,
-      glowColor: glowColor ?? this.glowColor,
-      glowExtent: glowExtent ?? this.glowExtent,
-      wrapExtent: wrapExtent ?? this.wrapExtent,
-      showTopBorder: showTopBorder ?? this.showTopBorder,
-    );
-  }
+    Color? frameColor,
+    bool? labelInside,
+  }) => BottomGlowInputBorder(
+    borderSide: borderSide ?? this.borderSide,
+    borderRadius: borderRadius ?? this.borderRadius,
+    gapPadding: gapPadding ?? this.gapPadding,
+    glowColor: glowColor ?? this.glowColor,
+    glowExtent: glowExtent ?? this.glowExtent,
+    wrapExtent: wrapExtent ?? this.wrapExtent,
+    frameColor: frameColor ?? this.frameColor,
+    labelInside: labelInside ?? this.labelInside,
+  );
 
   @override
-  BottomGlowInputBorder scale(double t) {
-    return BottomGlowInputBorder(
-      borderSide: borderSide.scale(t),
-      borderRadius: borderRadius * t,
-      gapPadding: gapPadding * t,
-      glowColor: glowColor.withValues(alpha: glowColor.a * t),
-      glowExtent: glowExtent * t,
-      wrapExtent: wrapExtent * t,
-      showTopBorder: showTopBorder,
-    );
-  }
+  BottomGlowInputBorder scale(double t) => BottomGlowInputBorder(
+    borderSide: borderSide.scale(t),
+    borderRadius: borderRadius * t,
+    gapPadding: gapPadding * t,
+    glowColor: glowColor.withValues(alpha: glowColor.a * t),
+    glowExtent: glowExtent * t,
+    wrapExtent: wrapExtent * t,
+    frameColor: frameColor.withValues(alpha: frameColor.a * t),
+    labelInside: labelInside,
+  );
+
+  /// A plain outline border as a glow border with no glow, so both lerp
+  /// directions share one interpolation.
+  static BottomGlowInputBorder _asGlowBorder(OutlineInputBorder border) =>
+      border is BottomGlowInputBorder
+      ? border
+      : BottomGlowInputBorder(
+          borderSide: border.borderSide,
+          borderRadius: border.borderRadius,
+          gapPadding: border.gapPadding,
+          glowColor: Colors.transparent,
+        );
+
+  static BottomGlowInputBorder _lerp(
+    BottomGlowInputBorder a,
+    BottomGlowInputBorder b,
+    double t,
+  ) => BottomGlowInputBorder(
+    borderSide: BorderSide.lerp(a.borderSide, b.borderSide, t),
+    borderRadius: BorderRadius.lerp(a.borderRadius, b.borderRadius, t)!,
+    gapPadding: lerpDouble(a.gapPadding, b.gapPadding, t)!,
+    glowColor: Color.lerp(a.glowColor, b.glowColor, t)!,
+    glowExtent: lerpDouble(a.glowExtent, b.glowExtent, t)!,
+    wrapExtent: lerpDouble(a.wrapExtent, b.wrapExtent, t)!,
+    frameColor: Color.lerp(a.frameColor, b.frameColor, t)!,
+    labelInside: t < 0.5 ? a.labelInside : b.labelInside,
+  );
 
   @override
-  ShapeBorder? lerpFrom(ShapeBorder? a, double t) {
-    if (a is BottomGlowInputBorder) {
-      return BottomGlowInputBorder(
-        borderSide: BorderSide.lerp(a.borderSide, borderSide, t),
-        borderRadius: BorderRadius.lerp(a.borderRadius, borderRadius, t)!,
-        gapPadding: lerpDouble(a.gapPadding, gapPadding, t)!,
-        glowColor: Color.lerp(a.glowColor, glowColor, t)!,
-        glowExtent: lerpDouble(a.glowExtent, glowExtent, t)!,
-        wrapExtent: lerpDouble(a.wrapExtent, wrapExtent, t)!,
-        showTopBorder: t < 0.5 ? a.showTopBorder : showTopBorder,
-      );
-    }
-    if (a is OutlineInputBorder) {
-      return BottomGlowInputBorder(
-        borderSide: BorderSide.lerp(a.borderSide, borderSide, t),
-        borderRadius: BorderRadius.lerp(a.borderRadius, borderRadius, t)!,
-        gapPadding: lerpDouble(a.gapPadding, gapPadding, t)!,
-        glowColor: Color.lerp(Colors.transparent, glowColor, t)!,
-        glowExtent: lerpDouble(0.0, glowExtent, t)!,
-        wrapExtent: lerpDouble(0.0, wrapExtent, t)!,
-        showTopBorder: showTopBorder,
-      );
-    }
-    return super.lerpFrom(a, t);
-  }
+  ShapeBorder? lerpFrom(ShapeBorder? a, double t) => a is OutlineInputBorder
+      ? _lerp(_asGlowBorder(a), this, t)
+      : super.lerpFrom(a, t);
 
   @override
-  ShapeBorder? lerpTo(ShapeBorder? b, double t) {
-    if (b is BottomGlowInputBorder) {
-      return BottomGlowInputBorder(
-        borderSide: BorderSide.lerp(borderSide, b.borderSide, t),
-        borderRadius: BorderRadius.lerp(borderRadius, b.borderRadius, t)!,
-        gapPadding: lerpDouble(gapPadding, b.gapPadding, t)!,
-        glowColor: Color.lerp(glowColor, b.glowColor, t)!,
-        glowExtent: lerpDouble(glowExtent, b.glowExtent, t)!,
-        wrapExtent: lerpDouble(wrapExtent, b.wrapExtent, t)!,
-        showTopBorder: t < 0.5 ? showTopBorder : b.showTopBorder,
-      );
-    }
-    if (b is OutlineInputBorder) {
-      return BottomGlowInputBorder(
-        borderSide: BorderSide.lerp(borderSide, b.borderSide, t),
-        borderRadius: BorderRadius.lerp(borderRadius, b.borderRadius, t)!,
-        gapPadding: lerpDouble(gapPadding, b.gapPadding, t)!,
-        glowColor: Color.lerp(glowColor, Colors.transparent, t)!,
-        glowExtent: lerpDouble(glowExtent, 0.0, t)!,
-        wrapExtent: lerpDouble(wrapExtent, 0.0, t)!,
-        showTopBorder: showTopBorder,
-      );
-    }
-    return super.lerpTo(b, t);
-  }
+  ShapeBorder? lerpTo(ShapeBorder? b, double t) => b is OutlineInputBorder
+      ? _lerp(this, _asGlowBorder(b), t)
+      : super.lerpTo(b, t);
 
   @override
   void paint(
@@ -819,256 +813,229 @@ class BottomGlowInputBorder extends OutlineInputBorder {
     double gapPercentage = 0.0,
     TextDirection? textDirection,
   }) {
-    final resolvedRadius = borderRadius.resolve(textDirection);
-    final outerRRect = resolvedRadius.toRRect(rect);
-    final effectiveWrapExtent = math.max(wrapExtent, borderSide.width);
-
-    final borderPaint = borderSide.toPaint();
-    final strokeInset = borderSide.width / 2;
-    final strokeRRect = outerRRect.deflate(strokeInset);
-    final clipTop = rect.bottom - effectiveWrapExtent - borderSide.width;
-
-    canvas.save();
-    canvas.clipRect(
-      Rect.fromLTRB(
-        rect.left - borderSide.width,
-        clipTop,
-        rect.right + borderSide.width,
-        rect.bottom + borderSide.width,
-      ),
-    );
-    canvas.drawRRect(strokeRRect, borderPaint);
-    canvas.restore();
-
-    if (showTopBorder) {
-      final clipBottom = rect.top + effectiveWrapExtent + borderSide.width;
-      canvas.save();
-      canvas.clipRect(
-        Rect.fromLTRB(
-          rect.left - borderSide.width,
-          rect.top - borderSide.width,
-          rect.right + borderSide.width,
-          clipBottom,
-        ),
-      );
-      canvas.drawRRect(strokeRRect, borderPaint);
-      canvas.restore();
-    }
-
+    final outerRRect = borderRadius.resolve(textDirection).toRRect(rect);
     if (glowExtent > 0.0 && glowColor.a > 0.0) {
-      final clampedGlowExtent = math.min(glowExtent, rect.height);
       final glowRect = Rect.fromLTRB(
         rect.left,
-        rect.bottom - clampedGlowExtent,
+        rect.bottom - math.min(glowExtent, rect.height),
         rect.right,
         rect.bottom,
       );
-      final glowPaint = Paint()
-        ..shader = LinearGradient(
-          begin: Alignment.topCenter,
-          end: Alignment.bottomCenter,
-          colors: [
-            glowColor.withValues(alpha: 0.0),
-            glowColor.withValues(alpha: 0.15),
-            glowColor.withValues(alpha: 0.25),
-          ],
-          stops: const [0.0, 0.6, 1.0],
-        ).createShader(glowRect)
-        ..style = PaintingStyle.fill;
-
       canvas.save();
-      canvas.clipRRect(outerRRect);
-      canvas.drawRect(glowRect, glowPaint);
-
-      if (showTopBorder) {
-        final topGlowRect = Rect.fromLTRB(
-          rect.left,
-          rect.top,
-          rect.right,
-          rect.top + clampedGlowExtent,
-        );
-        final topGlowPaint = Paint()
+      canvas.clipRRect(outerRRect.deflate(borderSide.width));
+      canvas.drawRect(
+        glowRect,
+        Paint()
           ..shader = LinearGradient(
             begin: Alignment.topCenter,
             end: Alignment.bottomCenter,
             colors: [
-              glowColor.withValues(alpha: 0.25),
-              glowColor.withValues(alpha: 0.15),
-              glowColor.withValues(alpha: 0.0),
+              for (final alpha in const [0.0, 0.15, 0.25])
+                glowColor.withValues(alpha: alpha),
             ],
-            stops: const [0.0, 0.45, 1.0],
-          ).createShader(topGlowRect)
-          ..style = PaintingStyle.fill;
-        canvas.drawRect(topGlowRect, topGlowPaint);
-      }
-
+            stops: const [0.0, 0.6, 1.0],
+          ).createShader(glowRect),
+      );
       canvas.restore();
     }
+    if (frameColor.a > 0.0) {
+      canvas.drawRRect(
+        outerRRect.deflate(0.5),
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.0
+          ..color = frameColor,
+      );
+    }
+    final edge = math.max(wrapExtent, borderSide.width) + borderSide.width;
+    canvas.save();
+    canvas.clipRect(
+      Rect.fromLTRB(
+        rect.left - borderSide.width,
+        rect.bottom - edge,
+        rect.right + borderSide.width,
+        rect.bottom + borderSide.width,
+      ),
+    );
+    canvas.drawRRect(
+      outerRRect.deflate(borderSide.width / 2),
+      borderSide.toPaint(),
+    );
+    canvas.restore();
   }
 }
 
-/// Custom tab indicator with a slim top and wider, flared base.
-class FlaredTabIndicator extends Decoration {
-  const FlaredTabIndicator({
-    required this.color,
-    this.height = 5,
-    this.topWidthFactor = 0.4,
-    this.baseWidthFactor = 0.5,
-    this.bottomInset = 0,
-  });
+/// A box's whole outline, with [glowColor] glowing inward from every side.
+/// Between states the color, width and glow blend; nothing grows.
+class const FramedInputBorder({
+  super.borderSide = const BorderSide(),
+  super.borderRadius = const BorderRadius.all(Radius.circular(4.0)),
+  required final Color glowColor,
+}) extends OutlineInputBorder {
+  static const _glowDepth = 18.0;
 
-  final Color color;
-  final double height;
-  final double topWidthFactor;
-  final double baseWidthFactor;
-  final double bottomInset;
+  /// The outline leaves no gap for a label, so a label floats inside the
+  /// box, as with [BottomGlowInputBorder.labelInside].
+  @override
+  bool get isOutline => false;
 
   @override
-  BoxPainter createBoxPainter([VoidCallback? onChanged]) {
-    return _FlaredTabIndicatorPainter(this);
-  }
-}
-
-class _FlaredTabIndicatorPainter extends BoxPainter {
-  _FlaredTabIndicatorPainter(this.decoration);
-
-  final FlaredTabIndicator decoration;
+  bool operator ==(Object other) =>
+      other is FramedInputBorder &&
+      other.borderSide == borderSide &&
+      other.borderRadius == borderRadius &&
+      other.glowColor == glowColor;
 
   @override
-  void paint(Canvas canvas, Offset offset, ImageConfiguration configuration) {
-    final size = configuration.size;
-    if (size == null || size.isEmpty) return;
+  int get hashCode => Object.hash(borderSide, borderRadius, glowColor);
 
-    final rect = offset & size;
-    final maxShapeWidth = (rect.width - 10).clamp(36.0, 112.0);
-    final baseWidth = maxShapeWidth * decoration.baseWidthFactor;
-    final topWidth = maxShapeWidth * decoration.topWidthFactor;
-    final flareDx = (baseWidth - topWidth) / 2;
+  @override
+  FramedInputBorder copyWith({
+    BorderSide? borderSide,
+    BorderRadius? borderRadius,
+    double? gapPadding,
+  }) => FramedInputBorder(
+    borderSide: borderSide ?? this.borderSide,
+    borderRadius: borderRadius ?? this.borderRadius,
+    glowColor: glowColor,
+  );
 
-    final bottom = rect.bottom - decoration.bottomInset;
-    final top = bottom - decoration.height;
-    final centerX = rect.center.dx;
+  @override
+  FramedInputBorder scale(double t) => FramedInputBorder(
+    borderSide: borderSide.scale(t),
+    borderRadius: borderRadius * t,
+    glowColor: glowColor.withValues(alpha: glowColor.a * t),
+  );
 
-    final topLeft = Offset(centerX - topWidth / 2, top);
-    final topRight = Offset(centerX + topWidth / 2, top);
-    final bottomRight = Offset(centerX + baseWidth / 2, bottom - 1);
-    final bottomLeft = Offset(centerX - baseWidth / 2, bottom - 1);
+  static FramedInputBorder _lerp(
+    FramedInputBorder a,
+    FramedInputBorder b,
+    double t,
+  ) => FramedInputBorder(
+    borderSide: BorderSide.lerp(a.borderSide, b.borderSide, t),
+    borderRadius: BorderRadius.lerp(a.borderRadius, b.borderRadius, t)!,
+    glowColor: Color.lerp(a.glowColor, b.glowColor, t)!,
+  );
 
-    final path = Path()
-      ..moveTo(topLeft.dx, topLeft.dy)
-      ..lineTo(topRight.dx, topRight.dy)
-      ..quadraticBezierTo(
-        topRight.dx + flareDx * 0.9,
-        top + decoration.height * 0.52,
-        bottomRight.dx,
-        bottomRight.dy,
-      )
-      ..lineTo(bottomLeft.dx, bottomLeft.dy)
-      ..quadraticBezierTo(
-        topLeft.dx - flareDx * 0.9,
-        top + decoration.height * 0.52,
-        topLeft.dx,
-        topLeft.dy,
-      )
-      ..close();
+  @override
+  ShapeBorder? lerpFrom(ShapeBorder? a, double t) =>
+      a is FramedInputBorder ? _lerp(a, this, t) : super.lerpFrom(a, t);
 
-    final fillPaint = Paint()
-      ..color = decoration.color
-      ..style = PaintingStyle.fill
-      ..isAntiAlias = true;
-    canvas.drawPath(path, fillPaint);
+  @override
+  ShapeBorder? lerpTo(ShapeBorder? b, double t) =>
+      b is FramedInputBorder ? _lerp(this, b, t) : super.lerpTo(b, t);
 
-    final rimPaint = Paint()
-      ..color = Colors.white.withValues(alpha: 0.22)
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1
-      ..isAntiAlias = true;
-    canvas.drawLine(topLeft, topRight, rimPaint);
+  @override
+  void paint(
+    Canvas canvas,
+    Rect rect, {
+    double? gapStart,
+    double gapExtent = 0.0,
+    double gapPercentage = 0.0,
+    TextDirection? textDirection,
+  }) {
+    final outerRRect = borderRadius.resolve(textDirection).toRRect(rect);
+    // The inward glow: rounded contours fading in from every side.
+    if (glowColor.a > 0) {
+      final inner = outerRRect.deflate(borderSide.width);
+      final depth = math.min(
+        _glowDepth,
+        math.min(inner.width, inner.height) / 2,
+      );
+      final paint = Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.0;
+      for (var inset = 0.5; inset < depth; inset += 1) {
+        Radius contour(Radius r) => Radius.elliptical(
+          math.max(r.x - inset * 0.35, r.x * 0.5),
+          math.max(r.y - inset * 0.35, r.y * 0.5),
+        );
+        paint.color = glowColor.withValues(
+          alpha: glowColor.a * 0.75 * math.pow(1 - inset / depth, 2),
+        );
+        canvas.drawRRect(
+          RRect.fromRectAndCorners(
+            inner.outerRect.deflate(inset),
+            topLeft: contour(inner.tlRadius),
+            topRight: contour(inner.trRadius),
+            bottomLeft: contour(inner.blRadius),
+            bottomRight: contour(inner.brRadius),
+          ),
+          paint,
+        );
+      }
+    }
+    canvas.drawRRect(
+      outerRRect.deflate(borderSide.width / 2),
+      borderSide.toPaint(),
+    );
   }
 }
 
-enum AppNavigationButtonVariant { navigation, settingsSection }
-
-class AppNavigationButton extends StatefulWidget {
-  const AppNavigationButton({
-    super.key,
-    required this.theme,
-    required this.isSelected,
-    required this.isEnabled,
-    required this.isHorizontal,
-    required this.onTap,
-    this.iconData,
-    this.labelText,
-    this.iconBuilder,
-    this.tooltipMessage,
-    this.padding,
-    this.alignment = Alignment.center,
-    this.borderRadiusMultiplier = 1.25,
-    this.selectedBackgroundColor,
-    this.hoverBackgroundColor,
-    this.disabledBackgroundColor,
-    this.minWidth = 40,
-    this.minHeight = 26,
-    this.horizontalSpacing = 6,
-    this.verticalSpacing = 0,
-    this.horizontalMainAxisSize = MainAxisSize.min,
-    this.horizontalMainAxisAlignment = MainAxisAlignment.center,
-    this.duration = const Duration(milliseconds: 1000),
-    this.variant = AppNavigationButtonVariant.navigation,
-    this.iconSize = kIconSize,
-    this.labelVisible = true,
-    this.reserveLabelSpace = true,
-    this.labelFadeDuration = Duration.zero,
-    this.labelFadeCurve = Curves.easeOut,
-  });
-
-  final AppThemeData theme;
-  final bool isSelected;
-  final bool isEnabled;
-  final bool isHorizontal;
-  final VoidCallback? onTap;
-  final IconData? iconData;
-  final String? labelText;
+class const AppNavigationButton({
+  super.key,
+  required final bool isSelected,
+  required final bool isEnabled,
+  required final bool isHorizontal,
+  required final VoidCallback? onTap,
+  final IconData? iconData,
+  final String? labelText,
   final Widget Function(BuildContext context, Color color, double size)?
-  iconBuilder;
-  final String? tooltipMessage;
-  final EdgeInsetsGeometry? padding;
-  final AlignmentGeometry alignment;
-  final double borderRadiusMultiplier;
-  final Color? selectedBackgroundColor;
-  final Color? hoverBackgroundColor;
-  final Color? disabledBackgroundColor;
-  final double minWidth;
-  final double minHeight;
-  final double horizontalSpacing;
-  final double verticalSpacing;
-  final MainAxisSize horizontalMainAxisSize;
-  final MainAxisAlignment horizontalMainAxisAlignment;
-  final Duration duration;
-  final AppNavigationButtonVariant variant;
-  final double iconSize;
-  final bool labelVisible;
-  final bool reserveLabelSpace;
-  final Duration labelFadeDuration;
-  final Curve labelFadeCurve;
+  iconBuilder,
+  final String? tooltipMessage,
+  final EdgeInsetsGeometry? padding,
+  final Color? selectedBackgroundColor,
+  final double minWidth = 40,
+  final double iconSize = kIconSize,
+  final bool labelVisible = true,
+  final Duration labelFadeDuration = Duration.zero,
+  final Curve labelFadeCurve = Curves.easeOut,
 
+  /// Shrinks the icon away as the label grows in, for text-only buttons that
+  /// still show an icon while collapsed.
+  final bool hideIconWithLabel = false,
+  final bool hasNotification = false,
+
+  /// Sits after a horizontal button's label without growing on hover, such
+  /// as a menu chevron.
+  final Widget? trailing,
+}) extends StatefulWidget {
   @override
   State<AppNavigationButton> createState() => _AppNavigationButtonState();
+}
+
+/// Rounds the buttons [gap] inside a container with corner radius [outer] to
+/// curve with it: nested corners only look parallel when they share a centre.
+class ConcentricRadius extends InheritedWidget {
+  ConcentricRadius({
+    super.key,
+    required double outer,
+    required double gap,
+    required super.child,
+  }) : radius = math.max(0, outer - gap);
+
+  final double radius;
+
+  static double? maybeOf(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<ConcentricRadius>()?.radius;
+
+  @override
+  bool updateShouldNotify(ConcentricRadius oldWidget) =>
+      oldWidget.radius != radius;
 }
 
 class _AppNavigationButtonState extends State<AppNavigationButton>
     with TickerProviderStateMixin {
   static const double _hoverIconBoost = 0.2;
-
+  // Keeps the button's state (ink, hover) when a tooltip is added or removed.
+  final _buttonKey = GlobalKey();
   late final AnimationController _hoverController = AnimationController(
     vsync: this,
     duration: const Duration(milliseconds: 100),
-    reverseDuration: const Duration(milliseconds: 100),
   );
   late final AnimationController _selectionController = AnimationController(
     vsync: this,
     duration: const Duration(milliseconds: 100),
-    reverseDuration: const Duration(milliseconds: 100),
     value: widget.isSelected ? 1.0 : 0.0,
   );
   late final AnimationController _labelVisibilityController =
@@ -1082,15 +1049,11 @@ class _AppNavigationButtonState extends State<AppNavigationButton>
   void didUpdateWidget(covariant AppNavigationButton oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.isSelected != widget.isSelected) {
-      if (widget.isSelected) {
-        _selectionController.forward();
-      } else {
-        _selectionController.reverse();
-      }
+      widget.isSelected
+          ? _selectionController.forward()
+          : _selectionController.reverse();
     }
-    if (oldWidget.isEnabled && !widget.isEnabled) {
-      _hoverController.reverse();
-    }
+    if (oldWidget.isEnabled && !widget.isEnabled) _hoverController.reverse();
     if (oldWidget.labelFadeDuration != widget.labelFadeDuration) {
       _labelVisibilityController.duration = widget.labelFadeDuration;
     }
@@ -1114,38 +1077,14 @@ class _AppNavigationButtonState extends State<AppNavigationButton>
     super.dispose();
   }
 
-  Color _iconColor(double selectionT) {
-    if (!widget.isEnabled) {
-      return widget.theme.textSecondary.withValues(alpha: 0.5);
-    }
-    return Color.lerp(
-          widget.theme.textSecondary,
-          widget.theme.accent,
-          selectionT,
-        ) ??
-        widget.theme.textSecondary;
-  }
-
-  TextStyle _labelStyle(double selectionT) {
-    if (!widget.isEnabled) {
-      return TextStyle(
-        color: widget.theme.textSecondary.withValues(alpha: 0.5),
-        fontSize: 14,
-      );
-    }
-    return TextStyle.lerp(
-          TextStyle(color: widget.theme.textSecondary, fontSize: 14),
-          TextStyle(color: widget.theme.textPrimary, fontSize: 14),
-          selectionT,
-        ) ??
-        TextStyle(color: widget.theme.textSecondary, fontSize: 14);
-  }
+  /// Primary text blended toward [selected] by [selectionT], or muted
+  /// while disabled.
+  Color _foreground(Color selected, double selectionT) => widget.isEnabled
+      ? Color.lerp(context.appTheme.textPrimary, selected, selectionT)!
+      : context.appTheme.textSecondary.withValues(alpha: 0.5);
 
   double _labelVisibilityT() {
-    if (widget.labelText == null || !widget.reserveLabelSpace) {
-      return widget.labelVisible ? 1.0 : 0.0;
-    }
-    if (widget.labelFadeDuration == Duration.zero) {
+    if (widget.labelText == null || widget.labelFadeDuration == Duration.zero) {
       return widget.labelVisible ? 1.0 : 0.0;
     }
     return widget.labelFadeCurve
@@ -1153,53 +1092,16 @@ class _AppNavigationButtonState extends State<AppNavigationButton>
         .clamp(0.0, 1.0);
   }
 
-  Widget? _buildIcon({required Color iconColor, required double iconScale}) {
-    Widget? icon;
-    if (widget.iconBuilder != null) {
-      icon = widget.iconBuilder!(context, iconColor, widget.iconSize);
-    } else {
-      final iconData = widget.iconData;
-      if (iconData == null) {
-        return null;
-      }
-      icon = Icon(iconData, color: iconColor, size: widget.iconSize);
-    }
-    return Transform.scale(scale: iconScale, child: icon);
-  }
-
-  Widget? _buildLabel({required TextStyle labelStyle}) {
-    final labelText = widget.labelText;
-    if (labelText == null || !widget.reserveLabelSpace) {
-      return null;
-    }
-
-    final label = Text(
-      labelText,
-      maxLines: 1,
-      overflow: TextOverflow.ellipsis,
-      style: labelStyle,
-    );
-
-    if (widget.labelFadeDuration == Duration.zero) {
-      return widget.labelVisible ? label : null;
-    }
-
-    final clampedFactor = _labelVisibilityT();
-
-    return IgnorePointer(
-      ignoring: clampedFactor == 0,
-      child: ClipRect(
+  /// [child] grown in along the button's axis by [t], fading with it.
+  Widget _reveal(double t, Widget child, {AlignmentGeometry? alignment}) =>
+      ClipRect(
         child: Align(
-          alignment: widget.isHorizontal
-              ? Alignment.centerLeft
-              : Alignment.topCenter,
-          widthFactor: widget.isHorizontal ? clampedFactor : 1,
-          heightFactor: widget.isHorizontal ? 1 : clampedFactor,
-          child: Opacity(opacity: clampedFactor, child: label),
+          alignment: alignment ?? Alignment.center,
+          widthFactor: widget.isHorizontal ? t : 1,
+          heightFactor: widget.isHorizontal ? 1 : t,
+          child: Opacity(opacity: t, child: child),
         ),
-      ),
-    );
-  }
+      );
 
   Widget _buildContent({
     required Color iconColor,
@@ -1207,72 +1109,94 @@ class _AppNavigationButtonState extends State<AppNavigationButton>
     required double iconScale,
     required double labelVisibilityT,
   }) {
-    final icon = _buildIcon(iconColor: iconColor, iconScale: iconScale);
-    final label = _buildLabel(labelStyle: labelStyle);
-    final iconChildren = icon == null ? null : <Widget>[icon];
-    final horizontalLabel = label == null
+    final iconVisibilityT = widget.hideIconWithLabel
+        ? 1 - labelVisibilityT
+        : 1.0;
+    final iconData = widget.iconData;
+    final iconWidget =
+        widget.iconBuilder?.call(context, iconColor, widget.iconSize) ??
+        (iconData == null
+            ? null
+            : Icon(iconData, color: iconColor, size: widget.iconSize));
+    final scaled = iconWidget == null
+        ? null
+        : Transform.scale(scale: iconScale, child: iconWidget);
+    final icon = scaled == null || iconVisibilityT == 1
+        ? scaled
+        : _reveal(iconVisibilityT, scaled);
+
+    final labelText = widget.labelText;
+    final text = labelText == null
+        ? null
+        : Text(
+            labelText,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: labelStyle,
+          );
+    final label = text == null
+        ? null
+        : widget.labelFadeDuration == Duration.zero
+        ? (widget.labelVisible ? text : null)
+        : IgnorePointer(
+            ignoring: labelVisibilityT == 0,
+            child: _reveal(
+              labelVisibilityT,
+              text,
+              alignment: widget.isHorizontal
+                  ? Alignment.centerLeft
+                  : Alignment.topCenter,
+            ),
+          );
+
+    if (!widget.isHorizontal) {
+      return Column(mainAxisSize: MainAxisSize.min, children: [?icon, ?label]);
+    }
+    final spacedLabel = label == null
         ? null
         : Padding(
             padding: EdgeInsets.only(
-              left: icon == null
-                  ? 0
-                  : widget.horizontalSpacing * labelVisibilityT,
+              left: icon == null ? 0 : 6 * labelVisibilityT * iconVisibilityT,
             ),
             child: label,
           );
-    final horizontalLabelChildren = label == null
-        ? null
-        : widget.horizontalMainAxisSize == MainAxisSize.max
-        ? <Widget>[Flexible(fit: FlexFit.loose, child: horizontalLabel!)]
-        : <Widget>[horizontalLabel!];
-    final verticalLabelChildren = label == null
-        ? null
-        : <Widget>[
-            Padding(
-              padding: EdgeInsets.only(
-                top: icon == null
-                    ? 0
-                    : widget.verticalSpacing * labelVisibilityT,
-              ),
-              child: label,
-            ),
-          ];
-
-    if (widget.isHorizontal) {
-      return Row(
-        mainAxisSize: widget.horizontalMainAxisSize,
-        mainAxisAlignment: widget.horizontalMainAxisAlignment,
-        children: [...?iconChildren, ...?horizontalLabelChildren],
-      );
-    } else {
-      return Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.center,
-        children: [...?iconChildren, ...?verticalLabelChildren],
-      );
-    }
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [?icon, ?spacedLabel, ?widget.trailing],
+    );
   }
 
   @override
   Widget build(BuildContext context) {
+    final theme = context.appTheme;
     final borderRadius = BorderRadius.circular(
-      widget.theme.cornerRadius * widget.borderRadiusMultiplier,
+      ConcentricRadius.maybeOf(context) ?? theme.cornerRadius * 1.25,
     );
 
     final button = AnimatedBuilder(
+      key: _buttonKey,
       animation: Listenable.merge([
         _hoverController,
         _selectionController,
         _labelVisibilityController,
       ]),
       builder: (context, child) {
-        final selectionT = Curves.linear.transform(_selectionController.value);
-        final hoverT = Curves.linear.transform(_hoverController.value);
+        final selectionT = _selectionController.value;
+        final hoverT = _hoverController.value;
         final labelVisibilityT = _labelVisibilityT();
+        // Animated buttons start from a padding that already fills the
+        // minimum width, so collapsing never clamps and re-centers the icon.
+        final collapsedHorizontal = widget.labelFadeDuration == Duration.zero
+            ? 6.0
+            : math.max(6.0, (widget.minWidth - widget.iconSize) / 2);
         final effectivePadding =
             widget.padding ??
             EdgeInsetsGeometry.lerp(
-              const EdgeInsets.symmetric(horizontal: 6, vertical: 8),
+              EdgeInsets.symmetric(
+                horizontal: collapsedHorizontal,
+                vertical: 8,
+              ),
               EdgeInsets.symmetric(
                 horizontal: widget.labelText == null ? 6 : 12,
                 vertical: 6,
@@ -1280,50 +1204,55 @@ class _AppNavigationButtonState extends State<AppNavigationButton>
               labelVisibilityT,
             )!;
         final backgroundColor = !widget.isEnabled
-            ? (widget.disabledBackgroundColor ?? Colors.transparent)
+            ? Colors.transparent
             : Color.lerp(
-                    Color.lerp(
-                      Colors.transparent,
-                      widget.hoverBackgroundColor ?? widget.theme.navItemHover,
-                      hoverT,
-                    ),
-                    widget.selectedBackgroundColor ??
-                        widget.theme.navItemSelected,
+                    Color.lerp(Colors.transparent, theme.navItemHover, hoverT),
+                    widget.selectedBackgroundColor ?? theme.navItemSelected,
                     selectionT,
                   ) ??
                   Colors.transparent;
-        final iconColor = _iconColor(selectionT);
-        final labelStyle = _labelStyle(selectionT);
-        final iconScale = (1 + (math.max(selectionT, hoverT) * _hoverIconBoost))
-            .clamp(1.0, 1.20);
+        final iconColor = _foreground(theme.accent, selectionT);
+        final labelStyle = TextStyle(
+          fontSize: 14,
+          color: _foreground(theme.textPrimary, selectionT),
+        );
+        final iconScale = widget.isEnabled
+            ? 1 + math.max(selectionT, hoverT) * _hoverIconBoost
+            : 1.0;
 
         return MouseRegion(
           onEnter: (_) => _hoverController.forward(),
           onExit: (_) => _hoverController.reverse(),
           child: Material(
             color: backgroundColor,
-            animationDuration: widget.duration,
+            // Hover and selection are animated above. Apply theme geometry
+            // directly so radius edits don't trail behind the other controls.
+            animationDuration: Duration.zero,
             borderRadius: borderRadius,
-            child: InkWell(
-              onTap: widget.isEnabled ? widget.onTap : null,
+            child: ButtonNotificationPulse(
+              enabled: widget.hasNotification && widget.isEnabled,
+              color: theme.secondary,
               borderRadius: borderRadius,
-              splashColor: widget.theme.navItemHover,
-              highlightColor: widget.theme.navItemSelected,
-              hoverColor: widget.theme.navItemHover,
-              child: ConstrainedBox(
-                constraints: BoxConstraints(
-                  minWidth: widget.minWidth,
-                  minHeight: widget.minHeight,
-                ),
-                child: Padding(
-                  padding: effectivePadding,
-                  child: Align(
-                    alignment: widget.alignment,
-                    child: _buildContent(
-                      iconColor: iconColor,
-                      labelStyle: labelStyle,
-                      iconScale: iconScale,
-                      labelVisibilityT: labelVisibilityT,
+              child: InkWell(
+                onTap: widget.isEnabled ? widget.onTap : null,
+                borderRadius: borderRadius,
+                splashColor: theme.navItemHover,
+                highlightColor: theme.navItemSelected,
+                hoverColor: theme.navItemHover,
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(
+                    minWidth: widget.minWidth,
+                    minHeight: 26,
+                  ),
+                  child: Padding(
+                    padding: effectivePadding,
+                    child: Center(
+                      child: _buildContent(
+                        iconColor: iconColor,
+                        labelStyle: labelStyle,
+                        iconScale: iconScale,
+                        labelVisibilityT: labelVisibilityT,
+                      ),
                     ),
                   ),
                 ),
@@ -1335,92 +1264,31 @@ class _AppNavigationButtonState extends State<AppNavigationButton>
     );
 
     final tooltipMessage = widget.tooltipMessage;
-    if (tooltipMessage == null || tooltipMessage.isEmpty) {
-      return button;
-    }
+    if (tooltipMessage == null || tooltipMessage.isEmpty) return button;
 
     return Tooltip(message: tooltipMessage, child: button);
   }
 }
 
-class AppLinearProgressBar extends StatelessWidget {
-  const AppLinearProgressBar({
-    super.key,
-    required this.theme,
-    required this.value,
-    this.label,
-    this.minHeight = 26,
-    this.progressColor,
-    this.trackColor,
-    this.borderRadius,
-    this.labelStyle,
-  });
-
-  final AppThemeData theme;
-  final double? value;
-  final String? label;
-  final double minHeight;
-  final Color? progressColor;
-  final Color? trackColor;
-  final BorderRadius? borderRadius;
-  final TextStyle? labelStyle;
-
+/// A progress bar as tall as a slider track: an accent fill over a faint
+/// accent track, like the update dialog's download bar.
+class const AppLinearProgressBar({super.key, required final double? value})
+    extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
-    final barRadius = BorderRadius.circular(theme.cornerRadius);
-    final fillColor = progressColor ?? theme.accent;
-    final backgroundColor = trackColor ?? theme.accent.withValues(alpha: 0.35);
-
+    final theme = context.appTheme;
     return ClipRRect(
-      borderRadius: barRadius,
-      child: Stack(
-        alignment: Alignment.center,
-        children: [
-          LinearProgressIndicator(
-            value: value,
-            minHeight: minHeight,
-            backgroundColor: backgroundColor,
-            valueColor: AlwaysStoppedAnimation(fillColor),
-          ),
-          if (label != null)
-            IgnorePointer(
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 8),
-                child: Text(
-                  label!,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style:
-                      labelStyle ??
-                      TextStyle(
-                        color: theme.textPrimary,
-                        fontWeight: FontWeight.w600,
-                        fontSize: 12,
-                      ),
-                ),
-              ),
-            ),
-        ],
+      borderRadius: BorderRadius.circular(
+        math.min(theme.cornerRadius, kSliderTrackHeight / 2),
+      ),
+      child: LinearProgressIndicator(
+        value: value,
+        minHeight: kSliderTrackHeight,
+        backgroundColor: theme.accent.withValues(alpha: 0.25),
+        valueColor: AlwaysStoppedAnimation(theme.accent),
       ),
     );
   }
-}
-
-/// Cache for expensive, immutable computed values of an [AppThemeData] instance.
-/// Created lazily the first time a gradient getter is accessed and retained for
-/// the lifetime of the theme object (via an [Expando] keyed on it).
-class _AppThemeCache {
-  const _AppThemeCache({
-    required this.listCardHoverGradient,
-    required this.listCardSelectedGradient,
-    required this.listCardDefaultGradient,
-    required this.tagChipDefaultColor,
-  });
-
-  final List<Color> listCardHoverGradient;
-  final List<Color> listCardSelectedGradient;
-  final List<Color> listCardDefaultGradient;
-  final Color tagChipDefaultColor;
 }
 
 // =============================================================================
@@ -1431,20 +1299,22 @@ class _AppThemeCache {
 const kDarkTheme = AppThemeData(
   id: 'builtin-dark',
   name: 'Dark',
-  baseBackground: Color(0xFF000000),
+  // A near-black, softer than pure black.
+  baseBackground: Color(0xFF121212),
   baseSecondary: Color(0xFF965EED),
   baseAccent: Color(0xFFFF8964),
-  iconData: Icons.dark_mode, // Icons.dark_mode
+  iconData: Icons.dark_mode,
 );
 
 /// Light theme
 const kLightTheme = AppThemeData(
   id: 'builtin-light',
   name: 'Light',
-  baseBackground: Color(0xFFF5F5F5),
+  // A light grey, softer than white.
+  baseBackground: Color(0xFFEBEBEB),
   baseSecondary: Color(0xFF6797FF),
   baseAccent: Color(0xFF8B5CF6),
-  iconData: Icons.light_mode, // Icons.light_mode
+  iconData: Icons.light_mode,
 );
 
 /// Nebula theme (purple)
@@ -1454,27 +1324,27 @@ const kNebulaTheme = AppThemeData(
   baseBackground: Color(0xFF0E0E29),
   baseSecondary: Color(0xFF7B61FF),
   baseAccent: Color(0xFF3BF2FF),
-  iconData: Icons.auto_awesome, // Icons.auto_awesome
+  iconData: Icons.auto_awesome,
 );
 
 /// Sunset theme (orange/warm)
 const kSunsetTheme = AppThemeData(
   id: 'builtin-sunset',
   name: 'Sunset',
-  baseBackground: Color.fromARGB(255, 64, 28, 39), // convert this value 401C27 to ARGB
-  baseSecondary: Color.fromARGB(255, 184, 55, 20), // convert this value B83714 to ARGB
-  baseAccent: Color.fromARGB(255, 244, 164, 97), // convert this value F4A461 to ARGB
-  iconData: Icons.wb_twilight, // Icons.wb_twilight
+  baseBackground: Color(0xFF401C27),
+  baseSecondary: Color(0xFFB83714),
+  baseAccent: Color(0xFFF4A461),
+  iconData: Icons.wb_twilight,
 );
 
 /// Ocean theme (teal/blue)
 const kOceanTheme = AppThemeData(
   id: 'builtin-ocean',
   name: 'Ocean',
-  baseBackground: Color(0xFF00203C), // 00203C
-  baseSecondary: Color(0xFF0891FF), // 0891FF
-  baseAccent: Color(0xFF15FFF0), // 15FFF0
-  iconData: Icons.water, // Icons.water
+  baseBackground: Color(0xFF00203C),
+  baseSecondary: Color(0xFF0891FF),
+  baseAccent: Color(0xFF15FFF0),
+  iconData: Icons.water,
 );
 
 /// Forest theme (green)
@@ -1482,9 +1352,9 @@ const kForestTheme = AppThemeData(
   id: 'builtin-forest',
   name: 'Forest',
   baseBackground: Color(0xFF0D1F12),
-  baseSecondary: Color.fromARGB(255, 31, 179, 50),
+  baseSecondary: Color(0xFF1FB332),
   baseAccent: Color(0xFF4ADE80),
-  iconData: Icons.forest, // Icons.forest
+  iconData: Icons.forest,
 );
 
 /// Royal theme (deep blue / violet)
@@ -1494,7 +1364,29 @@ const kRoyalTheme = AppThemeData(
   baseBackground: Color(0xFF111827),
   baseSecondary: Color(0xFF14B8A6),
   baseAccent: Color(0xFFF4CBA7),
-  iconData: Icons.diamond, // Icons.diamond
+  iconData: Icons.diamond,
+);
+
+/// Neon theme (black / green / lime)
+const kNeonTheme = AppThemeData(
+  id: 'builtin-neon',
+  name: 'Neon',
+  baseBackground: Color(0xFF1B1B1B),
+  baseSecondary: Color(0xFF11D337),
+  baseAccent: Color(0xFFE9FF64),
+  iconData: Icons.wb_iridescent,
+  cornerRadius: 18,
+);
+
+/// Strawberry theme (deep red)
+const kStrawberryTheme = AppThemeData(
+  id: 'builtin-strawberry',
+  name: 'Strawberry',
+  baseBackground: Color(0xFF250B0A),
+  baseSecondary: Color(0xFFEC1414),
+  baseAccent: Color(0xFFF65C5C),
+  iconData: Icons.icecream,
+  cornerRadius: 18,
 );
 
 /// All built-in themes
@@ -1506,4 +1398,6 @@ const List<AppThemeData> kBuiltInThemes = [
   kOceanTheme,
   kForestTheme,
   kRoyalTheme,
+  kNeonTheme,
+  kStrawberryTheme,
 ];

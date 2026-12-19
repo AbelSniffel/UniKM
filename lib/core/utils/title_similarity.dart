@@ -5,38 +5,51 @@ library;
 
 import 'dart:math' as math;
 
+/// A trailing "(kind) Edition" such as "GOTY Edition" or "Deluxe Edition".
+final editionSuffixPattern = RegExp(
+  r'\s*(GOTY|Game of the Year|Deluxe|Premium|Gold|Complete|Enhanced|Remastered?|Definitive|Ultimate|Special|Collectors?|Anniversary)\s*Edition',
+  caseSensitive: false,
+);
+
+final _editionPatterns = [
+  editionSuffixPattern,
+  RegExp(r'\s*[-:]?\s*Deluxe\s*(Edition)?', caseSensitive: false),
+  RegExp(
+    r'\s*[-:]?\s*(GOTY|Game of the Year)\s*(Edition)?',
+    caseSensitive: false,
+  ),
+  RegExp(r'\s*[-:]?\s*Definitive\s*(Edition)?', caseSensitive: false),
+  RegExp(r'\s*[-:]?\s*Ultimate\s*(Edition)?', caseSensitive: false),
+  RegExp(r'\s*[-:]?\s*Gold\s*(Edition)?', caseSensitive: false),
+  RegExp(r'\s*[-:]?\s*Complete\s*(Edition)?', caseSensitive: false),
+  RegExp(r'\s*[-:]?\s*Remaster(ed)?', caseSensitive: false),
+];
+
+final parentheticalPattern = RegExp(r'\s*\([^)]*\)\s*');
+final _specialCharacterPattern = RegExp(r'[^a-zA-Z0-9\s]');
+final whitespacePattern = RegExp(r'\s+');
+final _numberPattern = RegExp(r'^\d+$');
+final _romanPattern = RegExp(r'^[ivxlcdm]+$', caseSensitive: false);
+
 /// Clean a title for searching: remove edition words, punctuation, collapse spaces
 String cleanTitleForSearch(String title) {
   var clean = title.trim();
 
   // Remove common edition suffixes (case insensitive)
-  final editionPatterns = [
-    RegExp(
-      r'\s*(GOTY|Game of the Year|Deluxe|Premium|Gold|Complete|Enhanced|Remastered?|Definitive|Ultimate|Special|Collectors?|Anniversary)\s*Edition',
-      caseSensitive: false,
-    ),
-    RegExp(r'\s*[-:]?\s*Deluxe\s*(Edition)?', caseSensitive: false),
-    RegExp(
-      r'\s*[-:]?\s*(GOTY|Game of the Year)\s*(Edition)?',
-      caseSensitive: false,
-    ),
-    RegExp(r'\s*[-:]?\s*Definitive\s*(Edition)?', caseSensitive: false),
-    RegExp(r'\s*[-:]?\s*Ultimate\s*(Edition)?', caseSensitive: false),
-    RegExp(r'\s*[-:]?\s*Gold\s*(Edition)?', caseSensitive: false),
-    RegExp(r'\s*[-:]?\s*Complete\s*(Edition)?', caseSensitive: false),
-    RegExp(r'\s*[-:]?\s*Remaster(ed)?', caseSensitive: false),
-  ];
-  for (final p in editionPatterns) {
+  for (final p in _editionPatterns) {
     clean = clean.replaceAll(p, '');
   }
 
   // Remove parenthetical content
-  clean = clean.replaceAll(RegExp(r'\s*\([^)]*\)\s*'), ' ');
+  clean = clean.replaceAll(parentheticalPattern, ' ');
+
+  // "Tales & Tactics" and "Tales And Tactics" are the same name.
+  clean = clean.replaceAll('&', ' and ');
 
   // Remove special characters but keep alphanumeric, numbers and spaces
-  clean = clean.replaceAll(RegExp(r'[^a-zA-Z0-9\s]'), ' ');
+  clean = clean.replaceAll(_specialCharacterPattern, ' ');
   // Collapse multiple spaces
-  clean = clean.replaceAll(RegExp(r'\s+'), ' ').trim();
+  clean = clean.replaceAll(whitespacePattern, ' ').trim();
   return clean;
 }
 
@@ -51,41 +64,21 @@ double weightedSimilarity(String a, String b) {
   final tokensA = sa.split(' ');
   final tokensB = sb.split(' ');
 
-  double totalWeightA = 0.0;
-  double totalWeightB = 0.0;
-  final weightsA = <double>[];
-  final weightsB = <double>[];
+  // Number tokens weigh most, then roman numerals, then by length.
+  double weight(String t) =>
+      t.length +
+      (_numberPattern.hasMatch(t)
+          ? 3.0
+          : _romanPattern.hasMatch(t)
+          ? 2.0
+          : 0.0);
+  final weightsA = tokensA.map(weight).toList();
+  final totalWeightA = weightsA.fold(0.0, (sum, w) => sum + w);
+  final totalWeightB = tokensB.map(weight).fold(0.0, (sum, w) => sum + w);
+  final hasNumberA = tokensA.any(_numberPattern.hasMatch);
+  final hasNumberB = tokensB.any(_numberPattern.hasMatch);
 
   double tokenMatchWeight = 0.0;
-
-  bool hasNumberA = false;
-  bool hasNumberB = false;
-
-  final numRe = RegExp(r'^\d+$');
-  final romanRe = RegExp(r'^[ivxlcdm]+$', caseSensitive: false);
-
-  for (final t in tokensA) {
-    double w = t.length.toDouble();
-    if (numRe.hasMatch(t)) {
-      w += 3.0; // number tokens are very important
-      hasNumberA = true;
-    } else if (romanRe.hasMatch(t)) {
-      w += 2.0; // roman numerals matter
-    }
-    weightsA.add(w);
-    totalWeightA += w;
-  }
-  for (final t in tokensB) {
-    double w = t.length.toDouble();
-    if (numRe.hasMatch(t)) {
-      w += 3.0;
-      hasNumberB = true;
-    } else if (romanRe.hasMatch(t)) {
-      w += 2.0;
-    }
-    weightsB.add(w);
-    totalWeightB += w;
-  }
 
   // Exact token matches weighted by token weight
   for (var i = 0; i < tokensA.length; i++) {
@@ -130,8 +123,8 @@ double weightedSimilarity(String a, String b) {
 
   // Boost if both have the same numeric token
   if (hasNumberA && hasNumberB) {
-    final numsA = tokensA.where((t) => numRe.hasMatch(t)).toSet();
-    final numsB = tokensB.where((t) => numRe.hasMatch(t)).toSet();
+    final numsA = tokensA.where(_numberPattern.hasMatch).toSet();
+    final numsB = tokensB.where(_numberPattern.hasMatch).toSet();
     if (numsA.intersection(numsB).isNotEmpty) {
       combined = math.min(1.0, combined + 0.12);
     }
@@ -142,31 +135,28 @@ double weightedSimilarity(String a, String b) {
 
 /// Levenshtein distance between two strings.
 int _levenshteinDistance(String a, String b) {
-  final m = a.length;
-  final n = b.length;
+  // Keep only the preceding and current rows, with the shorter title as
+  // columns: O(min(a.length, b.length)) space instead of a full matrix.
+  final longer = a.length >= b.length ? a : b;
+  final shorter = a.length >= b.length ? b : a;
+  if (shorter.isEmpty) return longer.length;
 
-  if (m == 0) return n;
-  if (n == 0) return m;
-
-  final d = List.generate(m + 1, (_) => List.filled(n + 1, 0));
-
-  for (var i = 1; i <= m; i++) {
-    d[i][0] = i;
-  }
-  for (var j = 1; j <= n; j++) {
-    d[0][j] = j;
-  }
-
-  for (var i = 1; i <= m; i++) {
-    for (var j = 1; j <= n; j++) {
-      final cost = a[i - 1] == b[j - 1] ? 0 : 1;
-      d[i][j] = [
-        d[i - 1][j] + 1,
-        d[i][j - 1] + 1,
-        d[i - 1][j - 1] + cost,
-      ].reduce((x, y) => x < y ? x : y);
+  var previous = List<int>.generate(shorter.length + 1, (i) => i);
+  var current = List<int>.filled(shorter.length + 1, 0);
+  for (var i = 1; i <= longer.length; i++) {
+    current[0] = i;
+    for (var j = 1; j <= shorter.length; j++) {
+      final cost = longer.codeUnitAt(i - 1) == shorter.codeUnitAt(j - 1)
+          ? 0
+          : 1;
+      current[j] = math.min(
+        math.min(previous[j] + 1, current[j - 1] + 1),
+        previous[j - 1] + cost,
+      );
     }
+    final swap = previous;
+    previous = current;
+    current = swap;
   }
-
-  return d[m][n];
+  return previous[shorter.length];
 }

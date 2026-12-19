@@ -1,0 +1,21 @@
+name: Flutter validation
+on:
+  push:
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.0'
+          channel: stable
+          cache: true
+      - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+      - run: flutter pub get
+      - run: dart run build_runner build
+      - name: Check generated database is reproducible
+        run: git diff --exit-code -- lib/core/database/database.g.dart
+      - run: flutter analyze --no-pub
+      - run: flutter test --no-pub

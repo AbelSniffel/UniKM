@@ -2,9 +2,11 @@
 library;
 
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/gestures.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:flutter/scheduler.dart' show Ticker;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -12,100 +14,165 @@ import '../../../core/constants/app_constants.dart';
 import '../../../core/settings/settings_model.dart';
 import '../../../core/shortcuts/app_shortcuts.dart';
 import '../../../core/theme/app_theme.dart';
-import '../../../models/game.dart';
 import '../../../providers/app_providers.dart';
 import '../../dialogs/import_export_dialog.dart';
 import '../../widgets/app_progress_indicator.dart';
-import '../../widgets/game_card.dart';
+import '../../widgets/app_scrollbar.dart';
+import '../../widgets/game_tile.dart';
 import '../../widgets/selection_overlay.dart' as app_selection_overlay;
-import 'animated_game_card.dart';
-import 'selection_ribbon.dart';
+import 'game_card_reveal.dart';
 
-class GameLibraryView extends ConsumerWidget {
-  const GameLibraryView({
-    super.key,
-    required this.scrollController,
-    required this.playEntryAnimations,
-    required this.gameListFocusNode,
-    this.isVeryNarrowLayout = false,
-    required this.onSelectAll,
-    required this.onDeleteSelection,
-    required this.onCopySelection,
-  });
+/// The library's scroll controller. A layout switch keeps the scroll offset,
+/// which can lie past the end of a shorter layout: the library then starts
+/// at that layout's end at once, instead of springing back to it over an
+/// empty page.
+class LibraryScrollController({super.initialScrollOffset})
+    extends ScrollController {
+  @override
+  ScrollPosition createScrollPosition(
+    ScrollPhysics physics,
+    ScrollContext context,
+    ScrollPosition? oldPosition,
+  ) => _LibraryScrollPosition(
+    physics: physics,
+    context: context,
+    initialPixels: initialScrollOffset,
+    keepScrollOffset: keepScrollOffset,
+    oldPosition: oldPosition,
+    debugLabel: debugLabel,
+  );
+}
 
-  final ScrollController scrollController;
-  final bool playEntryAnimations;
-  final FocusNode gameListFocusNode;
-  final bool isVeryNarrowLayout;
-  final VoidCallback onSelectAll;
-  final Future<void> Function() onDeleteSelection;
-  final Future<void> Function() onCopySelection;
+class _LibraryScrollPosition({
+  required super.physics,
+  required super.context,
+  super.initialPixels,
+  super.keepScrollOffset,
+  super.oldPosition,
+  super.debugLabel,
+}) extends ScrollPositionWithSingleContext {
+  @override
+  bool applyContentDimensions(double minScrollExtent, double maxScrollExtent) {
+    // Past the end without scrolling there, as after a layout switch or when
+    // the last games leave: lay out again at the end. A correction sends no
+    // scroll notification, so the cards there reveal as for a new layout.
+    if (hasPixels &&
+        pixels > maxScrollExtent &&
+        !(activity?.isScrolling ?? false)) {
+      correctPixels(math.max(minScrollExtent, maxScrollExtent));
+      return false;
+    }
+    return super.applyContentDimensions(minScrollExtent, maxScrollExtent);
+  }
+}
 
-  static const int _maxAnimatedEntries = 120;
-  static const int _maxAnimatedStaggerIndex = 14;
-  static const int _progressiveRevealInitialCount = 36;
-  static const int _progressiveRevealBatchSize = 24;
-  static const Duration _progressiveRevealTick = Duration(milliseconds: 50);
+class const GameLibraryView({
+  super.key,
+  required final ScrollController scrollController,
+  final bool animateEntries = false,
+  required final FocusNode gameListFocusNode,
+  required final VoidCallback onSelectAll,
+  required final Future<void> Function() onDeleteSelection,
+  required final Future<void> Function() onCopySelection,
+}) extends ConsumerStatefulWidget {
+  @override
+  ConsumerState<GameLibraryView> createState() => _GameLibraryViewState();
+}
+
+class _GameLibraryViewState extends ConsumerState<GameLibraryView>
+    with WidgetsBindingObserver {
+  var _revealCoordinator = GameCardRevealCoordinator();
+  Object? _database;
+  (GameListViewMode, bool)? _layout;
+
+  /// Where each game is in the list, so a card a filter moves keeps its
+  /// element and state.
+  List<int>? _indexedIds;
+  Map<int, int> _indexOf = const {};
   static const double _gridCacheExtent = kGridCardHeight + kGridCardSpacing;
-  static bool shouldUseProgressiveReveal(int totalItems) => true;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  // Heard before the frame the new size builds, which is when a card the
+  // size brings into view would otherwise first be drawn unrevealed.
+  @override
+  void didChangeMetrics() => _revealCoordinator.onWindowResize();
+
+  @override
+  Widget build(BuildContext context) {
+    final database = ref.watch(databaseProvider);
     final theme = ref.watch(themeProvider);
     // Use select to watch specific parts of state relevant to the list
     final isLoading = ref.watch(gamesProvider.select((s) => s.isLoading));
     final error = ref.watch(gamesProvider.select((s) => s.error));
-    // Watch filteredGames explicitly. Since it's a stable list (same reference) when selection changes, this won't rebuild.
-    final filteredGames = ref.watch(
-      gamesProvider.select((s) => s.filteredGames),
-    );
+    // Metadata changes are observed by each card without rebuilding the list.
+    final gameIds = ref.watch(filteredGameIdsProvider);
     final viewMode = ref.watch(viewModeProvider);
+    // The slim setting stays on in grid view, which it does not change.
+    final slimList =
+        viewMode == GameListViewMode.list &&
+        ref.watch(gameCardSettingsProvider.select((s) => s.slimListView));
+    // Every layout switch reveals the cards anew, even ones seen before. The
+    // slim list has no covers to fade in, so only its layout reveals, not
+    // scrolling: its cards are plain, as light to scroll as can be.
+    final layout = (viewMode, slimList);
+    if (!identical(database, _database) || _layout != layout) {
+      _database = database;
+      _layout = layout;
+      _revealCoordinator = GameCardRevealCoordinator(scrollReveals: !slimList);
+    }
 
     if (isLoading) return _buildLoadingState(theme);
-    if (error != null) return _buildErrorState(ref, theme, error);
-    if (filteredGames.isEmpty) {
+    if (error != null) return _buildErrorState(theme, error);
+    if (gameIds.isEmpty) {
       final hasActiveFilters = ref.watch(
         gamesProvider.select(
           (s) =>
-              s.searchQuery.isNotEmpty ||
-              s.tagFilters.isNotEmpty ||
-              s.showDeadlineOnly ||
-              s.showDlcOnly ||
-              s.showUsedOnly ||
-              s.showNoPicturesOnly ||
-              s.showNoTagsOnly,
+              s.filter.searchQuery.isNotEmpty ||
+              s.filter.platformFilter != null ||
+              s.filter.tagFilters.isNotEmpty ||
+              s.filter.showDeadlineOnly ||
+              s.filter.showDlcOnly ||
+              s.filter.showVrOnly ||
+              s.filter.showUsedOnly ||
+              s.filter.showNoPicturesOnly ||
+              s.filter.showNoTagsOnly,
         ),
       );
 
-      return _buildEmptyState(
-        context,
-        ref,
-        theme,
-        filteredGames.isEmpty,
-        hasActiveFilters,
-      );
+      return _buildEmptyState(theme, hasActiveFilters);
     }
 
     // List is ready
     return FocusableActionDetector(
-      focusNode: gameListFocusNode,
+      focusNode: widget.gameListFocusNode,
       shortcuts: AppShortcuts.gameList,
       actions: {
         SelectAllGamesIntent: CallbackAction<SelectAllGamesIntent>(
           onInvoke: (_) {
-            onSelectAll();
+            widget.onSelectAll();
             return null;
           },
         ),
         DeleteSelectionIntent: CallbackAction<DeleteSelectionIntent>(
           onInvoke: (_) async {
-            await onDeleteSelection();
+            await widget.onDeleteSelection();
             return null;
           },
         ),
         CopySelectionIntent: CallbackAction<CopySelectionIntent>(
           onInvoke: (_) async {
-            await onCopySelection();
+            await widget.onCopySelection();
             return null;
           },
         ),
@@ -113,415 +180,330 @@ class GameLibraryView extends ConsumerWidget {
       child: Listener(
         behavior: HitTestBehavior.translucent,
         onPointerDown: (_) {
-          if (!gameListFocusNode.hasFocus) {
-            FocusScope.of(context).requestFocus(gameListFocusNode);
+          if (!widget.gameListFocusNode.hasFocus) {
+            FocusScope.of(context).requestFocus(widget.gameListFocusNode);
           }
         },
-        child: _buildGameList(
-          context,
-          ref,
-          theme,
-          filteredGames,
-          viewMode,
-          scrollController,
-          playEntryAnimations,
+        child: _buildGameList(gameIds, viewMode, slimList),
+      ),
+    );
+  }
+
+  Widget _buildLoadingState(AppThemeData theme) => Center(
+    child: Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        const AppCircularProgressIndicator(),
+        const SizedBox(height: 16),
+        Text('Loading games...', style: TextStyle(color: theme.textSecondary)),
+      ],
+    ),
+  );
+
+  Widget _buildErrorState(AppThemeData theme, String error) => Center(
+    child: Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Icon(Icons.error, size: 64, color: theme.error),
+        const SizedBox(height: 16),
+        Text(
+          'Error loading games',
+          style: TextStyle(
+            color: theme.textPrimary,
+            fontSize: 18,
+            fontWeight: FontWeight.w600,
+          ),
         ),
-      ),
-    );
-  }
+        const SizedBox(height: kElementVSpacing),
+        Text(
+          error,
+          style: TextStyle(color: theme.textSecondary),
+          textAlign: TextAlign.center,
+        ),
+        const SizedBox(height: 16),
+        ElevatedButton.icon(
+          onPressed: () => ref.read(gamesProvider.notifier).refresh(),
+          icon: const Icon(Icons.refresh),
+          label: const Text('Retry'),
+        ),
+      ],
+    ),
+  );
 
-  Widget _buildLoadingState(AppThemeData theme) {
-    return Center(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          const AppCircularProgressIndicator(),
-          const SizedBox(height: 16),
-          Text(
-            'Loading games...',
-            style: TextStyle(color: theme.textSecondary),
-          ),
-        ],
-      ),
-    );
-  }
+  Widget _buildEmptyState(AppThemeData theme, bool hasFilters) => LayoutBuilder(
+    builder: (context, constraints) {
+      final minHeight = constraints.hasBoundedHeight
+          ? (constraints.maxHeight - 16).clamp(0.0, double.infinity)
+          : 0.0;
 
-  Widget _buildErrorState(WidgetRef ref, AppThemeData theme, String error) {
-    return Center(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(Icons.error_outline, size: 64, color: theme.error),
-          const SizedBox(height: 16),
-          Text(
-            'Error loading games',
-            style: TextStyle(
-              color: theme.textPrimary,
-              fontSize: 18,
-              fontWeight: FontWeight.w600,
-            ),
-          ),
-          const SizedBox(height: kElementVSpacing),
-          Text(
-            error,
-            style: TextStyle(color: theme.textSecondary),
-            textAlign: TextAlign.center,
-          ),
-          const SizedBox(height: 16),
-          ElevatedButton.icon(
-            onPressed: () => ref.read(gamesProvider.notifier).refresh(),
-            icon: const Icon(Icons.refresh),
-            label: const Text('Retry'),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildEmptyState(
-    BuildContext context,
-    WidgetRef ref,
-    AppThemeData theme,
-    bool isEmpty,
-    bool hasFilters,
-  ) {
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final minHeight = constraints.hasBoundedHeight
-            ? (constraints.maxHeight - 16).clamp(0.0, double.infinity).toDouble()
-            : 0.0;
-
-        return SingleChildScrollView(
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-          child: ConstrainedBox(
-            constraints: BoxConstraints(minHeight: minHeight),
-            child: Center(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(
-                    hasFilters ? Icons.filter_alt_off : Icons.videogame_asset_off,
-                    size: 80,
-                    color: theme.textHint,
+      return SingleChildScrollView(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+        child: ConstrainedBox(
+          constraints: BoxConstraints(minHeight: minHeight),
+          child: Center(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  hasFilters ? Icons.filter_alt_off : Icons.videogame_asset_off,
+                  size: 64,
+                  color: theme.textHint,
+                ),
+                const SizedBox(height: 16),
+                Text(
+                  hasFilters ? 'No games match your filters' : 'No games yet',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    color: theme.textPrimary,
+                    fontSize: 20,
+                    fontWeight: FontWeight.w600,
                   ),
-                  const SizedBox(height: 16),
-                  Text(
-                    hasFilters ? 'No games match your filters' : 'No games yet',
-                    textAlign: TextAlign.center,
-                    style: TextStyle(
-                      color: theme.textPrimary,
-                      fontSize: 20,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                  const SizedBox(height: kElementVSpacing),
-                  Text(
-                    hasFilters
-                        ? 'Try adjusting your filters or search query'
-                        : 'Add your first game to get started',
-                    textAlign: TextAlign.center,
-                    style: TextStyle(color: theme.textSecondary),
-                  ),
-                  if (hasFilters) ...[
-                    const SizedBox(height: 16),
-                    TextButton.icon(
-                      onPressed: () {
-                        ref.read(gamesProvider.notifier).setSearchQuery('');
-                        ref.read(gamesProvider.notifier).clearAllFilters();
-                      },
-                      icon: const Icon(Icons.clear_all),
-                      label: const Text('Clear Filters'),
-                    ),
-                  ] else ...[
-                    const SizedBox(height: 8),
-                    ElevatedButton.icon(
-                      onPressed: () => ref
-                          .read(currentNavProvider.notifier)
-                          .setNav(NavItem.addGames),
-                      icon: const Icon(Icons.add),
-                      label: const Text('Add Game'),
-                    ),
-                    const SizedBox(height: 8),
-                    ElevatedButton.icon(
-                      onPressed: () => showImportDialog(context),
-                      icon: const Icon(Icons.download),
-                      label: const Text('Import Games'),
-                    ),
-                  ],
-                ],
-              ),
-            ),
-          ),
-        );
-      },
-    );
-  }
-
-  Widget _buildGameList(
-    BuildContext context,
-    WidgetRef ref,
-    AppThemeData theme,
-    List<Game> games,
-    GameListViewMode viewMode,
-    ScrollController scrollController,
-    bool playEntryAnimations,
-  ) {
-    final slimList = ref.watch(
-      gameCardSettingsProvider.select((s) => s.slimListView),
-    );
-    final listSpacing = slimList ? kSlimListCardSpacing : kListCardSpacing;
-    final listItemExtent = (slimList ? kSlimListCardHeight : kListCardHeight) + listSpacing;
-    final listCacheExtent = listItemExtent * 2;
-
-    final useProgressiveReveal = GameLibraryView.shouldUseProgressiveReveal(
-      games.length,
-    );
-    final shouldAnimateEntries =
-        playEntryAnimations &&
-        games.isNotEmpty &&
-        games.length <= _maxAnimatedEntries;
-
-    // NOTE: selectedGameIds is intentionally NOT watched here.
-    // Selection changes are handled by _GameListWithSelectionOverlay, which
-    // wraps only the overlay — so the grid/list itself is never rebuilt on
-    // selection changes.
-
-    final persistedScrollOffset = ref.read(gameLibraryScrollOffsetProvider);
-    final scrollOffset =
-        scrollController.hasClients && scrollController.offset.isFinite
-        ? scrollController.offset
-        : persistedScrollOffset;
-    final viewportHeight =
-        scrollController.hasClients &&
-            scrollController.position.viewportDimension.isFinite &&
-            scrollController.position.viewportDimension > 0
-        ? scrollController.position.viewportDimension
-        : MediaQuery.sizeOf(context).height;
-
-    if (viewMode == GameListViewMode.grid) {
-      return _GameListWithSelectionRibbon(
-        isVeryNarrowLayout: isVeryNarrowLayout,
-        child: _wrapDragSelection(
-          ref,
-          theme,
-          games,
-          viewMode,
-          scrollController,
-          listItemExtent,
-          _ProgressiveReveal(
-            totalCount: games.length,
-            initialVisibleHint: _estimatedVisibleHint(
-              context,
-              viewMode: viewMode,
-              scrollOffset: scrollOffset,
-              viewportHeight: viewportHeight,
-            ),
-            builder: (visibleCount) => GridView.builder(
-              key: const PageStorageKey('game-library-scroll'),
-              controller: scrollController,
-              cacheExtent: _gridCacheExtent,
-              padding: const EdgeInsets.all(12),
-              clipBehavior: Clip.hardEdge,
-              addAutomaticKeepAlives: false,
-              gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-                maxCrossAxisExtent: kGridCardWidth + kGridCardSpacing,
-                mainAxisExtent: kGridCardHeight + kGridCardSpacing,
-                crossAxisSpacing: kGridCardSpacing,
-                mainAxisSpacing: kGridCardSpacing,
-              ),
-              itemCount: visibleCount,
-              itemBuilder: (context, index) {
-                final game = games[index];
-                final card = GameCard(key: ValueKey(game.id), game: game);
-
-                final shouldAnimateCard =
-                    shouldAnimateEntries || useProgressiveReveal;
-                final cappedIndex = index > _maxAnimatedStaggerIndex
-                    ? _maxAnimatedStaggerIndex
-                    : index;
-                final progressiveStagger = index % 10;
-                final staggerIndex = useProgressiveReveal
-                    ? progressiveStagger
-                    : cappedIndex;
-
-                return shouldAnimateCard
-                    ? AnimatedGameCard(
-                        key: ValueKey('anim_${game.id}'),
-                        delay: Duration(milliseconds: staggerIndex * 16),
-                        child: card,
-                      )
-                    : card;
-              },
+                ),
+                const SizedBox(height: kElementVSpacing),
+                Text(
+                  hasFilters
+                      ? 'Try adjusting your filters or search query'
+                      : 'Add your first game or import an existing library',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: theme.textSecondary),
+                ),
+                const SizedBox(height: 20),
+                // Side by side, the main action first, wrapping on a narrow
+                // screen.
+                Wrap(
+                  alignment: WrapAlignment.center,
+                  spacing: kElementHSpacing,
+                  runSpacing: kElementVSpacing,
+                  children: hasFilters
+                      ? [
+                          ElevatedButton.icon(
+                            onPressed: () => ref
+                                .read(gamesProvider.notifier)
+                                .clearAllFilters(),
+                            icon: const Icon(Icons.filter_alt_off),
+                            label: const Text('Clear Filters'),
+                          ),
+                        ]
+                      : [
+                          ElevatedButton.icon(
+                            onPressed: () => ref
+                                .read(currentNavProvider.notifier)
+                                .set(NavItem.addGames),
+                            icon: const Icon(Icons.add),
+                            label: const Text('Add Game'),
+                          ),
+                          OutlinedButton.icon(
+                            onPressed: () => showImportDialog(context),
+                            icon: const Icon(Icons.download),
+                            label: const Text('Import Games'),
+                          ),
+                        ],
+                ),
+              ],
             ),
           ),
         ),
       );
-    }
+    },
+  );
 
-    return _GameListWithSelectionRibbon(
-      isVeryNarrowLayout: isVeryNarrowLayout,
-      child: _wrapDragSelection(
-        ref,
-        theme,
-        games,
-        viewMode,
-        scrollController,
-        listItemExtent,
-        _ProgressiveReveal(
-          totalCount: games.length,
-          initialVisibleHint: _estimatedVisibleHint(
-            context,
-            viewMode: viewMode,
-            scrollOffset: scrollOffset,
-            viewportHeight: viewportHeight,
-            listItemExtent: listItemExtent,
-          ),
-          builder: (visibleCount) => ListView.builder(
-            key: const PageStorageKey('game-library-scroll'),
-            controller: scrollController,
-            cacheExtent: listCacheExtent,
-            itemExtent: listItemExtent,
-            padding: const EdgeInsets.all(12),
-            clipBehavior: Clip.hardEdge,
-            addAutomaticKeepAlives: false,
-            itemCount: visibleCount,
-            itemBuilder: (context, index) {
-              final game = games[index];
-              final card = GameCard(key: ValueKey(game.id), game: game);
-
-              final shouldAnimateCard =
-                  shouldAnimateEntries || useProgressiveReveal;
-              final cappedIndex = index > _maxAnimatedStaggerIndex
-                  ? _maxAnimatedStaggerIndex
-                  : index;
-              final progressiveStagger = index % 10;
-              final staggerIndex = useProgressiveReveal
-                  ? progressiveStagger
-                  : cappedIndex;
-
-              if (slimList) {
-                return shouldAnimateCard
-                    ? AnimatedGameCard(
-                        key: ValueKey('anim_${game.id}'),
-                        delay: Duration(milliseconds: staggerIndex * 12),
-                        slideX: false,
-                        child: card,
-                      )
-                    : card;
-              }
-
-              return Padding(
-                padding: EdgeInsets.only(bottom: listSpacing),
-                child: shouldAnimateCard
-                    ? AnimatedGameCard(
-                        key: ValueKey('anim_${game.id}'),
-                        delay: Duration(milliseconds: staggerIndex * 12),
-                        slideX: false,
-                        child: card,
-                      )
-                    : card,
-              );
-            },
-          ),
-        ),
-      ),
-    );
-  }
-
-  int _estimatedVisibleHint(
-    BuildContext context, {
-    required GameListViewMode viewMode,
-    required double scrollOffset,
-    required double viewportHeight,
-    double? listItemExtent,
-  }) {
-    if (scrollOffset <= 0 || viewportHeight <= 0) {
-      return GameLibraryView._progressiveRevealInitialCount;
-    }
-
-    if (viewMode == GameListViewMode.list) {
-      final rowExtent = listItemExtent ?? (kListCardHeight + kListCardSpacing);
-      final firstVisible = (scrollOffset / rowExtent).floor();
-      final viewportRows = (viewportHeight / rowExtent).ceil();
-      final lookAheadRows = viewportRows * 2;
-      final hint = firstVisible + lookAheadRows + 24;
-      return hint < GameLibraryView._progressiveRevealInitialCount
-          ? GameLibraryView._progressiveRevealInitialCount
-          : hint;
-    }
-
-    final rowExtent = kGridCardHeight + kGridCardSpacing;
-    final firstVisibleRow = (scrollOffset / rowExtent).floor();
-    final viewportRows = (viewportHeight / rowExtent).ceil();
-    final contentWidth = (MediaQuery.sizeOf(context).width - 32).clamp(
-      1.0,
-      double.infinity,
-    );
-    final columns = (contentWidth / (kGridCardWidth + kGridCardSpacing))
-        .ceil()
-        .clamp(1, 9999)
-        .toInt();
-    final hintRows = firstVisibleRow + (viewportRows * 2) + 3;
-    final hint = hintRows * columns;
-    return hint < GameLibraryView._progressiveRevealInitialCount
-        ? GameLibraryView._progressiveRevealInitialCount
-        : hint;
-  }
-
-  Widget _wrapDragSelection(
-    WidgetRef ref,
-    AppThemeData theme,
-    List<Game> games,
+  Widget _buildGameList(
+    List<int> gameIds,
     GameListViewMode viewMode,
-    ScrollController scrollController,
-    double listItemExtent,
-    Widget child,
+    bool slimList,
   ) {
-    return _GameLibraryDragSelectionLayer(
-      theme: theme,
-      games: games,
+    final scrollController = widget.scrollController;
+    if (!identical(gameIds, _indexedIds)) {
+      _indexedIds = gameIds;
+      _indexOf = {for (final (i, id) in gameIds.indexed) id: i};
+    }
+    final design = viewMode == GameListViewMode.grid
+        ? GameTileDesign.grid
+        : slimList
+        ? GameTileDesign.slim
+        : GameTileDesign.list;
+    final listSpacing = slimList ? kSlimListCardSpacing : kListCardSpacing;
+    final listItemExtent =
+        (slimList ? kSlimListCardHeight : kListCardHeight) + listSpacing;
+    // On desktop the scrollbar keeps to a gutter of its own beside the
+    // cards instead of the scroll view's own over their padding.
+    final behavior = ScrollConfiguration.of(context);
+    final gutter = switch (behavior.getPlatform(context)) {
+      TargetPlatform.linux ||
+      TargetPlatform.macOS ||
+      TargetPlatform.windows => true,
+      _ => false,
+    };
+    Widget scrolling(Widget view) => gutter
+        ? ScrollConfiguration(
+            behavior: behavior.copyWith(scrollbars: false),
+            child: view,
+          )
+        : view;
+    // NOTE: selectedGameIds is intentionally NOT watched here.
+    // The shell owns the selection ribbon, so selection changes do not
+    // rebuild the grid/list.
+    final library = _GameLibraryDragSelectionLayer(
+      gameIds: gameIds,
       viewMode: viewMode,
       scrollController: scrollController,
       listItemExtent: listItemExtent,
-      child: child,
+      child: scrolling(
+        viewMode == GameListViewMode.grid
+            ? GridView.builder(
+                scrollCacheExtent: ScrollCacheExtent.pixels(_gridCacheExtent),
+                key: const PageStorageKey('game-library-scroll'),
+                controller: scrollController,
+                padding: const EdgeInsets.all(12),
+                addAutomaticKeepAlives: false,
+                gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+                  maxCrossAxisExtent: kGridCardWidth + kGridCardSpacing,
+                  mainAxisExtent: kGridCardHeight + kGridCardSpacing,
+                  crossAxisSpacing: kGridCardSpacing,
+                  mainAxisSpacing: kGridCardSpacing,
+                ),
+                itemCount: gameIds.length,
+                findChildIndexCallback: _findIndex,
+                itemBuilder: (context, index) => _card(gameIds[index], design),
+              )
+            : ListView.builder(
+                scrollCacheExtent: ScrollCacheExtent.pixels(listItemExtent * 2),
+                key: const PageStorageKey('game-library-scroll'),
+                controller: scrollController,
+                itemExtent: listItemExtent,
+                padding: const EdgeInsets.all(12),
+                addAutomaticKeepAlives: false,
+                itemCount: gameIds.length,
+                findChildIndexCallback: _findIndex,
+                itemBuilder: (context, index) => Padding(
+                  key: ValueKey(gameIds[index]),
+                  padding: EdgeInsets.only(bottom: listSpacing),
+                  child: _card(gameIds[index], design),
+                ),
+              ),
+      ),
     );
+    final scrolled = gutter
+        ? _ScrollbarGutter(controller: scrollController, child: library)
+        : library;
+    return widget.animateEntries
+        ? NotificationListener(
+            onNotification: _revealCoordinator.onNotification,
+            child: SizeChangedLayoutNotifier(child: scrolled),
+          )
+        : scrolled;
   }
+
+  int? _findIndex(Key key) => key is ValueKey<int> ? _indexOf[key.value] : null;
+
+  /// The card for [gameId], keyed by it, revealed by an entry animation when
+  /// enabled.
+  Widget _card(int gameId, GameTileDesign design) => GameTile(
+    key: ValueKey(gameId),
+    gameId: gameId,
+    design: design,
+    coordinator: widget.animateEntries ? _revealCoordinator : null,
+  );
 }
 
-class _GameLibraryDragSelectionLayer extends ConsumerStatefulWidget {
-  const _GameLibraryDragSelectionLayer({
-    required this.theme,
-    required this.games,
-    required this.viewMode,
-    required this.scrollController,
-    required this.listItemExtent,
-    required this.child,
-  });
-
-  final AppThemeData theme;
-  final List<Game> games;
-  final GameListViewMode viewMode;
-  final ScrollController scrollController;
-  final double listItemExtent;
-  final Widget child;
-
+class const _GameLibraryDragSelectionLayer({
+  required final List<int> gameIds,
+  required final GameListViewMode viewMode,
+  required final ScrollController scrollController,
+  required final double listItemExtent,
+  required final Widget child,
+}) extends ConsumerStatefulWidget {
   @override
   ConsumerState<_GameLibraryDragSelectionLayer> createState() =>
       _GameLibraryDragSelectionLayerState();
 }
 
 class _GameLibraryDragSelectionLayerState
-    extends ConsumerState<_GameLibraryDragSelectionLayer> {
+    extends ConsumerState<_GameLibraryDragSelectionLayer>
+    with SingleTickerProviderStateMixin {
   static const double _dragStartSlop = 6.0;
   static const double _contentPadding = 12.0;
-  static const Duration _autoScrollTick = Duration(milliseconds: 16);
+
+  /// The steps below are per 16 ms; ticks scale them by the real frame time.
+  static const _autoScrollTickMicros = 16000;
 
   // Marquee tuning knobs.
   static const double _autoScrollEdgeExtent = 72.0;
   static const double _autoScrollMinStep = 4.0;
   static const double _autoScrollMaxStep = 18.0;
-  static const app_selection_overlay.SelectionOverlayStyle _marqueeStyle =
-      app_selection_overlay.kDefaultSelectionOverlayStyle;
+
+  int? _paintPointer;
+  Offset? _paintDownGlobal;
+  Offset? _paintPreviousContent;
+  bool _painting = false;
+  final Set<int> _paintVisited = {};
+
+  bool get _isCtrlPressed =>
+      HardwareKeyboard.instance.isControlPressed ||
+      HardwareKeyboard.instance.isMetaPressed;
+
+  bool get _isShiftPressed => HardwareKeyboard.instance.isShiftPressed;
+
+  // Sweep every row between raw pointer samples. MouseRegion.onEnter only sees
+  // the row under a sampled position and can miss rows during a fast drag.
+  void _paintListSelection(Offset globalPosition) {
+    final local = _toLocal(globalPosition);
+    final previous = _paintPreviousContent;
+    final box = _renderBox;
+    if (local == null || previous == null || box == null || !box.hasSize) {
+      return;
+    }
+    final current = _toContentOffset(local);
+    _paintPreviousContent = current;
+    final left = _contentPadding;
+    final right = box.size.width - _contentPadding;
+    // Clip the swept segment horizontally to the row bounds.
+    var start = 0.0;
+    var end = 1.0;
+    final dx = current.dx - previous.dx;
+    if (dx == 0) {
+      if (current.dx < left || current.dx > right) return;
+    } else {
+      final a = (left - previous.dx) / dx;
+      final b = (right - previous.dx) / dx;
+      start = (a < b ? a : b).clamp(0.0, 1.0);
+      end = (a > b ? a : b).clamp(0.0, 1.0);
+      if ((a < b ? a : b) > 1 || (a > b ? a : b) < 0) return;
+    }
+    final dy = current.dy - previous.dy;
+    final startY = previous.dy + dy * start;
+    final endY = previous.dy + dy * end;
+    final first =
+        (((startY < endY ? startY : endY) - _contentPadding) /
+                widget.listItemExtent)
+            .floor()
+            .clamp(0, widget.gameIds.length);
+    final last =
+        (((startY > endY ? startY : endY) - _contentPadding) /
+                widget.listItemExtent)
+            .floor()
+            .clamp(-1, widget.gameIds.length - 1);
+    final selection = Set<int>.from(ref.read(gamesProvider).selectedGameIds);
+    int? lastVisited;
+    for (var index = first; index <= last; index++) {
+      final id = widget.gameIds[index];
+      if (!_paintVisited.add(id)) continue;
+      if (!selection.add(id)) selection.remove(id);
+      lastVisited = id;
+    }
+    if (lastVisited != null) {
+      ref.read(gamesProvider.notifier).setSelection(selection);
+      ref.read(lastSelectedGameIdProvider.notifier).set(lastVisited);
+    }
+  }
+
+  void _clearPaintTracking() {
+    _paintPointer = null;
+    _paintDownGlobal = null;
+    _paintPreviousContent = null;
+    _painting = false;
+    _paintVisited.clear();
+  }
 
   int? _activePointer;
   Offset? _pointerDownGlobal;
@@ -529,60 +511,56 @@ class _GameLibraryDragSelectionLayerState
   Offset? _marqueeCurrentLocal;
   bool _isShiftMarqueeActive = false;
   Set<int> _marqueeSelectedIds = const <int>{};
-  Timer? _autoScrollTimer;
+  // Follows the display refresh, so scrolling is even at 120 Hz and above.
+  late final Ticker _autoScrollTicker = createTicker(_autoScrollTick);
+  Duration _lastAutoScrollTick = Duration.zero;
   double _autoScrollStep = 0.0;
-
-  bool get _isShiftPressed {
-    final keys = HardwareKeyboard.instance.logicalKeysPressed;
-    return keys.contains(LogicalKeyboardKey.shiftLeft) ||
-        keys.contains(LogicalKeyboardKey.shiftRight);
-  }
 
   RenderBox? get _renderBox => context.findRenderObject() as RenderBox?;
 
   Offset? _toLocal(Offset globalPosition) {
     final box = _renderBox;
-    if (box == null || !box.hasSize) {
-      return null;
-    }
-    return box.globalToLocal(globalPosition);
+    return box == null || !box.hasSize
+        ? null
+        : box.globalToLocal(globalPosition);
   }
 
   double get _scrollOffset =>
       widget.scrollController.hasClients ? widget.scrollController.offset : 0.0;
 
-  Offset _toContentOffset(Offset localOffset, {double? scrollOffset}) {
-    return Offset(
-      localOffset.dx,
-      localOffset.dy + (scrollOffset ?? _scrollOffset),
-    );
-  }
+  Offset _toContentOffset(Offset localOffset) =>
+      localOffset.translate(0, _scrollOffset);
 
-  Offset _toViewportOffset(Offset contentOffset, {double? scrollOffset}) {
-    return Offset(
-      contentOffset.dx,
-      contentOffset.dy - (scrollOffset ?? _scrollOffset),
-    );
+  @override
+  void initState() {
+    super.initState();
+    HardwareKeyboard.instance.addHandler(_handleKey);
   }
 
   @override
   void dispose() {
-    _stopAutoScroll();
+    HardwareKeyboard.instance.removeHandler(_handleKey);
+    _autoScrollTicker.dispose();
     super.dispose();
   }
 
+  /// Releasing Shift ends a marquee like releasing the mouse button: the
+  /// selection stays and the overlay goes.
+  bool _handleKey(KeyEvent event) {
+    if (event is KeyUpEvent && _activePointer != null && !_isShiftPressed) {
+      _clearMarqueeTracking();
+    }
+    return false;
+  }
+
   void _stopAutoScroll() {
-    _autoScrollTimer?.cancel();
-    _autoScrollTimer = null;
+    if (_autoScrollTicker.isActive) _autoScrollTicker.stop();
     _autoScrollStep = 0.0;
   }
 
   void _refreshMarqueeSelection(Offset currentLocal) {
     final startContent = _marqueeStartContent;
-    if (startContent == null) {
-      return;
-    }
-
+    if (startContent == null) return;
     final nextSelection = _computeMarqueeSelection(
       startContent,
       _toContentOffset(currentLocal),
@@ -590,9 +568,7 @@ class _GameLibraryDragSelectionLayerState
     ref.read(gamesProvider.notifier).setSelection(nextSelection);
     ref
         .read(lastSelectedGameIdProvider.notifier)
-        .setLastSelectedGameId(
-          nextSelection.isEmpty ? null : nextSelection.last,
-        );
+        .set(nextSelection.isEmpty ? null : nextSelection.last);
 
     setState(() {
       _isShiftMarqueeActive = true;
@@ -601,35 +577,22 @@ class _GameLibraryDragSelectionLayerState
     });
   }
 
-  double _computeAutoScrollStep({
-    required double pointerDy,
-    required double viewportHeight,
-  }) {
-    if (viewportHeight <= 0) {
-      return 0.0;
-    }
-
-    if (pointerDy < _autoScrollEdgeExtent) {
-      final distance = pointerDy.clamp(0.0, _autoScrollEdgeExtent);
-      final proximity = 1.0 - (distance / _autoScrollEdgeExtent);
-      final eased = proximity * proximity;
-      return -(_autoScrollMinStep +
-          ((_autoScrollMaxStep - _autoScrollMinStep) * eased));
-    }
-
-    final bottomThreshold = viewportHeight - _autoScrollEdgeExtent;
-    if (pointerDy > bottomThreshold) {
-      final distanceFromBottom = (viewportHeight - pointerDy).clamp(
-        0.0,
-        _autoScrollEdgeExtent,
-      );
-      final proximity = 1.0 - (distanceFromBottom / _autoScrollEdgeExtent);
-      final eased = proximity * proximity;
-      return _autoScrollMinStep +
-          ((_autoScrollMaxStep - _autoScrollMinStep) * eased);
-    }
-
-    return 0.0;
+  /// Scrolls faster the closer the pointer is to the top or bottom edge.
+  double _computeAutoScrollStep(double pointerDy, double viewportHeight) {
+    if (viewportHeight <= 0) return 0.0;
+    final (direction, distance) = pointerDy < _autoScrollEdgeExtent
+        ? (-1.0, pointerDy)
+        : pointerDy > viewportHeight - _autoScrollEdgeExtent
+        ? (1.0, viewportHeight - pointerDy)
+        : (0.0, 0.0);
+    if (direction == 0) return 0.0;
+    final proximity =
+        1.0 -
+        (distance.clamp(0.0, _autoScrollEdgeExtent) / _autoScrollEdgeExtent);
+    return direction *
+        (_autoScrollMinStep +
+            ((_autoScrollMaxStep - _autoScrollMinStep) *
+                (proximity * proximity)));
   }
 
   void _updateAutoScroll(Offset currentLocal) {
@@ -640,74 +603,88 @@ class _GameLibraryDragSelectionLayerState
       return;
     }
 
-    final nextStep = _computeAutoScrollStep(
-      pointerDy: currentLocal.dy,
-      viewportHeight: box.size.height,
-    );
+    final nextStep = _computeAutoScrollStep(currentLocal.dy, box.size.height);
     if (nextStep.abs() < 0.01) {
       _stopAutoScroll();
       return;
     }
 
     _autoScrollStep = nextStep;
-    _autoScrollTimer ??= Timer.periodic(_autoScrollTick, (_) {
-      if (!_isShiftPressed || !_isShiftMarqueeActive) {
-        _stopAutoScroll();
-        return;
-      }
+    if (!_autoScrollTicker.isActive) {
+      _lastAutoScrollTick = Duration.zero;
+      _autoScrollTicker.start();
+    }
+  }
 
-      final scrollController = widget.scrollController;
-      final currentLocalPosition = _marqueeCurrentLocal;
-      if (!scrollController.hasClients || currentLocalPosition == null) {
-        _stopAutoScroll();
-        return;
-      }
+  void _autoScrollTick(Duration elapsed) {
+    if (!_isShiftPressed || !_isShiftMarqueeActive) {
+      _stopAutoScroll();
+      return;
+    }
 
-      final position = scrollController.position;
-      final currentOffset = scrollController.offset;
-      final nextOffset = (currentOffset + _autoScrollStep).clamp(
-        position.minScrollExtent,
-        position.maxScrollExtent,
-      );
-      if ((nextOffset - currentOffset).abs() < 0.01) {
-        _stopAutoScroll();
-        return;
-      }
+    final scrollController = widget.scrollController;
+    final currentLocalPosition = _marqueeCurrentLocal;
+    if (!scrollController.hasClients || currentLocalPosition == null) {
+      _stopAutoScroll();
+      return;
+    }
 
-      scrollController.jumpTo(nextOffset);
-      _refreshMarqueeSelection(currentLocalPosition);
-    });
+    final frameMicros = (elapsed - _lastAutoScrollTick).inMicroseconds;
+    _lastAutoScrollTick = elapsed;
+    if (frameMicros <= 0) return;
+    final position = scrollController.position;
+    final currentOffset = scrollController.offset;
+    final step = _autoScrollStep * frameMicros / _autoScrollTickMicros;
+    final nextOffset = (currentOffset + step).clamp(
+      position.minScrollExtent,
+      position.maxScrollExtent,
+    );
+    if ((nextOffset - currentOffset).abs() < 0.01) {
+      _stopAutoScroll();
+      return;
+    }
+
+    scrollController.jumpTo(nextOffset);
+    _refreshMarqueeSelection(currentLocalPosition);
   }
 
   void _clearMarqueeTracking() {
     _activePointer = null;
     _pointerDownGlobal = null;
     _stopAutoScroll();
-    if (_isShiftMarqueeActive ||
+    final visible =
+        _isShiftMarqueeActive ||
         _marqueeStartContent != null ||
         _marqueeCurrentLocal != null ||
-        _marqueeSelectedIds.isNotEmpty) {
-      setState(() {
-        _isShiftMarqueeActive = false;
-        _marqueeStartContent = null;
-        _marqueeCurrentLocal = null;
-        _marqueeSelectedIds = const <int>{};
-      });
-      return;
+        _marqueeSelectedIds.isNotEmpty;
+    void reset() {
+      _isShiftMarqueeActive = false;
+      _marqueeStartContent = null;
+      _marqueeCurrentLocal = null;
+      _marqueeSelectedIds = const <int>{};
     }
-    _isShiftMarqueeActive = false;
-    _marqueeStartContent = null;
-    _marqueeCurrentLocal = null;
-    _marqueeSelectedIds = const <int>{};
+
+    visible ? setState(reset) : reset();
   }
 
   void _handlePointerDown(PointerDownEvent event) {
-    if (event.kind != PointerDeviceKind.mouse) {
+    if (event.kind != PointerDeviceKind.mouse ||
+        (event.buttons & kPrimaryMouseButton) == 0) {
       return;
     }
-    if ((event.buttons & kPrimaryMouseButton) == 0 || !_isShiftPressed) {
+    if (widget.viewMode == GameListViewMode.list &&
+        !_isShiftPressed &&
+        (_isCtrlPressed || ref.read(selectionMultiSelectModeProvider))) {
+      final local = _toLocal(event.position);
+      if (local == null) return;
+      _paintPointer = event.pointer;
+      _paintDownGlobal = event.position;
+      _paintPreviousContent = _toContentOffset(local);
+      _paintVisited.clear();
+      _painting = false;
       return;
     }
+    if (!_isShiftPressed) return;
 
     _activePointer = event.pointer;
     _pointerDownGlobal = event.position;
@@ -724,62 +701,52 @@ class _GameLibraryDragSelectionLayerState
   }
 
   void _handlePointerMove(PointerMoveEvent event) {
-    if (event.kind != PointerDeviceKind.mouse) {
+    if (event.kind != PointerDeviceKind.mouse) return;
+    if (event.pointer == _paintPointer &&
+        (event.buttons & kPrimaryMouseButton) != 0) {
+      if (!_painting &&
+          (event.position - _paintDownGlobal!).distance > _dragStartSlop) {
+        _painting = true;
+        ref.read(dragSelectionProvider.notifier).start();
+      }
+      if (_painting) _paintListSelection(event.position);
       return;
     }
-    if (event.pointer != _activePointer || !_isShiftPressed) {
-      return;
-    }
-    if ((event.buttons & kPrimaryMouseButton) == 0) {
-      return;
-    }
-
     final downGlobal = _pointerDownGlobal;
-    if (downGlobal == null || _marqueeStartContent == null) {
+    if (event.pointer != _activePointer ||
+        !_isShiftPressed ||
+        (event.buttons & kPrimaryMouseButton) == 0 ||
+        downGlobal == null ||
+        _marqueeStartContent == null) {
       return;
     }
-
     final currentLocal = _toLocal(event.position);
-    if (currentLocal == null) {
-      return;
-    }
-
+    if (currentLocal == null) return;
     final exceededSlop =
         (event.position - downGlobal).distance > _dragStartSlop;
-    if (!exceededSlop && !_isShiftMarqueeActive) {
-      return;
-    }
-
+    if (!exceededSlop && !_isShiftMarqueeActive) return;
     _refreshMarqueeSelection(currentLocal);
     _updateAutoScroll(currentLocal);
   }
 
-  void _handlePointerUp(PointerUpEvent event) {
+  /// Pointer up finishes a paint sweep; cancel drops it.
+  void _handlePointerEnd(PointerEvent event) {
+    if (event.pointer == _paintPointer) {
+      if (_painting && event is PointerUpEvent) {
+        _paintListSelection(event.position);
+      }
+      _clearPaintTracking();
+    }
     if (event.kind == PointerDeviceKind.mouse) {
       ref.read(dragSelectionProvider.notifier).stop();
     }
-    if (event.pointer == _activePointer) {
-      _clearMarqueeTracking();
-    }
-  }
-
-  void _handlePointerCancel(PointerCancelEvent event) {
-    if (event.kind == PointerDeviceKind.mouse) {
-      ref.read(dragSelectionProvider.notifier).stop();
-    }
-    if (event.pointer == _activePointer) {
-      _clearMarqueeTracking();
-    }
+    if (event.pointer == _activePointer) _clearMarqueeTracking();
   }
 
   List<int> _computeMarqueeSelection(Offset start, Offset current) {
     final box = _renderBox;
-    if (box == null || !box.hasSize) {
-      return const <int>[];
-    }
-
     final rect = Rect.fromPoints(start, current);
-    if (rect.width <= 0 && rect.height <= 0) {
+    if (box == null || !box.hasSize || rect.width <= 0 && rect.height <= 0) {
       return const <int>[];
     }
 
@@ -791,9 +758,19 @@ class _GameLibraryDragSelectionLayerState
 
   List<int> _computeListSelection(Rect rect, double viewportWidth) {
     final rowWidth = viewportWidth - (_contentPadding * 2);
+    if (rect.right <= _contentPadding ||
+        rect.left >= _contentPadding + rowWidth) {
+      return const [];
+    }
+    final first = ((rect.top - _contentPadding) / widget.listItemExtent)
+        .floor()
+        .clamp(0, widget.gameIds.length);
+    final end = ((rect.bottom - _contentPadding) / widget.listItemExtent)
+        .ceil()
+        .clamp(0, widget.gameIds.length);
 
     final selectedIds = <int>[];
-    for (var index = 0; index < widget.games.length; index++) {
+    for (var index = first; index < end; index++) {
       final top = _contentPadding + (index * widget.listItemExtent);
       final itemRect = Rect.fromLTWH(
         _contentPadding,
@@ -801,9 +778,7 @@ class _GameLibraryDragSelectionLayerState
         rowWidth,
         widget.listItemExtent,
       );
-      if (itemRect.overlaps(rect)) {
-        selectedIds.add(widget.games[index].id);
-      }
+      if (itemRect.overlaps(rect)) selectedIds.add(widget.gameIds[index]);
     }
     return selectedIds;
   }
@@ -821,33 +796,42 @@ class _GameLibraryDragSelectionLayerState
     final tileWidth =
         (availableWidth - ((columns - 1) * kGridCardSpacing)) / columns;
     final rowExtent = (kGridCardHeight + kGridCardSpacing) + kGridCardSpacing;
+    final firstRow = ((rect.top - _contentPadding) / rowExtent).floor().clamp(
+      0,
+      widget.gameIds.length,
+    );
+    final endRow = ((rect.bottom - _contentPadding) / rowExtent).ceil().clamp(
+      0,
+      widget.gameIds.length,
+    );
+    final first = (firstRow * columns).clamp(0, widget.gameIds.length);
+    final end = (endRow * columns).clamp(0, widget.gameIds.length);
 
     final selectedIds = <int>[];
-    for (var index = 0; index < widget.games.length; index++) {
+    for (var index = first; index < end; index++) {
       final row = index ~/ columns;
       final column = index % columns;
       final left = _contentPadding + (column * (tileWidth + kGridCardSpacing));
       final top = _contentPadding + (row * rowExtent);
       final itemRect = Rect.fromLTWH(left, top, tileWidth, rowExtent);
-      if (itemRect.overlaps(rect)) {
-        selectedIds.add(widget.games[index].id);
-      }
+      if (itemRect.overlaps(rect)) selectedIds.add(widget.gameIds[index]);
     }
     return selectedIds;
   }
 
   @override
   Widget build(BuildContext context) {
-    final marqueeStartLocal = _marqueeStartContent == null
-        ? null
-        : _toViewportOffset(_marqueeStartContent!);
+    final marqueeStartLocal = _marqueeStartContent?.translate(
+      0,
+      -_scrollOffset,
+    );
 
     return Listener(
       behavior: HitTestBehavior.translucent,
       onPointerDown: _handlePointerDown,
       onPointerMove: _handlePointerMove,
-      onPointerUp: _handlePointerUp,
-      onPointerCancel: _handlePointerCancel,
+      onPointerUp: _handlePointerEnd,
+      onPointerCancel: _handlePointerEnd,
       child: Stack(
         fit: StackFit.expand,
         children: [
@@ -859,9 +843,7 @@ class _GameLibraryDragSelectionLayerState
               child: app_selection_overlay.SelectionOverlay(
                 startPosition: marqueeStartLocal,
                 currentPosition: _marqueeCurrentLocal!,
-                theme: widget.theme,
                 selectedCount: _marqueeSelectedIds.length,
-                style: _marqueeStyle,
               ),
             ),
         ],
@@ -870,235 +852,28 @@ class _GameLibraryDragSelectionLayerState
   }
 }
 
-/// Wraps the game grid/list with the selection ribbon.
-///
-/// This is extracted into its own [ConsumerStatefulWidget] so that selection
-/// changes
-/// ONLY rebuild the ribbon animation — not the underlying grid or list widget.
-/// The grid/list is passed in as [child] and remains stable across selection
-/// changes, which is the primary driver of resize-adjacent rebuild overhead.
-class _GameListWithSelectionRibbon extends ConsumerStatefulWidget {
-  const _GameListWithSelectionRibbon({
-    required this.child,
-    this.isVeryNarrowLayout = false,
-  });
-
-  final Widget child;
-  final bool isVeryNarrowLayout;
-
-  @override
-  ConsumerState<_GameListWithSelectionRibbon> createState() =>
-      _GameListWithSelectionRibbonState();
-}
-
-class _GameListWithSelectionRibbonState
-    extends ConsumerState<_GameListWithSelectionRibbon>
-    with SingleTickerProviderStateMixin {
-  bool _expanded = false;
-  bool _hasSelection = false;
-  late final AnimationController _ribbonController;
-  late final Animation<double> _ribbonAnimation;
-  ProviderSubscription<bool>? _hasSelectionSub;
+/// The library's scrollbar in a gutter of its own, [_width] wide, right of
+/// the cards and their padding, so it never covers a card. It looks as every
+/// other scrollbar does (the theme's margins), [_edge] in from the library's
+/// edge so its track doesn't run into it: its track is 6 px from the cards,
+/// as close as a hovered card, which grows 6 px, may come without touching
+/// it. As wide a strip on the left keeps the cards centred, 24 px in. Its track spans the cards' height: padded,
+/// not the theme's main-axis margin, which only keeps the thumb from the
+/// track's ends.
+class const _ScrollbarGutter({
+  required final ScrollController controller,
+  required final Widget child,
+}) extends StatelessWidget {
+  static const _width = 12.0;
+  static const _edge = 4.0;
 
   @override
-  void initState() {
-    super.initState();
-    _ribbonController = AnimationController(
-      vsync: this,
-      duration: kFastAnimation,
-    );
-    _ribbonAnimation = CurvedAnimation(
-      parent: _ribbonController,
-      curve: Curves.easeInOutCubic,
-    );
-
-    // Sync immediately so the ribbon is pre-shown if games are already selected
-    // (e.g. navigating back to this page with an active selection).
-    _hasSelection = ref.read(
-      gamesProvider.select((s) => s.selectedGameIds.isNotEmpty),
-    );
-    if (_hasSelection) _ribbonController.value = 1.0;
-
-    _hasSelectionSub = ref.listenManual(
-      gamesProvider.select((s) => s.selectedGameIds.isNotEmpty),
-      (_, hasSelection) {
-        setState(() => _hasSelection = hasSelection);
-        if (hasSelection) {
-          _ribbonController.forward();
-        } else {
-          ref.read(selectionMultiSelectModeProvider.notifier).setEnabled(false);
-          _ribbonController.reverse().then((_) {
-            if (mounted && _expanded) setState(() => _expanded = false);
-          });
-        }
-      },
-    );
-  }
-
-  @override
-  void dispose() {
-    _hasSelectionSub?.close();
-    _ribbonController.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final showExpandedList = _hasSelection && _expanded;
-
-    return Column(
-      children: [
-        Expanded(
-          child: Stack(
-            clipBehavior: Clip.hardEdge,
-            children: [
-              widget.child,
-              Positioned(
-                left: 0,
-                right: 0,
-                bottom: 0,
-                child: IgnorePointer(
-                  ignoring: !showExpandedList,
-                  child: AnimatedSlide(
-                    duration: const Duration(milliseconds: 220),
-                    curve: Curves.easeOutCubic,
-                    offset: showExpandedList
-                        ? Offset.zero
-                        : const Offset(0, 1.0),
-                    child: AnimatedOpacity(
-                      duration: const Duration(milliseconds: 180),
-                      curve: Curves.easeOut,
-                      opacity: showExpandedList ? 1.0 : 0.0,
-                      child: const SelectionRibbonExpandedPanel(),
-                    ),
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ),
-        // SizeTransition + FadeTransition share one controller so the ribbon
-        // content is always present during animation — no empty-container
-        // artifact from swapping children mid-transition.
-        ClipRect(
-          child: SizeTransition(
-            sizeFactor: _ribbonAnimation,
-            axisAlignment: 1.0,
-            child: FadeTransition(
-              opacity: _ribbonAnimation,
-              child: SelectionRibbon(
-                isExpanded: _expanded,
-                isVeryNarrowLayout: widget.isVeryNarrowLayout,
-                onToggleExpand: () => setState(() => _expanded = !_expanded),
-              ),
-            ),
-          ),
-        ),
-      ],
-    );
-  }
-}
-
-class _ProgressiveReveal extends StatefulWidget {
-  const _ProgressiveReveal({
-    required this.totalCount,
-    required this.initialVisibleHint,
-    required this.builder,
-  });
-
-  final int totalCount;
-  final int initialVisibleHint;
-  final Widget Function(int visibleCount) builder;
-
-  @override
-  State<_ProgressiveReveal> createState() => _ProgressiveRevealState();
-}
-
-class _ProgressiveRevealState extends State<_ProgressiveReveal> {
-  Timer? _timer;
-  int _visibleCount = 0;
-
-  @override
-  void initState() {
-    super.initState();
-    _syncToTotal();
-  }
-
-  @override
-  void didUpdateWidget(covariant _ProgressiveReveal oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.totalCount != widget.totalCount) {
-      _syncToTotal();
-    }
-  }
-
-  @override
-  void dispose() {
-    _timer?.cancel();
-    super.dispose();
-  }
-
-  void _syncToTotal() {
-    _timer?.cancel();
-
-    final total = widget.totalCount;
-    if (total <= 0) {
-      if (_visibleCount != 0) {
-        setState(() => _visibleCount = 0);
-      }
-      return;
-    }
-
-    if (!GameLibraryView.shouldUseProgressiveReveal(total)) {
-      if (_visibleCount != total) {
-        setState(() => _visibleCount = total);
-      }
-      return;
-    }
-
-    final initial = total < GameLibraryView._progressiveRevealInitialCount
-        ? total
-        : GameLibraryView._progressiveRevealInitialCount;
-    final hintedInitial = widget.initialVisibleHint < initial
-        ? initial
-        : widget.initialVisibleHint;
-    final targetInitial = hintedInitial > total ? total : hintedInitial;
-
-    if (_visibleCount > total) {
-      setState(() => _visibleCount = total);
-      return;
-    }
-
-    // Do not collapse visibleCount on transient rebuilds (such as navigation
-    // switches or viewport reattachment), otherwise scroll can visually snap.
-    if (_visibleCount < targetInitial) {
-      setState(() => _visibleCount = targetInitial);
-    }
-
-    if (_visibleCount >= total) return;
-
-    _timer = Timer.periodic(GameLibraryView._progressiveRevealTick, (timer) {
-      if (!mounted) {
-        timer.cancel();
-        return;
-      }
-
-      final next = _visibleCount + GameLibraryView._progressiveRevealBatchSize;
-      if (next >= total) {
-        setState(() => _visibleCount = total);
-        timer.cancel();
-        return;
-      }
-
-      setState(() => _visibleCount = next);
-    });
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final clamped = _visibleCount > widget.totalCount
-        ? widget.totalCount
-        : _visibleCount;
-    return widget.builder(clamped);
-  }
+  Widget build(BuildContext context) => AppScrollbar(
+    controller: controller,
+    padding: const EdgeInsets.fromLTRB(0, 12, _edge, 12),
+    child: Padding(
+      padding: const EdgeInsets.symmetric(horizontal: _width),
+      child: child,
+    ),
+  );
 }

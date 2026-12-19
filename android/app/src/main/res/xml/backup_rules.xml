@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Auto Backup up to Android 11. Fingerprint unlock keeps database passwords
+     wrapped by a key that never leaves this phone's keystore, so a restored
+     copy could never be read again; see data_extraction_rules.xml. -->
+<full-backup-content>
+    <exclude domain="sharedpref" path="unikm_biometric_unlock.xml" />
+    <exclude domain="sharedpref" path="FlutterSecureKeyStorage:unikm_biometric_unlock.xml" />
+    <exclude domain="sharedpref" path="FlutterSecureStorageConfiguration:unikm_biometric_unlock.xml" />
+</full-backup-content>

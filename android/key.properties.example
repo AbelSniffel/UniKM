@@ -1,0 +1,7 @@
+# Copy to android/key.properties (never commit it) and fill in. storeFile is
+# the release keystore's absolute path, kept outside the project and backed up
+# with its passwords: a lost key means users can't update the Android app.
+storeFile=/absolute/path/to/unikm-release.jks
+storePassword=
+keyAlias=unikm
+keyPassword=

@@ -329,10 +329,7 @@ class $GamesTable extends Games with TableInfo<$GamesTable, GameEntry> {
     if (data.containsKey('developer')) {
       context.handle(
         _developerMeta,
-        developer.isAcceptableOrUnknown(
-          data['developer']!,
-          _developerMeta,
-        ),
+        developer.isAcceptableOrUnknown(data['developer']!, _developerMeta),
       );
     }
     if (data.containsKey('review_score')) {
@@ -475,7 +472,7 @@ class GameEntry extends DataClass implements Insertable<GameEntry> {
   /// Steam AppID for API integration
   final String steamAppId;
 
-  /// Steam developer/publisher
+  /// Game developer/publisher (Steam metadata)
   final String developer;
 
   /// Review score from Steam (0-100)
@@ -653,9 +650,7 @@ class GameEntry extends DataClass implements Insertable<GameEntry> {
       steamAppId: data.steamAppId.present
           ? data.steamAppId.value
           : this.steamAppId,
-      developer: data.developer.present
-          ? data.developer.value
-          : this.developer,
+      developer: data.developer.present ? data.developer.value : this.developer,
       reviewScore: data.reviewScore.present
           ? data.reviewScore.value
           : this.reviewScore,
@@ -901,6 +896,9 @@ class GamesCompanion extends UpdateCompanion<GameEntry> {
     if (steamAppId.present) {
       map['steam_app_id'] = Variable<String>(steamAppId.value);
     }
+    if (developer.present) {
+      map['developer'] = Variable<String>(developer.value);
+    }
     if (reviewScore.present) {
       map['review_score'] = Variable<int>(reviewScore.value);
     }
@@ -926,6 +924,7 @@ class GamesCompanion extends UpdateCompanion<GameEntry> {
           ..write('deadlineDate: $deadlineDate, ')
           ..write('isDlc: $isDlc, ')
           ..write('steamAppId: $steamAppId, ')
+          ..write('developer: $developer, ')
           ..write('reviewScore: $reviewScore, ')
           ..write('reviewCount: $reviewCount')
           ..write(')'))
@@ -1845,42 +1844,42 @@ abstract class _$AppDatabase extends GeneratedDatabase {
   ]);
 }
 
-typedef $$GamesTableCreateCompanionBuilder =
-    GamesCompanion Function({
-      Value<int> id,
-      required String title,
-      required String gameKey,
-      Value<String> platform,
-      Value<DateTime> dateAdded,
-      Value<DateTime> updatedAt,
-      Value<String> notes,
-      Value<bool> isUsed,
-      Value<String> coverImage,
-      Value<bool> hasDeadline,
-      Value<DateTime?> deadlineDate,
-      Value<bool> isDlc,
-      Value<String> steamAppId,
-      Value<int> reviewScore,
-      Value<int> reviewCount,
-    });
-typedef $$GamesTableUpdateCompanionBuilder =
-    GamesCompanion Function({
-      Value<int> id,
-      Value<String> title,
-      Value<String> gameKey,
-      Value<String> platform,
-      Value<DateTime> dateAdded,
-      Value<DateTime> updatedAt,
-      Value<String> notes,
-      Value<bool> isUsed,
-      Value<String> coverImage,
-      Value<bool> hasDeadline,
-      Value<DateTime?> deadlineDate,
-      Value<bool> isDlc,
-      Value<String> steamAppId,
-      Value<int> reviewScore,
-      Value<int> reviewCount,
-    });
+typedef $$GamesTableCreateCompanionBuilder = GamesCompanion Function({
+  Value<int> id,
+  required String title,
+  required String gameKey,
+  Value<String> platform,
+  Value<DateTime> dateAdded,
+  Value<DateTime> updatedAt,
+  Value<String> notes,
+  Value<bool> isUsed,
+  Value<String> coverImage,
+  Value<bool> hasDeadline,
+  Value<DateTime?> deadlineDate,
+  Value<bool> isDlc,
+  Value<String> steamAppId,
+  Value<String> developer,
+  Value<int> reviewScore,
+  Value<int> reviewCount,
+});
+typedef $$GamesTableUpdateCompanionBuilder = GamesCompanion Function({
+  Value<int> id,
+  Value<String> title,
+  Value<String> gameKey,
+  Value<String> platform,
+  Value<DateTime> dateAdded,
+  Value<DateTime> updatedAt,
+  Value<String> notes,
+  Value<bool> isUsed,
+  Value<String> coverImage,
+  Value<bool> hasDeadline,
+  Value<DateTime?> deadlineDate,
+  Value<bool> isDlc,
+  Value<String> steamAppId,
+  Value<String> developer,
+  Value<int> reviewScore,
+  Value<int> reviewCount,
+});
 
 final class $$GamesTableReferences
     extends BaseReferences<_$AppDatabase, $GamesTable, GameEntry> {
@@ -1889,7 +1888,7 @@ final class $$GamesTableReferences
   static MultiTypedResultKey<$GameTagsTable, List<GameTagEntry>>
   _gameTagsRefsTable(_$AppDatabase db) => MultiTypedResultKey.fromTable(
     db.gameTags,
-    aliasName: $_aliasNameGenerator(db.games.id, db.gameTags.gameId),
+    aliasName: 'games__id__game_tags__game_id',
   );
 
   $$GameTagsTableProcessedTableManager get gameTagsRefs {
@@ -1975,6 +1974,11 @@ class $$GamesTableFilterComposer extends Composer<_$AppDatabase, $GamesTable> {
 
   ColumnFilters<String> get steamAppId => $composableBuilder(
     column: $table.steamAppId,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get developer => $composableBuilder(
+    column: $table.developer,
     builder: (column) => ColumnFilters(column),
   );
 
@@ -2088,6 +2092,11 @@ class $$GamesTableOrderingComposer
     builder: (column) => ColumnOrderings(column),
   );
 
+  ColumnOrderings<String> get developer => $composableBuilder(
+    column: $table.developer,
+    builder: (column) => ColumnOrderings(column),
+  );
+
   ColumnOrderings<int> get reviewScore => $composableBuilder(
     column: $table.reviewScore,
     builder: (column) => ColumnOrderings(column),
@@ -2154,6 +2163,9 @@ class $$GamesTableAnnotationComposer
     column: $table.steamAppId,
     builder: (column) => column,
   );
+
+  GeneratedColumn<String> get developer =>
+      $composableBuilder(column: $table.developer, builder: (column) => column);
 
   GeneratedColumn<int> get reviewScore => $composableBuilder(
     column: $table.reviewScore,
@@ -2232,6 +2244,7 @@ class $$GamesTableTableManager
                 Value<DateTime?> deadlineDate = const Value.absent(),
                 Value<bool> isDlc = const Value.absent(),
                 Value<String> steamAppId = const Value.absent(),
+                Value<String> developer = const Value.absent(),
                 Value<int> reviewScore = const Value.absent(),
                 Value<int> reviewCount = const Value.absent(),
               }) => GamesCompanion(
@@ -2248,6 +2261,7 @@ class $$GamesTableTableManager
                 deadlineDate: deadlineDate,
                 isDlc: isDlc,
                 steamAppId: steamAppId,
+                developer: developer,
                 reviewScore: reviewScore,
                 reviewCount: reviewCount,
               ),
@@ -2266,6 +2280,7 @@ class $$GamesTableTableManager
                 Value<DateTime?> deadlineDate = const Value.absent(),
                 Value<bool> isDlc = const Value.absent(),
                 Value<String> steamAppId = const Value.absent(),
+                Value<String> developer = const Value.absent(),
                 Value<int> reviewScore = const Value.absent(),
                 Value<int> reviewCount = const Value.absent(),
               }) => GamesCompanion.insert(
@@ -2282,13 +2297,16 @@ class $$GamesTableTableManager
                 deadlineDate: deadlineDate,
                 isDlc: isDlc,
                 steamAppId: steamAppId,
+                developer: developer,
                 reviewScore: reviewScore,
                 reviewCount: reviewCount,
               ),
           withReferenceMapper: (p0) => p0
               .map(
-                (e) =>
-                    (e.readTable(table), $$GamesTableReferences(db, table, e)),
+                (e) => (
+                  e.readTable<$GamesTable, GameEntry>(table),
+                  $$GamesTableReferences(db, table, e),
+                ),
               )
               .toList(),
           prefetchHooksCallback: ({gameTagsRefs = false}) {
@@ -2299,18 +2317,19 @@ class $$GamesTableTableManager
               getPrefetchedDataCallback: (items) async {
                 return [
                   if (gameTagsRefs)
-                    await $_getPrefetchedData<
+                    await $_getPrefetchedDataByColumns<
                       GameEntry,
                       $GamesTable,
-                      GameTagEntry
+                      GameTagEntry,
+                      $GameTagsTable
                     >(
                       currentTable: table,
                       referencedTable: $$GamesTableReferences
                           ._gameTagsRefsTable(db),
                       managerFromTypedResult: (p0) =>
                           $$GamesTableReferences(db, table, p0).gameTagsRefs,
-                      referencedItemsForCurrentItem: (item, referencedItems) =>
-                          referencedItems.where((e) => e.gameId == item.id),
+                      currentColumn: 'id',
+                      referencedColumn: 'game_id',
                       typedResults: items,
                     ),
                 ];
@@ -2335,20 +2354,18 @@ typedef $$GamesTableProcessedTableManager =
       GameEntry,
       PrefetchHooks Function({bool gameTagsRefs})
     >;
-typedef $$TagsTableCreateCompanionBuilder =
-    TagsCompanion Function({
-      Value<int> id,
-      required String name,
-      Value<String> color,
-      Value<bool> isSteamTag,
-    });
-typedef $$TagsTableUpdateCompanionBuilder =
-    TagsCompanion Function({
-      Value<int> id,
-      Value<String> name,
-      Value<String> color,
-      Value<bool> isSteamTag,
-    });
+typedef $$TagsTableCreateCompanionBuilder = TagsCompanion Function({
+  Value<int> id,
+  required String name,
+  Value<String> color,
+  Value<bool> isSteamTag,
+});
+typedef $$TagsTableUpdateCompanionBuilder = TagsCompanion Function({
+  Value<int> id,
+  Value<String> name,
+  Value<String> color,
+  Value<bool> isSteamTag,
+});
 
 final class $$TagsTableReferences
     extends BaseReferences<_$AppDatabase, $TagsTable, TagEntry> {
@@ -2357,7 +2374,7 @@ final class $$TagsTableReferences
   static MultiTypedResultKey<$GameTagsTable, List<GameTagEntry>>
   _gameTagsRefsTable(_$AppDatabase db) => MultiTypedResultKey.fromTable(
     db.gameTags,
-    aliasName: $_aliasNameGenerator(db.tags.id, db.gameTags.tagId),
+    aliasName: 'tags__id__game_tags__tag_id',
   );
 
   $$GameTagsTableProcessedTableManager get gameTagsRefs {
@@ -2557,8 +2574,10 @@ class $$TagsTableTableManager
               ),
           withReferenceMapper: (p0) => p0
               .map(
-                (e) =>
-                    (e.readTable(table), $$TagsTableReferences(db, table, e)),
+                (e) => (
+                  e.readTable<$TagsTable, TagEntry>(table),
+                  $$TagsTableReferences(db, table, e),
+                ),
               )
               .toList(),
           prefetchHooksCallback: ({gameTagsRefs = false}) {
@@ -2569,10 +2588,11 @@ class $$TagsTableTableManager
               getPrefetchedDataCallback: (items) async {
                 return [
                   if (gameTagsRefs)
-                    await $_getPrefetchedData<
+                    await $_getPrefetchedDataByColumns<
                       TagEntry,
                       $TagsTable,
-                      GameTagEntry
+                      GameTagEntry,
+                      $GameTagsTable
                     >(
                       currentTable: table,
                       referencedTable: $$TagsTableReferences._gameTagsRefsTable(
@@ -2580,8 +2600,8 @@ class $$TagsTableTableManager
                       ),
                       managerFromTypedResult: (p0) =>
                           $$TagsTableReferences(db, table, p0).gameTagsRefs,
-                      referencedItemsForCurrentItem: (item, referencedItems) =>
-                          referencedItems.where((e) => e.tagId == item.id),
+                      currentColumn: 'id',
+                      referencedColumn: 'tag_id',
                       typedResults: items,
                     ),
                 ];
@@ -2606,26 +2626,23 @@ typedef $$TagsTableProcessedTableManager =
       TagEntry,
       PrefetchHooks Function({bool gameTagsRefs})
     >;
-typedef $$GameTagsTableCreateCompanionBuilder =
-    GameTagsCompanion Function({
-      required int gameId,
-      required int tagId,
-      Value<int> rowid,
-    });
-typedef $$GameTagsTableUpdateCompanionBuilder =
-    GameTagsCompanion Function({
-      Value<int> gameId,
-      Value<int> tagId,
-      Value<int> rowid,
-    });
+typedef $$GameTagsTableCreateCompanionBuilder = GameTagsCompanion Function({
+  required int gameId,
+  required int tagId,
+  Value<int> rowid,
+});
+typedef $$GameTagsTableUpdateCompanionBuilder = GameTagsCompanion Function({
+  Value<int> gameId,
+  Value<int> tagId,
+  Value<int> rowid,
+});
 
 final class $$GameTagsTableReferences
     extends BaseReferences<_$AppDatabase, $GameTagsTable, GameTagEntry> {
   $$GameTagsTableReferences(super.$_db, super.$_table, super.$_typedResult);
 
-  static $GamesTable _gameIdTable(_$AppDatabase db) => db.games.createAlias(
-    $_aliasNameGenerator(db.gameTags.gameId, db.games.id),
-  );
+  static $GamesTable _gameIdTable(_$AppDatabase db) =>
+      db.games.createAlias('game_tags__game_id__games__id');
 
   $$GamesTableProcessedTableManager get gameId {
     final $_column = $_itemColumn<int>('game_id')!;
@@ -2642,7 +2659,7 @@ final class $$GameTagsTableReferences
   }
 
   static $TagsTable _tagIdTable(_$AppDatabase db) =>
-      db.tags.createAlias($_aliasNameGenerator(db.gameTags.tagId, db.tags.id));
+      db.tags.createAlias('game_tags__tag_id__tags__id');
 
   $$TagsTableProcessedTableManager get tagId {
     final $_column = $_itemColumn<int>('tag_id')!;
@@ -2853,13 +2870,11 @@ class $$GameTagsTableTableManager
               $$GameTagsTableOrderingComposer($db: db, $table: table),
           createComputedFieldComposer: () =>
               $$GameTagsTableAnnotationComposer($db: db, $table: table),
-          updateCompanionCallback:
-              ({
-                Value<int> gameId = const Value.absent(),
-                Value<int> tagId = const Value.absent(),
-                Value<int> rowid = const Value.absent(),
-              }) =>
-                  GameTagsCompanion(gameId: gameId, tagId: tagId, rowid: rowid),
+          updateCompanionCallback: ({
+            Value<int> gameId = const Value.absent(),
+            Value<int> tagId = const Value.absent(),
+            Value<int> rowid = const Value.absent(),
+          }) => GameTagsCompanion(gameId: gameId, tagId: tagId, rowid: rowid),
           createCompanionCallback:
               ({
                 required int gameId,
@@ -2873,7 +2888,7 @@ class $$GameTagsTableTableManager
           withReferenceMapper: (p0) => p0
               .map(
                 (e) => (
-                  e.readTable(table),
+                  e.readTable<$GameTagsTable, GameTagEntry>(table),
                   $$GameTagsTableReferences(db, table, e),
                 ),
               )
@@ -2899,30 +2914,28 @@ class $$GameTagsTableTableManager
                     >
                   >(state) {
                     if (gameId) {
-                      state =
-                          state.withJoin(
-                                currentTable: table,
-                                currentColumn: table.gameId,
-                                referencedTable: $$GameTagsTableReferences
-                                    ._gameIdTable(db),
-                                referencedColumn: $$GameTagsTableReferences
-                                    ._gameIdTable(db)
-                                    .id,
-                              )
-                              as T;
+                      state = state.withJoin(
+                        currentTable: table,
+                        currentColumn: table.gameId,
+                        referencedTable: $$GameTagsTableReferences._gameIdTable(
+                          db,
+                        ),
+                        referencedColumn: $$GameTagsTableReferences
+                            ._gameIdTable(db)
+                            .id,
+                      ) as T;
                     }
                     if (tagId) {
-                      state =
-                          state.withJoin(
-                                currentTable: table,
-                                currentColumn: table.tagId,
-                                referencedTable: $$GameTagsTableReferences
-                                    ._tagIdTable(db),
-                                referencedColumn: $$GameTagsTableReferences
-                                    ._tagIdTable(db)
-                                    .id,
-                              )
-                              as T;
+                      state = state.withJoin(
+                        currentTable: table,
+                        currentColumn: table.tagId,
+                        referencedTable: $$GameTagsTableReferences._tagIdTable(
+                          db,
+                        ),
+                        referencedColumn: $$GameTagsTableReferences
+                            ._tagIdTable(db)
+                            .id,
+                      ) as T;
                     }
 
                     return state;
@@ -2950,22 +2963,20 @@ typedef $$GameTagsTableProcessedTableManager =
       GameTagEntry,
       PrefetchHooks Function({bool gameId, bool tagId})
     >;
-typedef $$BackupsTableCreateCompanionBuilder =
-    BackupsCompanion Function({
-      Value<int> id,
-      required String filename,
-      Value<DateTime> createdAt,
-      Value<String> label,
-      Value<int> sizeBytes,
-    });
-typedef $$BackupsTableUpdateCompanionBuilder =
-    BackupsCompanion Function({
-      Value<int> id,
-      Value<String> filename,
-      Value<DateTime> createdAt,
-      Value<String> label,
-      Value<int> sizeBytes,
-    });
+typedef $$BackupsTableCreateCompanionBuilder = BackupsCompanion Function({
+  Value<int> id,
+  required String filename,
+  Value<DateTime> createdAt,
+  Value<String> label,
+  Value<int> sizeBytes,
+});
+typedef $$BackupsTableUpdateCompanionBuilder = BackupsCompanion Function({
+  Value<int> id,
+  Value<String> filename,
+  Value<DateTime> createdAt,
+  Value<String> label,
+  Value<int> sizeBytes,
+});
 
 class $$BackupsTableFilterComposer
     extends Composer<_$AppDatabase, $BackupsTable> {
@@ -3120,7 +3131,16 @@ class $$BackupsTableTableManager
                 sizeBytes: sizeBytes,
               ),
           withReferenceMapper: (p0) => p0
-              .map((e) => (e.readTable(table), BaseReferences(db, table, e)))
+              .map(
+                (e) => (
+                  e.readTable<$BackupsTable, BackupEntry>(table),
+                  BaseReferences<_$AppDatabase, $BackupsTable, BackupEntry>(
+                    db,
+                    table,
+                    e,
+                  ),
+                ),
+              )
               .toList(),
           prefetchHooksCallback: null,
         ),

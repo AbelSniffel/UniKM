@@ -5,6 +5,7 @@ import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
+
 import 'package:cryptography/cryptography.dart';
 import 'package:device_info_plus/device_info_plus.dart';
 import 'package:flutter/foundation.dart';
@@ -13,62 +14,83 @@ import 'package:uuid/uuid.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../providers/app_providers.dart';
+import '../../features/sync/domain/sync_ports.dart';
+import '../../features/sync/domain/sync_revocation.dart';
+
+import '../constants/app_constants.dart';
 import '../database/database.dart';
 import '../models/device_sync_models.dart';
 import '../settings/settings_model.dart';
+import '../utils/format_utils.dart';
 import 'backup_service.dart';
 import 'database_switching.dart';
 import 'steam_service.dart';
 import 'sync_crypto.dart';
+import 'sync_entry_fingerprint.dart';
+import 'sync_frames.dart';
 import 'sync_payload_codec.dart';
+import 'logging.dart';
 
-class DeviceSyncException implements Exception {
-  const DeviceSyncException(this.message);
+export '../../features/sync/data/sync_firewall.dart'
+    show WindowsFirewallCheckResult, LinuxFirewallCheckResult;
 
-  final String message;
-
+class const DeviceSyncException(final String message) implements Exception {
   @override
   String toString() => message;
 }
 
-class DeviceSyncCodeCheckResult {
-  const DeviceSyncCodeCheckResult({
-    required this.reachable,
-    this.peer,
-    this.localDbName,
-    this.remoteDbName,
-    this.dbNameMismatch = false,
-    this.localRevision = 0,
-    this.remoteRevision = 0,
-    this.localKnownRemoteRevision = 0,
-    this.remoteKnownLocalRevision = 0,
-    this.localKnownRemoteSyncAtMillis = 0,
-    this.remoteKnownLocalSyncAtMillis = 0,
-    this.localSyncRevisionId = '',
-    this.remoteSyncRevisionId = '',
-    this.localDbTimestampMillis = 0,
-    this.remoteDbTimestampMillis = 0,
-    this.remoteReceiverSyncInFlight = false,
-  });
+/// Pairing stopped without failing: canceled, declined or timed out.
+/// [status] is the short outcome shown as the device sync status.
+class PairingEndedException extends DeviceSyncException {
+  const PairingEndedException.canceled()
+    : status = 'Pairing canceled.',
+      timedOut = false,
+      super('Pairing was canceled.');
 
-  final bool reachable;
-  final TrustedSyncPeer? peer;
-  final String? localDbName;
-  final String? remoteDbName;
-  final bool dbNameMismatch;
-  final int localRevision;
-  final int remoteRevision;
-  final int localKnownRemoteRevision;
-  final int remoteKnownLocalRevision;
-  final int localKnownRemoteSyncAtMillis;
-  final int remoteKnownLocalSyncAtMillis;
-  final String localSyncRevisionId;
-  final String remoteSyncRevisionId;
-  final int localDbTimestampMillis;
-  final int remoteDbTimestampMillis;
-  final bool remoteReceiverSyncInFlight;
+  const PairingEndedException.declined()
+    : status = 'Pairing request was declined.',
+      timedOut = false,
+      super('Pairing request was declined.');
+
+  const PairingEndedException.timedOut([
+    super.message =
+        'Pairing timed out. Confirm the code on both devices '
+        'within a minute.',
+  ]) : status = 'Pairing request timed out.',
+       timedOut = true;
+
+  final String status;
+
+  /// Neither device confirmed in time, which is shown as an error.
+  final bool timedOut;
+}
+
+class const DeviceSyncCodeCheckResult({
+  required final bool reachable,
+  final TrustedSyncPeer? peer,
+  final String? localDbName,
+  final String? remoteDbName,
+  final bool dbNameMismatch = false,
+  final int localRevision = 0,
+  final int remoteRevision = 0,
+  final int localKnownRemoteRevision = 0,
+  final int remoteKnownLocalRevision = 0,
+  final String localSyncRevisionId = '',
+  final String remoteSyncRevisionId = '',
+  final int localDbTimestampMillis = 0,
+  final int remoteDbTimestampMillis = 0,
+  final bool remoteReceiverSyncInFlight = false,
+  final String localContentDigest = '',
+  final String remoteContentDigest = '',
+  final int remoteSyncProtocol = 0,
+}) {
+  bool get hasContentDigests =>
+      localContentDigest.isNotEmpty && remoteContentDigest.isNotEmpty;
+  bool get digestMismatch =>
+      hasContentDigests && localContentDigest != remoteContentDigest;
 
   bool get hasConvergedSnapshot {
+    if (hasContentDigests) return localContentDigest == remoteContentDigest;
     if (localSyncRevisionId.isEmpty ||
         localSyncRevisionId != remoteSyncRevisionId) {
       return false;
@@ -83,130 +105,244 @@ class DeviceSyncCodeCheckResult {
       !hasConvergedSnapshot && localRevision > remoteKnownLocalRevision;
   bool get remoteHasChanges =>
       !hasConvergedSnapshot && remoteRevision > localKnownRemoteRevision;
-  bool get hasBidirectionalChanges => localHasChanges && remoteHasChanges;
   bool get matches =>
-      reachable && !dbNameMismatch && !localHasChanges && !remoteHasChanges;
+      reachable &&
+      !dbNameMismatch &&
+      !digestMismatch &&
+      !localHasChanges &&
+      !remoteHasChanges;
 }
 
-class WindowsFirewallCheckResult {
-  const WindowsFirewallCheckResult({
-    required this.available,
-    this.hasPrivateAllow = false,
-    this.hasPublicAllow = false,
-  });
-
-  final bool available;
-  final bool hasPrivateAllow;
-  final bool hasPublicAllow;
-
-  bool get fullyAllowed => hasPrivateAllow && hasPublicAllow;
+class const _PeerPingResult({
+  required final bool reachable,
+  final bool remoteTrusted = false,
+  final String? remoteDbName,
+  final int remoteRevision = 0,
+  final int remoteKnownLocalRevision = 0,
+  final String? remoteSyncRevisionId,
+  final int remoteDbTimestampMillis = 0,
+  final bool remoteReceiverSyncInFlight = false,
+  final String remoteContentDigest = '',
+  final int remoteSyncProtocol = 0,
+}) {
+  factory _PeerPingResult.fromPong(Map<String, dynamic> payload) =>
+      _PeerPingResult(
+        reachable: true,
+        remoteTrusted: payload['trusted'] == true,
+        remoteDbName: (payload['dbName'] as String?)?.trim(),
+        remoteRevision: _intOf(payload, 'localRevision'),
+        remoteKnownLocalRevision: _intOf(payload, 'peerKnownRevision'),
+        remoteSyncRevisionId: (payload['syncRevisionId'] as String?)?.trim(),
+        remoteDbTimestampMillis: _intOf(payload, 'dbTimestampMillis'),
+        remoteReceiverSyncInFlight: payload['receiverSyncInFlight'] == true,
+        remoteContentDigest: payload['contentDigest'] as String? ?? '',
+        remoteSyncProtocol: _intOf(payload, 'syncProtocol'),
+      );
 }
 
-class _PeerPingResult {
-  const _PeerPingResult({
-    required this.reachable,
-    this.remoteTrusted = false,
-    this.remoteDbName,
-    this.remoteRevision = 0,
-    this.remoteKnownLocalRevision = 0,
-    this.remoteKnownLocalSyncAtMillis = 0,
-    this.remoteSyncRevisionId,
-    this.remoteDbTimestampMillis = 0,
-    this.remoteReceiverSyncInFlight = false,
-  });
+class const _PendingPongState({
+  required final String expectedPeerId,
+  required final Completer<_PeerPingResult> completer,
+});
 
-  final bool reachable;
-  final bool remoteTrusted;
-  final String? remoteDbName;
-  final int remoteRevision;
-  final int remoteKnownLocalRevision;
-  final int remoteKnownLocalSyncAtMillis;
-  final String? remoteSyncRevisionId;
-  final int remoteDbTimestampMillis;
-  final bool remoteReceiverSyncInFlight;
+/// UTF-8 JSON bytes of a control packet or payload.
+Uint8List _jsonBytes(Object? value) => utf8.encode(jsonEncode(value));
+
+/// A payload's whole number at [key], or 0 when it is missing.
+int _intOf(Map<String, dynamic> payload, String key) =>
+    (payload[key] as num?)?.toInt() ?? 0;
+
+/// The [T] entries of a payload's list at [key]; empty when it is missing.
+Set<T> _setOf<T>(Map<String, dynamic> payload, String key) => {
+  ...(payload[key] as List? ?? const []).whereType<T>(),
+};
+
+/// An incoming pairing, held while this device's user compares codes.
+class _IncomingPairing {
+  /// Set once both devices know the code.
+  PendingPairRequest? request;
+  final decision = Completer<bool>();
+
+  /// This device stopped listening; the decision is then false.
+  bool canceled = false;
 }
 
-class _PendingPongState {
-  const _PendingPongState({
-    required this.expectedPeerId,
-    required this.completer,
-  });
+/// Which side of a session sends records: the initiator, the receiver, or
+/// both. Manual sync pushes or pulls; automatic sync exchanges.
+enum _SyncMode() {
+  exchange,
+  push,
+  pull;
 
-  final String expectedPeerId;
-  final Completer<_PeerPingResult> completer;
+  bool get initiatorSends => this != pull;
+  bool get initiatorReceives => this != push;
 }
 
-class _PairDecisionResponse {
-  const _PairDecisionResponse({
-    required this.accepted,
-    this.remoteStaticPubB64,
-    this.encryptedCodeProof,
-    this.declineReason,
-  });
+/// Emits [SyncProgressEvent]s for one transfer, throttled so byte counts do
+/// not flood the UI. Nothing is shown until the reporter is [visible].
+class _ProgressReporter(
+  final void Function(SyncEvent event) _emit, {
+  required var String title,
+  var bool visible = true,
+}) {
+  final String id = const Uuid().v4();
+  String _message = '';
+  double _progress = 0;
+  bool _ended = false;
+  DateTime _lastEmit = DateTime.fromMillisecondsSinceEpoch(0);
 
-  final bool accepted;
-  final String? remoteStaticPubB64;
-  final String? encryptedCodeProof;
-  final String? declineReason;
-}
+  static const Duration _minInterval = Duration(milliseconds: 150);
 
-class _PairAckResponse {
-  const _PairAckResponse({required this.accepted, this.remoteStaticPubB64});
+  void update(String message, double progress, {bool throttle = false}) {
+    if (_ended) return;
+    _message = message;
+    _progress = math.max(_progress, progress.clamp(0.0, 1.0));
+    final now = DateTime.now();
+    if (!visible || throttle && now.difference(_lastEmit) < _minInterval) {
+      return;
+    }
+    _lastEmit = now;
+    _emit(
+      SyncProgressEvent(
+        transferId: id,
+        title: title,
+        message: _message,
+        progress: _progress,
+      ),
+    );
+  }
 
-  final bool accepted;
-  final String? remoteStaticPubB64;
-}
-
-class _IncomingPairRequestState {
-  const _IncomingPairRequestState({
-    required this.requestId,
-    required this.peer,
-    required this.sourceAddress,
-    required this.replyPort,
-    required this.createdAt,
-    this.receiverAccepted = false,
-    this.initiatorStaticPubB64,
-    this.receiverStaticPubB64,
-    this.initiatorCommitAccepted = false,
-  });
-
-  final String requestId;
-  final DiscoveredSyncPeer peer;
-  final InternetAddress sourceAddress;
-  final int replyPort;
-  final DateTime createdAt;
-  final bool receiverAccepted;
-  final String? initiatorStaticPubB64;
-  final String? receiverStaticPubB64;
-  final bool initiatorCommitAccepted;
-
-  _IncomingPairRequestState copyWith({
-    bool? receiverAccepted,
-    String? initiatorStaticPubB64,
-    String? receiverStaticPubB64,
-    bool? initiatorCommitAccepted,
+  /// Maps [done] of [total] bytes onto the [from]–[to] share of the bar.
+  void bytes(
+    String verb,
+    int done,
+    int total, {
+    required double from,
+    required double to,
   }) {
-    return _IncomingPairRequestState(
-      requestId: requestId,
-      peer: peer,
-      sourceAddress: sourceAddress,
-      replyPort: replyPort,
-      createdAt: createdAt,
-      receiverAccepted: receiverAccepted ?? this.receiverAccepted,
-      initiatorStaticPubB64:
-          initiatorStaticPubB64 ?? this.initiatorStaticPubB64,
-      receiverStaticPubB64: receiverStaticPubB64 ?? this.receiverStaticPubB64,
-      initiatorCommitAccepted:
-          initiatorCommitAccepted ?? this.initiatorCommitAccepted,
+    if (total <= 0) return;
+    final fraction = (done / total).clamp(0.0, 1.0);
+    update(
+      '$verb ${formatFileSize(math.min(done, total))} of ${formatFileSize(total)}...',
+      from + (to - from) * fraction,
+      throttle: done < total,
+    );
+  }
+
+  /// Shows the reporter from now on, repeating the latest state.
+  void show() {
+    if (visible) return;
+    visible = true;
+    update(_message, _progress);
+  }
+
+  void finish(String message) => _end(message, failed: false);
+
+  void fail(String message) => _end(message, failed: true);
+
+  void _end(String message, {required bool failed}) {
+    if (_ended) return;
+    _ended = true;
+    if (!visible) return;
+    _emit(
+      SyncProgressEvent(
+        transferId: id,
+        title: title,
+        message: message,
+        progress: failed ? _progress : 1,
+        finished: !failed,
+        failed: failed,
+      ),
     );
   }
 }
 
-class DeviceSyncService {
-  DeviceSyncService({required this.ref}) : _codec = SyncPayloadCodec(ref: ref);
+/// Whether [fileName] is a plain database file name safe to create here.
+@visibleForTesting
+bool isValidSyncDatabaseFileName(String fileName) {
+  final trimmed = fileName.trim();
+  if (trimmed.isEmpty || trimmed == '.' || trimmed == '..') return false;
+  if (trimmed != p.basename(trimmed)) return false;
+  if (!kIsWeb && Platform.isWindows) {
+    if (RegExp(r'[<>:"/\\|?*]').hasMatch(trimmed)) return false;
+  }
+  if (!kIsWeb && Platform.isLinux) {
+    // NUL character is the only character not allowed in Linux filenames
+    if (trimmed.contains('\x00')) return false;
+  }
+  return true;
+}
 
-  final Ref ref;
-  final SyncPayloadCodec _codec;
+class DeviceSyncService({
+  required final Ref ref,
+  final int discoveryPort = defaultLanPort,
+  final int transferPort = SyncPorts.transfer,
+
+  /// Overrides where synced cover images are stored (tests use a temp folder).
+  final Future<Directory> Function()? imagesRoot,
+}) {
+  this {
+    _codec = _codecFor(() => ref.read(databaseProvider));
+  }
+
+  late final SyncPayloadCodec _codec;
+
+  SyncPayloadCodec _codecFor(AppDatabase? Function() getDatabase) =>
+      SyncPayloadCodec(getDatabase: getDatabase, imagesRoot: imagesRoot);
+  bool _foreground = true;
+  final _activeSyncSockets = <Socket>{};
+
+  Future<void> _foregroundChange = Future.value();
+
+  /// Applies lifecycle changes one at a time, in order. A quick hide and show
+  /// (hidden, then resumed) otherwise let the hide finish last and leave sync
+  /// stopped, the device invisible, while the app is open.
+  Future<void> setForeground(bool foreground) =>
+      _foregroundChange = _foregroundChange
+          .catchError((Object _) {})
+          .then((_) => _applyForeground(foreground));
+
+  Future<void> _applyForeground(bool foreground) async {
+    // Peers stop contacting a device that is going to the background.
+    if (!foreground && _foreground && _responderSocket != null) {
+      await _sendOffline(await _ensureDeviceId());
+    }
+    _foreground = foreground;
+    if (!foreground) {
+      for (final socket in _activeSyncSockets.toList()) {
+        socket.destroy();
+      }
+      _activeSyncSockets.clear();
+      await stopDiscoveryResponder();
+    }
+  }
+
+  Future<Socket> _connectSyncSocket(String host, int port) async {
+    if (!_foreground) throw const DeviceSyncException('Sync is paused.');
+    final socket = await Socket.connect(
+      host,
+      port,
+      timeout: const Duration(seconds: 10),
+    );
+    socket.setOption(SocketOption.tcpNoDelay, true);
+    if (!_foreground) {
+      socket.destroy();
+      throw const DeviceSyncException('Sync is paused.');
+    }
+    _trackSyncSocket(socket);
+    return socket;
+  }
+
+  void _trackSyncSocket(Socket socket) {
+    _activeSyncSockets.add(socket);
+    unawaited(
+      socket.done.then<void>(
+        (_) => _activeSyncSockets.remove(socket),
+        onError: (Object _) => _activeSyncSockets.remove(socket),
+      ),
+    );
+  }
+
   final StreamController<SyncEvent> _eventController =
       StreamController<SyncEvent>.broadcast();
 
@@ -214,56 +350,165 @@ class DeviceSyncService {
   /// Subscribe in [DeviceSyncNotifier] to update UI state atomically.
   Stream<SyncEvent> get syncEvents => _eventController.stream;
 
+  void _emitSyncEvent(SyncEvent event) {
+    if (!_eventController.isClosed && ref.mounted) _eventController.add(event);
+  }
+
+  void _reportTransfer(String message) =>
+      _emitSyncEvent(SyncTransferActivityEvent(active: true, message: message));
+
+  // Decoded settings are reused while their stored JSON is unchanged, so the
+  // many lookups during a sync, some inside transactions, skip re-parsing.
+  String? _trustedPeersJson;
+  List<TrustedSyncPeer> _trustedPeerList = const [];
+  Map<String, TrustedSyncPeer> _trustedById = const {};
+  String? _revocationJson;
+  SyncRevocationLedger? _revocationCache;
+
+  List<TrustedSyncPeer> get _trustedPeers {
+    final raw = _setting<String>(SettingsKeys.syncTrustedPeersJson);
+    if (raw != _trustedPeersJson) {
+      _trustedPeersJson = raw;
+      _trustedPeerList = decodeTrustedPeers(raw);
+      _trustedById = {for (final peer in _trustedPeerList) peer.id: peer};
+    }
+    return _trustedPeerList;
+  }
+
+  SyncRevocationLedger get _revocationLedger {
+    final raw =
+        ref.read(settingsProvider)[SettingsKeys.syncRevokedPeersJson]
+            as String?;
+    if (_revocationCache == null || raw != _revocationJson) {
+      _revocationJson = raw;
+      _revocationCache = SyncRevocationLedger.decode(raw);
+    }
+    return _revocationCache!;
+  }
+
+  bool _acceptFreshControl(Map<String, dynamic> payload, String peerId) {
+    final pairingId = _trustedPeerById(peerId)?.pairingId ?? '';
+    // Existing pairings can still accept their legacy authenticated removal.
+    if (pairingId.isEmpty && payload['messageId'] == null) return true;
+    return _controlReplayGuard.accept(
+      peerId: peerId,
+      pairingId: pairingId,
+      messageId: payload['messageId'] as String? ?? '',
+      issuedAtMillis: _intOf(payload, 'issuedAtMillis'),
+      nowMillis: DateTime.now().millisecondsSinceEpoch,
+    );
+  }
+
+  /// Direct hints are coalesced for a short burst. Lost UDP hints are repaired
+  /// by periodic anti-entropy; hints never apply records or advance cursors.
+  ///
+  /// [skipPeerId] already has the change (it came from that peer). A peer is
+  /// skipped only if every change in the burst came from it.
+  Future<void> notifyLocalDataChanged({String? skipPeerId}) async {
+    if (!_foreground || _responderSocket == null) return;
+    final skip = {?skipPeerId};
+    _signalSkip = _signalSkip?.intersection(skip) ?? skip;
+    _changeSignalTimer ??= Timer(const Duration(milliseconds: 40), () {
+      _changeSignalTimer = null;
+      final skipped = _signalSkip ?? const {};
+      _signalSkip = null;
+      unawaited(_sendChangeSignals(skipped));
+    });
+  }
+
+  Set<String>? _signalSkip;
+  ({int revision, String peerId})? _appliedRevision;
+
+  /// The peer whose records produced [revision], if it came from a sync.
+  /// That peer already has the change, so it is neither signalled nor
+  /// re-checked; other peers still are, so changes relay onward.
+  String? peerThatProduced(int revision) =>
+      _appliedRevision?.revision == revision ? _appliedRevision?.peerId : null;
+
+  Future<void> _sendChangeSignals(Set<String> skipped) async {
+    final socket = _responderSocket;
+    if (!_foreground || socket == null) return;
+    final localId = await _ensureDeviceId();
+    if (!_foreground || !ref.mounted) return;
+    final peers = _trustedPeers.where((peer) => !skipped.contains(peer.id));
+    await Future.wait(
+      peers.map((peer) async {
+        try {
+          final endpoint = _freshAnnouncedPeerById(peer.id);
+          final payload = await _attachControlAuthIfTrusted(
+            payload: {
+              'type': _changedType,
+              'protocol': _protocolVersion,
+              'from': _localIdentityMap(localId),
+              'messageId': _uuid.v4(),
+              'issuedAtMillis': DateTime.now().millisecondsSinceEpoch,
+            },
+            peerId: peer.id,
+          );
+          socket.send(
+            _jsonBytes(payload),
+            InternetAddress(endpoint?.host ?? peer.host),
+            endpoint?.port ?? peer.port,
+          );
+        } catch (_) {
+          // An offline peer catches up using its durable revision checkpoint.
+        }
+      }),
+    );
+  }
+
+  Future<void> dispose() async {
+    await setForeground(false);
+    await _eventController.close();
+  }
+
   /// Cached device name to avoid repeated async lookups
   String? _cachedDeviceName;
 
-  static const String _firewallAppRuleName = 'UniKM';
-  static const String _legacyUdpRuleName = 'UniKM Device Sync (UDP Discovery)';
-  static const String _legacyTcpRuleName = 'UniKM Device Sync (TCP Transfer)';
-
-  static const int defaultLanPort = 45871;
-  static const int _syncDataTcpPort = 45872;
-  static const int _protocolVersion = 1;
+  static const int defaultLanPort = SyncPorts.discovery;
+  // Require the rebuilt protocol for every control and transfer path.
+  static const int _protocolVersion = supportedDeviceSyncProtocol;
+  static const String _incompatibleSyncMessage =
+      'Update UniKM on both devices to use the reworked device sync.';
   static const Duration _discoveryWindow = Duration(milliseconds: 1200);
-  static const Duration _announceInterval = Duration(milliseconds: 2500);
-  static const Duration _pairRequestTimeout = Duration(seconds: 30);
-  static const Duration _pairCommitTimeout = Duration(seconds: 30);
-  static const Duration _pairFinalizeTimeout = Duration(seconds: 30);
-  static const Duration _pairRequestLifetime = Duration(seconds: 30);
+
+  /// How long an announced or discovered address is preferred over the saved one.
+  static const Duration _announceFreshness = Duration(minutes: 3);
+
+  /// How long either user has to compare the pairing codes and answer.
+  static const Duration _pairDecisionTimeout = Duration(seconds: 60);
+
+  /// How long one automatic pairing step may take.
+  static const Duration _pairStepTimeout = Duration(seconds: 10);
+
+  /// Version of the pairing exchange, separate from the sync protocol.
+  static const int _pairVersion = 1;
   static const String _discoverType = 'unikm_sync_discover';
   static const String _discoverResponseType = 'unikm_sync_discover_response';
   static const String _announceType = 'unikm_sync_announce';
-  static const String _pairRequestType = 'unikm_sync_pair_request';
-  static const String _pairReceiverDecisionType =
-      'unikm_sync_pair_receiver_decision';
-  static const String _pairCommitType = 'unikm_sync_pair_commit';
-  static const String _pairCommitAckType = 'unikm_sync_pair_commit_ack';
-  static const String _pairFinalizeType = 'unikm_sync_pair_finalize';
-  static const String _pairFinalizeAckType = 'unikm_sync_pair_finalize_ack';
-  static const String _pairCancelType = 'unikm_sync_pair_cancel';
-  static const String _pairCodeRejectedType = 'unikm_sync_pair_code_rejected';
+  static const String _offlineType = 'unikm_sync_offline';
   static const String _syncPingType = 'unikm_sync_ping';
   static const String _syncPongType = 'unikm_sync_pong';
   static const String _untrustType = 'unikm_sync_untrust';
+  static const String _changedType = 'unikm_sync_changed';
   static const String _controlAuthAlg = 'x25519-hmac-sha256-v1';
-  static const String _pairCodeProofAlg = 'x25519-aesgcm-v1';
   static const Duration _syncPingTimeout = Duration(milliseconds: 1500);
   static const _uuid = Uuid();
   static final X25519 _x25519 = X25519();
-  static final Hkdf _pairProofHkdf = Hkdf(
-    hmac: Hmac.sha256(),
-    outputLength: 32,
-  );
 
   RawDatagramSocket? _responderSocket;
+  Future<void>? _responderStartup;
+  Future<void>? _serverStartup;
+  int _networkEpoch = 0;
   StreamSubscription<RawSocketEvent>? _responderSub;
-  Timer? _announceTimer;
-  final Map<String, _IncomingPairRequestState> _pendingPairRequests = {};
+  _IncomingPairing? _incomingPairing;
+  final Map<String, Completer<void>> _outgoingPairCancellations = {};
   final Map<String, DiscoveredSyncPeer> _announcedPeers = {};
 
   /// Timestamp of the last announce received per peer, used to expire stale
   /// cache entries when a device goes offline.
   final Map<String, DateTime> _announcedPeersSeenAt = {};
+  final Map<String, DateTime> _offlinePeersSeenAt = {};
 
   /// Completers waiting for a pong reply routed through the responder socket.
   final Map<String, _PendingPongState> _pendingPongs = {};
@@ -272,113 +517,113 @@ class DeviceSyncService {
   /// True while an incoming (receiver-role) sync is being handled.  Used by
   /// [DeviceSyncNotifier] to suppress competing initiator syncs that would
   /// race to overwrite the revision ID adopted from the incoming sender.
-  bool _receiverSyncInFlight = false;
+  int _incomingSyncCount = 0;
+  bool get _receiverSyncInFlight => _incomingSyncCount > 0;
   bool get isReceiverSyncInFlight => _receiverSyncInFlight;
+  final _controlReplayGuard = SyncControlReplayGuard();
+  Future<SimpleKeyPair>? _staticKeyFuture;
+  final Map<String, Future<SecretKey>> _controlKeys = {};
+  Timer? _changeSignalTimer;
 
   SyncDeviceType _currentDeviceType() {
-    if (kIsWeb) {
-      return SyncDeviceType.web;
-    }
-    if (Platform.isAndroid || Platform.isIOS) {
-      return SyncDeviceType.mobile;
-    }
+    if (kIsWeb) return SyncDeviceType.web;
+    if (Platform.isAndroid || Platform.isIOS) return SyncDeviceType.mobile;
     if (Platform.isWindows || Platform.isMacOS || Platform.isLinux) {
       return SyncDeviceType.desktop;
     }
     return SyncDeviceType.unknown;
   }
 
-  String _defaultDeviceName(SyncDeviceType type) {
-    return switch (type) {
-      SyncDeviceType.mobile => 'Mobile Device',
-      SyncDeviceType.desktop => 'Desktop Device',
-      SyncDeviceType.web => 'UniKM Web',
-      SyncDeviceType.unknown => 'UniKM Device',
-    };
-  }
+  String _defaultDeviceName(SyncDeviceType type) => switch (type) {
+    SyncDeviceType.mobile => 'Mobile Device',
+    SyncDeviceType.desktop => 'Desktop Device',
+    SyncDeviceType.web => 'UniKM Web',
+    SyncDeviceType.unknown => 'UniKM Device',
+  };
+
+  static const _placeholderNames = {
+    'localhost',
+    '127.0.0.1',
+    '::1',
+    '0.0.0.0',
+    'unknown',
+    'device',
+  };
 
   bool _isPlaceholderName(String? value) {
     final normalized = value?.trim().toLowerCase() ?? '';
-    if (normalized.isEmpty) {
-      return true;
-    }
-    return normalized == 'localhost' ||
-        normalized == '127.0.0.1' ||
-        normalized == '::1' ||
-        normalized == '0.0.0.0' ||
-        normalized == 'unknown' ||
-        normalized == 'device';
+    return normalized.isEmpty || _placeholderNames.contains(normalized);
   }
 
+  /// The first of [names] that is a real device name, trimmed.
+  String? _firstRealName(Iterable<String?> names) =>
+      names.where((name) => !_isPlaceholderName(name)).firstOrNull?.trim();
+
   String _normalizeDeviceName(String? value, {SyncDeviceType? fallbackType}) {
-    if (!_isPlaceholderName(value)) {
-      return value!.trim();
-    }
+    if (!_isPlaceholderName(value)) return value!.trim();
     return _defaultDeviceName(fallbackType ?? SyncDeviceType.unknown);
   }
 
-  Map<String, dynamic> _localIdentityMap(String deviceId) {
-    return {
-      'id': deviceId,
-      'name': _currentDeviceName(),
-      'deviceType': syncDeviceTypeToWire(_currentDeviceType()),
-    };
-  }
+  Map<String, dynamic> _localIdentityMap(String deviceId) => {
+    'id': deviceId,
+    'name': _currentDeviceName(),
+    'deviceType': syncDeviceTypeToWire(_currentDeviceType()),
+    'port': discoveryPort,
+    'transferPort': transferPort,
+  };
 
-  Future<Map<String, dynamic>> _getLocalSyncStateForPeer(String peerId) async {
+  /// This device's sync state, and what it last heard from [peerId].
+  Future<
+    ({
+      int revision,
+      int dbTimestamp,
+      int peerKnownRevision,
+      String contentDigest,
+    })
+  >
+  _localSyncStateForPeer(String peerId) async {
     final db = ref.read(databaseProvider);
-    final localRevision = db == null ? 0 : await db.getLocalSyncRevision();
-    final localDbTimestamp = db == null
-        ? 0
-        : await db.getSyncDbTimestampMillis();
-    final checkpoint = db == null
-        ? null
-        : await db.getPeerSyncCheckpoint(peerId);
-    return {
-      'localRevision': localRevision,
-      'localDbTimestamp': localDbTimestamp,
-      'peerKnownRevision': (checkpoint?['lastRevision'] as int?) ?? 0,
-      'peerKnownSyncAt': (checkpoint?['lastSyncAt'] as int?) ?? 0,
-    };
+    if (db == null) {
+      return (
+        revision: 0,
+        dbTimestamp: 0,
+        peerKnownRevision: 0,
+        contentDigest: '',
+      );
+    }
+    final checkpoint = await db.getPeerSyncCheckpoint(peerId);
+    return (
+      revision: await db.getLocalSyncRevision(),
+      dbTimestamp: await db.getSyncDbTimestampMillis(),
+      peerKnownRevision: checkpoint?['lastRevision'] as int? ?? 0,
+      contentDigest: await _codec.getDatasetDigest(),
+    );
   }
 
   Future<DeviceSyncSnapshot> loadSnapshot() async {
     final settings = ref.read(settingsProvider);
-    final configuredDeviceId =
-        (settings[SettingsKeys.syncDeviceId] as String?) ??
-        DefaultSettings.syncDeviceId;
-    final deviceId = configuredDeviceId.isEmpty
-        ? _uuid.v4()
-        : configuredDeviceId;
+    final deviceId = await _ensureDeviceId();
 
-    final trustedPeers = decodeTrustedPeers(
-      (settings[SettingsKeys.syncTrustedPeersJson] as String?) ??
-          DefaultSettings.syncTrustedPeersJson,
+    final trustedPeers = _trustedPeers;
+
+    final lastSyncIso = readSetting<String>(
+      settings,
+      SettingsKeys.syncLastSyncAtIso,
     );
-
-    final lastSyncIso =
-        (settings[SettingsKeys.syncLastSyncAtIso] as String?) ??
-        DefaultSettings.syncLastSyncAtIso;
-
-    final enabled =
-        (settings[SettingsKeys.syncEnabled] as bool?) ??
-        DefaultSettings.syncEnabled;
+    final enabled = readSetting<bool>(settings, SettingsKeys.syncEnabled);
 
     // Refresh device name on load
     await refreshDeviceName();
 
-    if (enabled) {
+    if (enabled && _foreground) {
       await ensureDiscoveryResponder(deviceId: deviceId);
-      _startAnnounceLoop(deviceId);
+      _announceOnline(deviceId);
     } else {
       await stopDiscoveryResponder();
     }
 
     return DeviceSyncSnapshot(
       enabled: enabled,
-      autoOnStartup:
-          (settings[SettingsKeys.syncAutoOnStartup] as bool?) ??
-          DefaultSettings.syncAutoOnStartup,
       deviceId: deviceId,
       status: DeviceSyncStatus.idle,
       trustedPeers: trustedPeers,
@@ -387,87 +632,49 @@ class DeviceSyncService {
       lastSyncAt: lastSyncIso.isEmpty ? null : DateTime.tryParse(lastSyncIso),
       lastTrustedPeerId:
           (settings[SettingsKeys.syncLastTrustedPeerId] as String?)?.trim(),
-      statusMessage: null,
     );
   }
 
   Future<List<DiscoveredSyncPeer>> discoverPeers() async {
-    if (kIsWeb) {
-      return const [];
-    }
+    if (!_foreground) return const [];
+    if (kIsWeb) return const [];
 
     final deviceId = await _ensureDeviceId();
     await ensureDiscoveryResponder(deviceId: deviceId);
 
+    final scanStartedAt = DateTime.now();
     final discoveredById = <String, DiscoveredSyncPeer>{};
     RawDatagramSocket? socket;
     StreamSubscription<RawSocketEvent>? listenSub;
     try {
-      socket = await RawDatagramSocket.bind(
-        InternetAddress.anyIPv4,
-        0,
-        reuseAddress: true,
-        reusePort: false,
-      );
+      socket = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
 
       socket.broadcastEnabled = true;
 
       listenSub = socket.listen((event) {
-        if (event != RawSocketEvent.read) {
-          return;
-        }
-        final datagram = socket?.receive();
-        if (datagram == null) {
-          return;
-        }
-
-        final payload = _decodePacket(datagram.data);
-        if (payload == null) {
-          return;
-        }
+        final packet = _receivePacket(socket!, event);
+        if (packet == null) return;
+        final (:datagram, :payload) = packet;
 
         final type = payload['type'];
-        if (type != _discoverResponseType && type != _announceType) {
-          return;
-        }
-
-        final from = payload['from'];
-        if (from is! Map) {
-          return;
-        }
-
-        final fromMap = Map<String, dynamic>.from(from);
-        final peerId = (fromMap['id'] as String?)?.trim() ?? '';
-        if (peerId.isEmpty || peerId == deviceId) {
-          return;
-        }
-
-        final peerName = (fromMap['name'] as String?)?.trim();
-        final peerType = syncDeviceTypeFromWire(
-          fromMap['deviceType'] as String? ?? fromMap['device_type'] as String?,
+        if (type != _discoverResponseType && type != _announceType) return;
+        // A reply may name the address to use; otherwise it is the sender's.
+        final host = (payload['host'] as String?)?.trim() ?? '';
+        final peer = _peerFromPacket(
+          payload,
+          deviceId,
+          host.isEmpty ? datagram.address.address : host,
         );
-        final host = (payload['host'] as String?)?.trim();
-        final port = (payload['port'] as num?)?.toInt() ?? defaultLanPort;
+        if (peer != null) discoveredById[peer.id] = peer;
+        // A failed send closes this socket; the scan just finds fewer devices.
+      }, onError: (Object _) {});
 
-        discoveredById[peerId] = DiscoveredSyncPeer(
-          id: peerId,
-          name: _normalizeDeviceName(peerName, fallbackType: peerType),
-          host: (host == null || host.isEmpty)
-              ? datagram.address.address
-              : host,
-          port: port,
-          deviceType: peerType,
-        );
+      final discoverPacket = _jsonBytes({
+        'type': _discoverType,
+        'protocol': _protocolVersion,
+        'from': _localIdentityMap(deviceId),
+        'replyPort': socket.port,
       });
-
-      final discoverPacket = utf8.encode(
-        jsonEncode({
-          'type': _discoverType,
-          'protocol': _protocolVersion,
-          'from': _localIdentityMap(deviceId),
-          'replyPort': socket.port,
-        }),
-      );
 
       socket.send(
         discoverPacket,
@@ -486,548 +693,528 @@ class DeviceSyncService {
     // discover packets directly). Only include entries that are fresh — older
     // than 6× the announce interval (15 s) means the device has gone silent.
     final now = DateTime.now();
-    final announceExpiry = _announceInterval * 6;
     for (final entry in _announcedPeers.entries) {
       final seenAt = _announcedPeersSeenAt[entry.key];
-      if (seenAt == null || now.difference(seenAt) > announceExpiry) continue;
+      if (seenAt == null || now.difference(seenAt) > _announceFreshness) {
+        continue;
+      }
       discoveredById.putIfAbsent(entry.key, () => entry.value);
     }
+    // A shutdown packet can arrive while this scan is still collecting replies.
+    discoveredById.removeWhere((id, _) {
+      final offlineAt = _offlinePeersSeenAt[id];
+      return offlineAt != null && offlineAt.isAfter(scanStartedAt);
+    });
     // Remove stale self-entry if device ID was already known
     discoveredById.remove(deviceId);
 
     return discoveredById.values.toList(growable: false);
   }
 
-  String _generatePairVerificationCode() {
-    final value = math.Random.secure().nextInt(1000000);
-    return value.toString().padLeft(6, '0');
+  // ── Pairing ──────────────────────────────────────────────────────────────
+  //
+  // Pairing runs over one TCP connection to the receiver's transfer port:
+  //   1. Initiator → receiver: its static key and a hash committing to a
+  //      random nonce it keeps secret for now.
+  //   2. Receiver → initiator: its static key and its own random nonce.
+  //   3. Initiator → receiver: the committed nonce, which the receiver checks.
+  // Both devices then show a 6-digit code derived from both keys and both
+  // nonces. Each side fixed its nonce before learning the other's, so a device
+  // in the middle that substitutes keys cannot make the two codes match except
+  // by a one-in-a-million guess. Each user confirms the codes match:
+  //   4. Receiver → initiator: its user's decision.
+  //   5. Initiator → receiver: its user's confirmation. The receiver saves
+  //      trust and answers, and the initiator saves trust on that answer.
+  // Steps 4 and 5 and the answer are MACed with the exchanged static keys.
+
+  bool get _syncEnabled => _setting(SettingsKeys.syncEnabled);
+
+  static List<int> _randomBytes(int length) {
+    final random = math.Random.secure();
+    return List<int>.generate(length, (_) => random.nextInt(256));
   }
 
-  Future<SecretKey> _derivePairCodeProofKey({
-    required String requestId,
-    required String remoteStaticPubB64,
-  }) async {
-    final remote = remoteStaticPubB64.trim();
-    if (remote.isEmpty) {
-      throw const DeviceSyncException(
-        'Pair verification key is unavailable. Update UniKM on both devices and retry.',
-      );
+  /// [value] decoded from base64 when it is exactly 32 bytes, else null.
+  static List<int>? _decode32(Object? value) {
+    if (value is! String) return null;
+    try {
+      final bytes = base64.decode(value);
+      return bytes.length == 32 ? bytes : null;
+    } on FormatException {
+      return null;
     }
-
-    final localStaticPair = await _getOrGenerateStaticKeyPair();
-    final remoteStaticPub = SyncCrypto.publicKeyFromBase64(remote);
-    final shared = await _x25519.sharedSecretKey(
-      keyPair: localStaticPair,
-      remotePublicKey: remoteStaticPub,
-    );
-    final sharedBytes = await shared.extractBytes();
-    return _pairProofHkdf.deriveKey(
-      secretKey: SecretKey(sharedBytes),
-      nonce: utf8.encode('pair-code-proof|$requestId'),
-      info: utf8.encode('unikm_pair_code_proof_v1'),
-    );
   }
 
-  Future<String> _encryptPairCodeProof({
+  static Future<List<int>> _pairCommitment(
+    List<int> nonce,
+    List<int> spub,
+  ) async => (await Sha256().hash([...nonce, ...spub])).bytes;
+
+  /// The code both devices show. It covers everything the exchange fixed, so
+  /// it matches only when each device received the other's real key.
+  static Future<String> _pairingCode({
     required String requestId,
-    required String remoteStaticPubB64,
-    required String verificationCode,
+    required List<int> initiatorSpub,
+    required List<int> receiverSpub,
+    required List<int> initiatorNonce,
+    required List<int> receiverNonce,
   }) async {
-    final key = await _derivePairCodeProofKey(
-      requestId: requestId,
-      remoteStaticPubB64: remoteStaticPubB64,
-    );
-    return SyncCrypto.encrypt(verificationCode, key);
+    final digest = await Sha256().hash([
+      ...utf8.encode('unikm-pair-code-v1|$requestId|'),
+      ...initiatorSpub,
+      ...receiverSpub,
+      ...initiatorNonce,
+      ...receiverNonce,
+    ]);
+    final b = digest.bytes;
+    final value = ((b[0] * 256 + b[1]) * 256 + b[2]) * 256 + b[3];
+    return (value % 1000000).toString().padLeft(6, '0');
   }
 
-  Future<String> _decryptPairCodeProof({
-    required String requestId,
-    required String remoteStaticPubB64,
-    required String encryptedCodeProof,
-  }) async {
-    final key = await _derivePairCodeProofKey(
-      requestId: requestId,
-      remoteStaticPubB64: remoteStaticPubB64,
-    );
-    return SyncCrypto.decrypt(encryptedCodeProof, key);
+  /// Writes [message] as one JSON line, as pairing and handshakes do.
+  static Future<void> _sendJsonLine(
+    Socket socket,
+    Map<String, dynamic> message,
+  ) {
+    socket.add(utf8.encode('${jsonEncode(message)}\n'));
+    return socket.flush();
   }
 
+  /// The next pairing message, or null when the connection closed, went
+  /// silent for [timeout], or sent something that is not a JSON object.
+  static Future<Map<String, dynamic>?> _readPairMessage(
+    SyncByteReader reader,
+    Duration timeout,
+  ) async {
+    try {
+      final line = await reader.readLine(timeout: timeout);
+      if (line == null || line.isEmpty) return null;
+      final decoded = jsonDecode(line);
+      return decoded is Map<String, dynamic> ? decoded : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// The incoming request waiting for this device's user, if any.
   List<PendingPairRequest> getPendingPairRequests() {
-    _evictExpiredPairRequests();
-    return _pendingPairRequests.values
-        .where((e) => !e.receiverAccepted)
-        .map(
-          (e) => PendingPairRequest(
-            requestId: e.requestId,
-            peer: e.peer,
-            requestedAt: e.createdAt,
-          ),
-        )
-        .toList(growable: false)
-      ..sort((a, b) => b.requestedAt.compareTo(a.requestedAt));
+    final pairing = _incomingPairing;
+    final request = pairing?.request;
+    if (request == null || pairing!.decision.isCompleted) return const [];
+    return [request];
   }
 
+  /// Pairs with [peer]. [confirmCode] is called with the code both devices
+  /// show and completes with whether this device's user confirmed that the
+  /// codes match. [onUserCancel] ends pairing at any point before it is done.
   Future<TrustedSyncPeer> requestPairing(
     DiscoveredSyncPeer peer, {
-    void Function(String verificationCode)? showVerificationCode,
+    required Future<bool> Function(String code) confirmCode,
     Future<void>? onUserCancel,
   }) async {
-    final enabled =
-        (ref.read(settingsProvider)[SettingsKeys.syncEnabled] as bool?) ??
-        DefaultSettings.syncEnabled;
-    if (!enabled) {
+    if (!_syncEnabled) {
       throw const DeviceSyncException('Enable device sync before pairing.');
     }
-
+    if (!peer.isSyncCompatible) {
+      throw const DeviceSyncException(_incompatibleSyncMessage);
+    }
     final localDeviceId = await _ensureDeviceId();
     await ensureDiscoveryResponder(deviceId: localDeviceId);
 
     final requestId = _uuid.v4();
-    final localStaticPair = await _getOrGenerateStaticKeyPair();
-    final localStaticPub = await localStaticPair.extractPublicKey();
-    final localStaticPubB64 = base64.encode(localStaticPub.bytes);
-    final verificationCode = _generatePairVerificationCode();
-
-    final socket = await RawDatagramSocket.bind(
-      InternetAddress.anyIPv4,
-      0,
-      reuseAddress: true,
-      reusePort: false,
+    final canceled = Completer<void>();
+    _outgoingPairCancellations[requestId] = canceled;
+    unawaited(
+      onUserCancel?.then((_) {
+        if (!canceled.isCompleted) canceled.complete();
+      }),
     );
-
-    final pendingDecisionResponses = Queue<_PairDecisionResponse>();
-    Completer<void>? decisionAvailable;
-
-    Future<_PairDecisionResponse> waitForReceiverDecision() async {
-      if (pendingDecisionResponses.isNotEmpty) {
-        return pendingDecisionResponses.removeFirst();
+    void requireActive() {
+      if (canceled.isCompleted ||
+          !_foreground ||
+          !ref.mounted ||
+          !_syncEnabled) {
+        throw const PairingEndedException.canceled();
       }
-
-      final signal = Completer<void>();
-      decisionAvailable = signal;
-
-      if (pendingDecisionResponses.isNotEmpty) {
-        decisionAvailable = null;
-        return pendingDecisionResponses.removeFirst();
-      }
-
-      await signal.future;
-      decisionAvailable = null;
-
-      if (pendingDecisionResponses.isEmpty) {
-        return waitForReceiverDecision();
-      }
-      return pendingDecisionResponses.removeFirst();
     }
 
-    final commitAckCompleter = Completer<_PairAckResponse>();
-    final finalizeAckCompleter = Completer<_PairAckResponse>();
+    /// [step], unless pairing is canceled first.
+    Future<T> orCancel<T>(Future<T> step) => Future.any([
+      step,
+      canceled.future.then<T>(
+        (_) => throw const PairingEndedException.canceled(),
+      ),
+    ]);
 
-    StreamSubscription<RawSocketEvent>? sub;
-    sub = socket.listen((event) {
-      if (event != RawSocketEvent.read) {
-        return;
-      }
-      final datagram = socket.receive();
-      if (datagram == null) {
-        return;
-      }
-
-      final payload = _decodePacket(datagram.data);
-      if (payload == null) {
-        return;
-      }
-
-      final incomingRequestId = (payload['requestId'] as String?)?.trim();
-      if (incomingRequestId != requestId) {
-        return;
-      }
-
-      final from = payload['from'];
-      if (from is! Map) {
-        return;
-      }
-      final fromMap = Map<String, dynamic>.from(from);
-      final fromId = (fromMap['id'] as String?)?.trim() ?? '';
-      if (fromId != peer.id) {
-        return;
-      }
-      if (datagram.address.address != peer.host) {
-        return;
-      }
-
-      final type = payload['type'];
-      if (type == _pairReceiverDecisionType) {
-        pendingDecisionResponses.add(
-          _PairDecisionResponse(
-            accepted: payload['accepted'] == true,
-            remoteStaticPubB64: (payload['spub'] as String?)?.trim(),
-            encryptedCodeProof: (payload['proof'] as String?)?.trim(),
-            declineReason: (payload['reason'] as String?)?.trim(),
-          ),
-        );
-        if (decisionAvailable != null && !decisionAvailable!.isCompleted) {
-          decisionAvailable!.complete();
-        }
-        decisionAvailable = null;
-        return;
-      }
-      if (type == _pairCommitAckType && !commitAckCompleter.isCompleted) {
-        commitAckCompleter.complete(
-          _PairAckResponse(
-            accepted: payload['accepted'] == true,
-            remoteStaticPubB64: (payload['spub'] as String?)?.trim(),
-          ),
-        );
-        return;
-      }
-      if (type == _pairFinalizeAckType && !finalizeAckCompleter.isCompleted) {
-        finalizeAckCompleter.complete(
-          _PairAckResponse(
-            accepted: payload['accepted'] == true,
-            remoteStaticPubB64: (payload['spub'] as String?)?.trim(),
-          ),
-        );
-      }
-    });
+    Socket? socket;
+    SyncByteReader? reader;
+    var remoteSpub = '';
+    var confirmSent = false;
     try {
-      final pairRequestPacket = utf8.encode(
-        jsonEncode({
-          'type': _pairRequestType,
-          'protocol': _protocolVersion,
-          'requestId': requestId,
-          'replyPort': socket.port,
-          'spub': localStaticPubB64,
-          'proofAlg': _pairCodeProofAlg,
-          'from': _localIdentityMap(localDeviceId),
-        }),
-      );
-      socket.send(pairRequestPacket, InternetAddress(peer.host), peer.port);
-
-      // Show code to sender now that request has been sent
-      showVerificationCode?.call(verificationCode);
-
-      // Keep waiting for receiver decisions until code verification succeeds,
-      // the sender cancels, or the request is declined/times out.
-      final Future<Object?> cancelFuture =
-          onUserCancel ?? Future<void>.delayed(const Duration(days: 365));
-      var remoteDecisionSpub = '';
-
-      while (true) {
-        final decision =
-            (await Future.any<Object?>([
-                  waitForReceiverDecision().timeout(
-                    _pairRequestTimeout,
-                    onTimeout: () => const _PairDecisionResponse(
-                      accepted: false,
-                      declineReason: 'timeout',
-                    ),
-                  ),
-                  cancelFuture.then(
-                    (_) => const _PairDecisionResponse(
-                      accepted: false,
-                      declineReason: 'user_cancel',
-                    ),
-                  ),
-                ]))
-                as _PairDecisionResponse;
-
-        if (!decision.accepted) {
-          await _sendPairCancel(
-            peer: peer,
-            requestId: requestId,
-            localDeviceId: localDeviceId,
-          );
-          final reason = (decision.declineReason ?? '').toLowerCase();
-          if (reason.contains('user_cancel') || reason.contains('cancel')) {
-            throw const DeviceSyncException('Pairing was canceled.');
-          }
-          if (reason.contains('timeout')) {
-            throw const DeviceSyncException(
-              'Pairing request timed out after 30 seconds.',
-            );
-          }
-          throw const DeviceSyncException('Pairing request was declined.');
-        }
-
-        final incomingRemoteSpub = (decision.remoteStaticPubB64 ?? '').trim();
-        if (incomingRemoteSpub.isEmpty) {
-          await _sendPairCancel(
-            peer: peer,
-            requestId: requestId,
-            localDeviceId: localDeviceId,
-          );
-          throw const DeviceSyncException(
-            'Remote device did not provide a pairing verification key. Update UniKM on both devices and retry.',
-          );
-        }
-
-        if (remoteDecisionSpub.isEmpty) {
-          remoteDecisionSpub = incomingRemoteSpub;
-        } else if (incomingRemoteSpub != remoteDecisionSpub) {
-          await _sendPairCancel(
-            peer: peer,
-            requestId: requestId,
-            localDeviceId: localDeviceId,
-          );
-          throw const DeviceSyncException(
-            'Remote pairing identity changed during code verification. Retry pairing.',
-          );
-        }
-
-        final encryptedProof = (decision.encryptedCodeProof ?? '').trim();
-        if (encryptedProof.isEmpty) {
-          await _sendPairCancel(
-            peer: peer,
-            requestId: requestId,
-            localDeviceId: localDeviceId,
-          );
-          throw const DeviceSyncException(
-            'Remote device did not return a pairing verification proof.',
-          );
-        }
-
-        final enteredCode = await _decryptPairCodeProof(
-          requestId: requestId,
-          remoteStaticPubB64: remoteDecisionSpub,
-          encryptedCodeProof: encryptedProof,
-        );
-        if (enteredCode.trim() != verificationCode) {
-          // Let the receiver submit the code again without tearing down the
-          // entire pairing session, and explicitly notify them to clear/retry.
-          await _sendPairCodeRejected(
-            peer: peer,
-            requestId: requestId,
-            localDeviceId: localDeviceId,
-          );
-          continue;
-        }
-
-        break;
-      }
-
-      final pairCommitPacket = utf8.encode(
-        jsonEncode({
-          'type': _pairCommitType,
-          'protocol': _protocolVersion,
-          'requestId': requestId,
-          'replyPort': socket.port,
-          'spub': localStaticPubB64,
-          'ok': true,
-          'from': _localIdentityMap(localDeviceId),
-        }),
-      );
-      socket.send(pairCommitPacket, InternetAddress(peer.host), peer.port);
-
-      final commitAck = await commitAckCompleter.future.timeout(
-        _pairCommitTimeout,
-        onTimeout: () => const _PairAckResponse(accepted: false),
-      );
-      if (!commitAck.accepted) {
-        await _sendPairCancel(
-          peer: peer,
-          requestId: requestId,
-          localDeviceId: localDeviceId,
-        );
-        throw const DeviceSyncException(
-          'Pairing handshake timed out before receiver confirmation.',
-        );
-      }
-
-      final remoteCommitAckSpub = (commitAck.remoteStaticPubB64 ?? '').trim();
-      if (remoteCommitAckSpub.isNotEmpty &&
-          remoteCommitAckSpub != remoteDecisionSpub) {
-        await _sendPairCancel(
-          peer: peer,
-          requestId: requestId,
-          localDeviceId: localDeviceId,
-        );
-        throw const DeviceSyncException(
-          'Remote pairing identity changed during confirmation. Retry pairing.',
-        );
-      }
-
-      final pairFinalizePacket = utf8.encode(
-        jsonEncode({
-          'type': _pairFinalizeType,
-          'protocol': _protocolVersion,
-          'requestId': requestId,
-          'replyPort': socket.port,
-          'spub': localStaticPubB64,
-          'ok': true,
-          'from': _localIdentityMap(localDeviceId),
-        }),
-      );
-      socket.send(pairFinalizePacket, InternetAddress(peer.host), peer.port);
-
-      final finalizeAck = await finalizeAckCompleter.future.timeout(
-        _pairFinalizeTimeout,
-        onTimeout: () => const _PairAckResponse(accepted: false),
-      );
-      if (!finalizeAck.accepted) {
-        await _sendPairCancel(
-          peer: peer,
-          requestId: requestId,
-          localDeviceId: localDeviceId,
-        );
-        await _sendUntrustPacket(
-          TrustedSyncPeer(
-            id: peer.id,
-            name: peer.name,
-            host: peer.host,
-            port: peer.port,
-            deviceType: peer.deviceType,
-            fingerprint: remoteDecisionSpub,
+      requireActive();
+      final connection = await orCancel<Socket>(
+        _connectSyncSocket(
+          peer.host,
+          peer.transferPort ?? transferPort,
+        ).catchError(
+          (Object _) => throw DeviceSyncException(
+            'Could not reach ${peer.name}. Make sure UniKM is open there '
+            'with device sync enabled.',
           ),
-          remoteFingerprint: remoteDecisionSpub,
-        );
-        throw const DeviceSyncException(
-          'Pairing handshake timed out waiting for final receiver OK.',
-        );
-      }
-
-      final remoteFinalizeSpub = (finalizeAck.remoteStaticPubB64 ?? '').trim();
-      if (remoteFinalizeSpub.isNotEmpty &&
-          remoteFinalizeSpub != remoteDecisionSpub) {
-        await _sendPairCancel(
-          peer: peer,
-          requestId: requestId,
-          localDeviceId: localDeviceId,
-        );
-        throw const DeviceSyncException(
-          'Remote pairing identity changed during final confirmation. Retry pairing.',
-        );
-      }
-
-      return _upsertTrustedPeer(
-        DiscoveredSyncPeer(
-          id: peer.id,
-          name: peer.name,
-          host: peer.host,
-          port: peer.port,
-          deviceType: peer.deviceType,
         ),
-        fingerprint: remoteDecisionSpub,
       );
+      socket = connection;
+      reader = SyncByteReader(connection);
+
+      final localSpub = base64.decode(await _localStaticPubB64());
+      final nonce = _randomBytes(32);
+      await _sendJsonLine(connection, {
+        't': 'pair',
+        'pair': _pairVersion,
+        'syncProtocol': _protocolVersion,
+        'requestId': requestId,
+        'from': _localIdentityMap(localDeviceId),
+        'spub': base64.encode(localSpub),
+        'commit': base64.encode(await _pairCommitment(nonce, localSpub)),
+      });
+      final keys = await orCancel(_readPairMessage(reader, _pairStepTimeout));
+      requireActive();
+      if (keys?['t'] == 'pair_refused' && keys?['reason'] == 'busy') {
+        throw DeviceSyncException(
+          '${peer.name} is already pairing with another device. '
+          'Try again in a minute.',
+        );
+      }
+      final receiverSpub = _decode32(keys?['spub']);
+      final receiverNonce = _decode32(keys?['nonce']);
+      if (keys?['t'] != 'pair_keys' ||
+          receiverSpub == null ||
+          receiverNonce == null) {
+        // Older versions close the connection on a pairing hello.
+        throw const DeviceSyncException(_incompatibleSyncMessage);
+      }
+      if (_senderId(keys!) != peer.id) {
+        throw DeviceSyncException(
+          'A different device answered at ${peer.host}. Scan again and retry.',
+        );
+      }
+      remoteSpub = base64.encode(receiverSpub);
+
+      await _sendJsonLine(connection, {
+        't': 'pair_reveal',
+        'nonce': base64.encode(nonce),
+      });
+      final code = await _pairingCode(
+        requestId: requestId,
+        initiatorSpub: localSpub,
+        receiverSpub: receiverSpub,
+        initiatorNonce: nonce,
+        receiverNonce: receiverNonce,
+      );
+      requireActive();
+
+      final remoteDecision = _readPairMessage(reader, _pairDecisionTimeout)
+          .then((decision) async {
+            if (decision == null || decision['t'] != 'pair_decision') {
+              throw PairingEndedException.timedOut(
+                '${peer.name} did not answer the pairing request.',
+              );
+            }
+            if (decision['accepted'] != true) {
+              throw const PairingEndedException.declined();
+            }
+            if (!await _verifyControlAuthForFingerprint(
+              payload: decision,
+              expectedFingerprint: remoteSpub,
+              pairingId: requestId,
+            )) {
+              throw const DeviceSyncException(
+                'The pairing answer could not be verified. Retry pairing.',
+              );
+            }
+          });
+      final localDecision = confirmCode(code).then((confirmed) {
+        if (!confirmed) throw const PairingEndedException.canceled();
+      });
+      await orCancel(
+        Future.wait([localDecision, remoteDecision], eagerError: true).timeout(
+          _pairDecisionTimeout,
+          onTimeout: () => throw const PairingEndedException.timedOut(),
+        ),
+      );
+      requireActive();
+
+      // Recorded first so that, if the receiver saves trust but its answer
+      // is lost, it is told to unpair the next time it is reached. Saving
+      // trust below clears the record.
+      await _setSetting(
+        SettingsKeys.syncRevokedPeersJson,
+        _revocationLedger
+            .record(
+              SyncRevocationRecord(
+                peerId: peer.id,
+                fingerprint: remoteSpub,
+                pairingId: requestId,
+                revokedAtMillis: DateTime.now().millisecondsSinceEpoch,
+              ),
+            )
+            .encode(),
+      );
+      requireActive();
+      confirmSent = true;
+      await _sendJsonLine(
+        connection,
+        await _attachControlAuthForFingerprint(
+          payload: {'t': 'pair_confirm'},
+          remoteStaticPubB64: remoteSpub,
+          pairingId: requestId,
+        ),
+      );
+      final done = await orCancel(_readPairMessage(reader, _pairStepTimeout));
+      if (done == null ||
+          done['t'] != 'pair_done' ||
+          !await _verifyControlAuthForFingerprint(
+            payload: done,
+            expectedFingerprint: remoteSpub,
+            pairingId: requestId,
+          )) {
+        throw PairingEndedException.timedOut(
+          '${peer.name} did not finish pairing. Retry pairing.',
+        );
+      }
+      requireActive();
+      return await _upsertTrustedPeer(
+        peer,
+        fingerprint: remoteSpub,
+        pairingId: requestId,
+      );
+    } catch (_) {
+      if (confirmSent) {
+        try {
+          await _sendUntrustPacket(
+            TrustedSyncPeer(
+              id: peer.id,
+              name: peer.name,
+              host: peer.host,
+              port: peer.port,
+              transferPort: peer.transferPort,
+              deviceType: peer.deviceType,
+              fingerprint: remoteSpub,
+              pairingId: requestId,
+            ),
+            remoteFingerprint: remoteSpub,
+          );
+        } catch (_) {
+          // The recorded rejection is delivered on the next contact.
+        }
+      }
+      rethrow;
     } finally {
-      await sub.cancel();
-      socket.close();
+      _outgoingPairCancellations.remove(requestId);
+      await reader?.cancel();
+      socket?.destroy();
     }
   }
 
+  /// Answers a pairing request that arrived on the transfer port.
+  Future<void> _servePairing(
+    Socket socket,
+    SyncByteReader reader,
+    Map<String, dynamic> hello,
+  ) async {
+    if (hello['pair'] != _pairVersion ||
+        hello['syncProtocol'] != _protocolVersion) {
+      await _sendJsonLine(socket, {'t': 'pair_refused', 'reason': 'version'});
+      return;
+    }
+    final localDeviceId = await _ensureDeviceId();
+    final from = _sender(hello);
+    final fromId = _senderId(hello) ?? '';
+    final requestId = (hello['requestId'] as String?)?.trim() ?? '';
+    final initiatorSpub = _decode32(hello['spub']);
+    final commit = _decode32(hello['commit']);
+    if (from == null ||
+        fromId.isEmpty ||
+        fromId == localDeviceId ||
+        requestId.isEmpty ||
+        requestId.length > 64 ||
+        initiatorSpub == null ||
+        commit == null) {
+      return;
+    }
+    // One prompt at a time.
+    if (_incomingPairing != null) {
+      await _sendJsonLine(socket, {'t': 'pair_refused', 'reason': 'busy'});
+      return;
+    }
+    final pairing = _incomingPairing = _IncomingPairing();
+    try {
+      final initiatorSpubB64 = base64.encode(initiatorSpub);
+      final localSpub = base64.decode(await _localStaticPubB64());
+      final nonce = _randomBytes(32);
+      await _sendJsonLine(socket, {
+        't': 'pair_keys',
+        'from': _localIdentityMap(localDeviceId),
+        'spub': base64.encode(localSpub),
+        'nonce': base64.encode(nonce),
+      });
+      final reveal = await _readPairMessage(reader, _pairStepTimeout);
+      final initiatorNonce = _decode32(reveal?['nonce']);
+      if (reveal?['t'] != 'pair_reveal' ||
+          initiatorNonce == null ||
+          !_constantTimeBytesEqual(
+            await _pairCommitment(initiatorNonce, initiatorSpub),
+            commit,
+          )) {
+        return;
+      }
+
+      final type = syncDeviceTypeFromWire(from['deviceType'] as String?);
+      final peer = DiscoveredSyncPeer(
+        id: fromId,
+        name: _normalizeDeviceName(
+          (from['name'] as String?)?.trim(),
+          fallbackType: type,
+        ),
+        host: socket.remoteAddress.address,
+        port: (from['port'] as num?)?.toInt() ?? defaultLanPort,
+        transferPort: (from['transferPort'] as num?)?.toInt(),
+        deviceType: type,
+      );
+      final request = pairing.request = PendingPairRequest(
+        requestId: requestId,
+        peer: peer,
+        requestedAt: DateTime.now(),
+        code: await _pairingCode(
+          requestId: requestId,
+          initiatorSpub: initiatorSpub,
+          receiverSpub: localSpub,
+          initiatorNonce: initiatorNonce,
+          receiverNonce: nonce,
+        ),
+      );
+      // The initiator sends nothing more until it has our answer, so anything
+      // arriving first, including the connection closing, is a cancellation.
+      final next = _readPairMessage(
+        reader,
+        _pairDecisionTimeout + _pairStepTimeout,
+      );
+      _emitSyncEvent(PairRequestReceivedEvent(request));
+      final bool? accepted;
+      try {
+        accepted = await Future.any<bool?>([
+          pairing.decision.future,
+          next.then((_) => null),
+        ]).timeout(_pairDecisionTimeout);
+      } on TimeoutException {
+        _emitSyncEvent(PairRequestTimedOutEvent(request));
+        return;
+      }
+      if (accepted == null || pairing.canceled) {
+        _emitSyncEvent(PairRequestCanceledEvent(request));
+        return;
+      }
+      if (!accepted) {
+        await _sendJsonLine(socket, {'t': 'pair_decision', 'accepted': false});
+        return;
+      }
+      await _sendJsonLine(
+        socket,
+        await _attachControlAuthForFingerprint(
+          payload: {'t': 'pair_decision', 'accepted': true},
+          remoteStaticPubB64: initiatorSpubB64,
+          pairingId: requestId,
+        ),
+      );
+
+      final confirm = await next;
+      if (confirm == null ||
+          confirm['t'] != 'pair_confirm' ||
+          !await _verifyControlAuthForFingerprint(
+            payload: confirm,
+            expectedFingerprint: initiatorSpubB64,
+            pairingId: requestId,
+          ) ||
+          !_foreground ||
+          !_syncEnabled) {
+        _emitSyncEvent(PairRequestCanceledEvent(request));
+        return;
+      }
+      final trusted = await _upsertTrustedPeer(
+        peer,
+        fingerprint: initiatorSpubB64,
+        pairingId: requestId,
+      );
+      _emitSyncEvent(PeerTrustedEvent(trusted));
+      await _sendJsonLine(
+        socket,
+        await _attachControlAuthForFingerprint(
+          payload: {'t': 'pair_done'},
+          remoteStaticPubB64: initiatorSpubB64,
+          pairingId: requestId,
+        ),
+      );
+    } finally {
+      if (!pairing.decision.isCompleted) pairing.decision.complete(false);
+      if (identical(_incomingPairing, pairing)) _incomingPairing = null;
+    }
+  }
+
+  /// Records this device's user's answer to the pending request.
   Future<void> respondToPairRequest({
     required String requestId,
     required bool accept,
-    String? enteredVerificationCode,
   }) async {
-    _evictExpiredPairRequests();
-    final request = _pendingPairRequests[requestId];
-    if (request == null) {
+    final pairing = _incomingPairing;
+    if (pairing == null ||
+        pairing.request?.requestId != requestId ||
+        pairing.decision.isCompleted) {
       throw const DeviceSyncException('Pair request no longer available.');
     }
-
-    String? localStaticPubB64;
-    String? encryptedCodeProof;
-    if (accept) {
-      final providedCode = (enteredVerificationCode ?? '').trim();
-      if (providedCode.isEmpty) {
-        throw const DeviceSyncException(
-          'Enter the 6-digit verification code shown on the sending device.',
-        );
-      }
-      if (!RegExp(r'^\d{6}$').hasMatch(providedCode)) {
-        throw const DeviceSyncException(
-          'Verification code must be a 6-digit number.',
-        );
-      }
-
-      final initiatorSpub = (request.initiatorStaticPubB64 ?? '').trim();
-      if (initiatorSpub.isEmpty) {
-        throw const DeviceSyncException(
-          'Remote pairing verification key is unavailable. Update UniKM on both devices and retry.',
-        );
-      }
-
-      localStaticPubB64 = (request.receiverStaticPubB64 ?? '').trim();
-      if (localStaticPubB64.isEmpty) {
-        final localStaticPair = await _getOrGenerateStaticKeyPair();
-        final localStaticPub = await localStaticPair.extractPublicKey();
-        localStaticPubB64 = base64.encode(localStaticPub.bytes);
-      }
-
-      encryptedCodeProof = await _encryptPairCodeProof(
-        requestId: requestId,
-        remoteStaticPubB64: initiatorSpub,
-        verificationCode: providedCode,
-      );
-    }
-
-    final localDeviceId = await _ensureDeviceId();
-    final socket = await RawDatagramSocket.bind(
-      InternetAddress.anyIPv4,
-      0,
-      reuseAddress: true,
-      reusePort: false,
-    );
-
-    try {
-      final decisionPacket = utf8.encode(
-        jsonEncode({
-          'type': _pairReceiverDecisionType,
-          'protocol': _protocolVersion,
-          'requestId': requestId,
-          'accepted': accept,
-          if (accept && localStaticPubB64 != null) 'spub': localStaticPubB64,
-          if (accept && encryptedCodeProof != null) 'proof': encryptedCodeProof,
-          if (accept) 'proofAlg': _pairCodeProofAlg,
-          if (!accept) 'reason': 'declined',
-          'from': _localIdentityMap(localDeviceId),
-        }),
-      );
-
-      socket.send(decisionPacket, request.sourceAddress, request.replyPort);
-    } finally {
-      socket.close();
-    }
-
-    if (accept) {
-      _pendingPairRequests[requestId] = request.copyWith(
-        receiverAccepted: true,
-        receiverStaticPubB64: localStaticPubB64,
-      );
-      return;
-    }
-
-    _pendingPairRequests.remove(requestId);
+    pairing.decision.complete(accept);
   }
 
   Future<void> removeTrustedPeer(
     String peerId, {
     bool notifyRemote = true,
   }) async {
-    final trusted = decodeTrustedPeers(
-      ref.read(settingsProvider)[SettingsKeys.syncTrustedPeersJson]
-              as String? ??
-          DefaultSettings.syncTrustedPeersJson,
-    );
+    final trusted = _trustedPeers;
 
     // Look up peer info before removing so we can notify them.
-    TrustedSyncPeer? target;
-    if (notifyRemote) {
-      try {
-        target = trusted.firstWhere((p) => p.id == peerId);
-      } catch (_) {
-        target = null;
-      }
+    final target = trusted.where((peer) => peer.id == peerId).firstOrNull;
+    if (target == null) return;
+    if ((target.fingerprint ?? '').isNotEmpty) {
+      final ledger = _revocationLedger.record(
+        SyncRevocationRecord(
+          peerId: target.id,
+          fingerprint: target.fingerprint!,
+          pairingId: target.pairingId,
+          revokedAtMillis: DateTime.now().millisecondsSinceEpoch,
+        ),
+      );
+      // Persist the rejection key before removing trust or attempting delivery.
+      await _setSetting(SettingsKeys.syncRevokedPeersJson, ledger.encode());
     }
 
     // Notify the removed peer before deleting local trust metadata so auth can
     // still be computed with the pinned fingerprint.
-    if (notifyRemote && target != null && !kIsWeb) {
-      await _sendUntrustPacket(target, remoteFingerprint: target.fingerprint);
+    if (notifyRemote && !kIsWeb) {
+      try {
+        await _sendUntrustPacket(target, remoteFingerprint: target.fingerprint);
+      } catch (_) {
+        // Reconnection will deliver the durable authenticated rejection.
+      }
     }
 
-    final next = trusted.where((p) => p.id != peerId).toList(growable: false);
+    final latest = _trustedPeers;
+    final next = latest
+        .where(
+          (peer) =>
+              peer.id != peerId ||
+              peer.pairingId != target.pairingId ||
+              peer.fingerprint != target.fingerprint,
+        )
+        .toList(growable: false);
     await _setSetting(
       SettingsKeys.syncTrustedPeersJson,
       encodeTrustedPeers(next),
@@ -1037,7 +1224,7 @@ class DeviceSyncService {
         (ref.read(settingsProvider)[SettingsKeys.syncLastTrustedPeerId]
                 as String?)
             ?.trim();
-    if (currentLast == peerId) {
+    if (currentLast == peerId && _trustedPeerById(peerId) == null) {
       await _setSetting(SettingsKeys.syncLastTrustedPeerId, '');
     }
   }
@@ -1046,21 +1233,34 @@ class DeviceSyncService {
     TrustedSyncPeer peer, {
     String? remoteFingerprint,
   }) async {
-    final localId =
-        (ref.read(settingsProvider)[SettingsKeys.syncDeviceId] as String?) ??
-        '';
+    final localId = _setting<String>(SettingsKeys.syncDeviceId);
+    final payload = await _attachControlAuthForFingerprint(
+      payload: {
+        'type': _untrustType,
+        'protocol': _protocolVersion,
+        'from': _localIdentityMap(localId),
+        'messageId': _uuid.v4(),
+        'issuedAtMillis': DateTime.now().millisecondsSinceEpoch,
+      },
+      remoteStaticPubB64: remoteFingerprint,
+      pairingId: peer.pairingId,
+    );
+    await _sendOnce(payload, [(InternetAddress(peer.host), peer.port)]);
+  }
+
+  /// Sends one control packet to each of [targets] from a short-lived socket,
+  /// which may broadcast.
+  Future<void> _sendOnce(
+    Map<String, dynamic> payload,
+    List<(InternetAddress, int)> targets,
+  ) async {
     final socket = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
     try {
-      final packetPayload = await _attachControlAuthForFingerprint(
-        payload: {
-          'type': _untrustType,
-          'protocol': _protocolVersion,
-          'from': _localIdentityMap(localId),
-        },
-        remoteStaticPubB64: remoteFingerprint,
-      );
-      final packet = utf8.encode(jsonEncode(packetPayload));
-      socket.send(packet, InternetAddress(peer.host), peer.port);
+      socket.broadcastEnabled = true;
+      final packet = _jsonBytes(payload);
+      for (final (address, port) in targets) {
+        socket.send(packet, address, port);
+      }
     } finally {
       socket.close();
     }
@@ -1073,204 +1273,28 @@ class DeviceSyncService {
       await refreshDeviceName();
       final deviceId = await _ensureDeviceId();
       await ensureDiscoveryResponder(deviceId: deviceId);
-      _startAnnounceLoop(deviceId);
+      _announceOnline(deviceId);
     } else {
+      final deviceId = await _ensureDeviceId();
+      await _sendOffline(deviceId);
       await stopDiscoveryResponder();
     }
   }
 
-  String _normalizeWindowsPath(String value) {
-    return p.normalize(value).replaceAll('/', r'\').toLowerCase().trim();
-  }
-
-  Future<WindowsFirewallCheckResult?> checkWindowsFirewallAccess() async {
-    if (kIsWeb || !Platform.isWindows) {
-      return null;
-    }
-
-    final executablePath = _normalizeWindowsPath(Platform.resolvedExecutable);
-    try {
-      final result = await Process.run('netsh.exe', [
-        'advfirewall',
-        'firewall',
-        'show',
-        'rule',
-        'name=all',
-        'verbose',
-      ], runInShell: true);
-
-      final output = (result.stdout as String).trim();
-      if (output.isEmpty) {
-        return const WindowsFirewallCheckResult(available: false);
-      }
-
-      var hasPrivateAllow = false;
-      var hasPublicAllow = false;
-
-      var currentProgram = '';
-      var currentProfiles = '';
-      var currentAction = '';
-
-      void commitRule() {
-        if (currentProgram == executablePath && currentAction == 'allow') {
-          if (currentProfiles.contains('private') ||
-              currentProfiles.contains('all')) {
-            hasPrivateAllow = true;
-          }
-          if (currentProfiles.contains('public') ||
-              currentProfiles.contains('all')) {
-            hasPublicAllow = true;
-          }
-        }
-
-        currentProgram = '';
-        currentProfiles = '';
-        currentAction = '';
-      }
-
-      for (final rawLine in const LineSplitter().convert(output)) {
-        final line = rawLine.trim();
-        if (line.isEmpty) continue;
-
-        final lower = line.toLowerCase();
-        if (lower.startsWith('rule name:')) {
-          commitRule();
-          continue;
-        }
-
-        final delimiter = line.indexOf(':');
-        if (delimiter <= 0) {
-          continue;
-        }
-
-        final value = line.substring(delimiter + 1).trim();
-        if (lower.startsWith('program:')) {
-          currentProgram = _normalizeWindowsPath(value);
-          continue;
-        }
-
-        if (lower.startsWith('profiles:') || lower.startsWith('profile:')) {
-          currentProfiles = value.toLowerCase();
-          continue;
-        }
-
-        if (lower.startsWith('action:')) {
-          final action = value.toLowerCase();
-          currentAction = action.contains('allow') ? 'allow' : action;
-        }
-      }
-
-      commitRule();
-
-      return WindowsFirewallCheckResult(
-        available: true,
-        hasPrivateAllow: hasPrivateAllow,
-        hasPublicAllow: hasPublicAllow,
-      );
-    } catch (_) {
-      return const WindowsFirewallCheckResult(available: false);
-    }
-  }
-
-  Future<bool> grantWindowsFirewallAccess() async {
-    if (kIsWeb || !Platform.isWindows) {
-      return false;
-    }
-
-    final appPath = Platform.resolvedExecutable;
-    final scriptPath = p.join(
-      Directory.systemTemp.path,
-      'unikm_firewall_${DateTime.now().millisecondsSinceEpoch}.cmd',
-    );
-    final scriptFile = File(scriptPath);
-
-    try {
-      final lines = <String>[
-        '@echo off',
-        'netsh advfirewall firewall delete rule name="$_firewallAppRuleName"',
-        'netsh advfirewall firewall delete rule name="$_legacyUdpRuleName"',
-        'netsh advfirewall firewall delete rule name="$_legacyTcpRuleName"',
-        'netsh firewall delete allowedprogram program="$appPath"',
-        'netsh advfirewall firewall add rule name="$_firewallAppRuleName" dir=in action=allow enable=yes profile=private,public program="$appPath" remoteip=LocalSubnet',
-        'exit /b %ERRORLEVEL%',
-      ];
-      await scriptFile.writeAsString(lines.join('\r\n'), flush: true);
-
-      final quotedScriptPath = scriptPath.replaceAll("'", "''");
-      final elevateCommand =
-          "\$p = Start-Process -FilePath '$quotedScriptPath' -Verb RunAs -Wait -PassThru; "
-          'exit \$p.ExitCode';
-
-      final result = await Process.run('powershell.exe', [
-        '-NoProfile',
-        '-NonInteractive',
-        '-ExecutionPolicy',
-        'Bypass',
-        '-Command',
-        elevateCommand,
-      ], runInShell: true);
-      return result.exitCode == 0;
-    } catch (_) {
-      return false;
-    } finally {
-      try {
-        if (await scriptFile.exists()) {
-          await scriptFile.delete();
-        }
-      } catch (_) {}
-    }
-  }
-
-  Future<bool> openWindowsFirewallAllowedApps() async {
-    if (kIsWeb || !Platform.isWindows) {
-      return false;
-    }
-
-    try {
-      await Process.start('control.exe', [
-        '/name',
-        'Microsoft.WindowsFirewall',
-        '/page',
-        'pageConfigureApps',
-      ], runInShell: true);
-      return true;
-    } catch (_) {
-      try {
-        await Process.start('control.exe', ['firewall.cpl'], runInShell: true);
-        return true;
-      } catch (_) {
-        return false;
-      }
-    }
-  }
-
-  Future<bool> openWindowsFirewallAdvancedSettings() async {
-    if (kIsWeb || !Platform.isWindows) {
-      return false;
-    }
-
-    try {
-      await Process.start('wf.msc', const [], runInShell: true);
-      return true;
-    } catch (_) {
-      return false;
-    }
-  }
-
-  Future<void> setAutoOnStartup(bool value) async {
-    await _setSetting(SettingsKeys.syncAutoOnStartup, value);
-  }
-
+  /// Records a completed sync once: timestamps, the active peer, and (for
+  /// manual sync) the revision ID both devices now share.
   Future<void> markSyncCompleted({
     String? peerId,
     int? authoritativeTimestampMillis,
+    String? adoptRevisionId,
   }) async {
+    if (adoptRevisionId != null && adoptRevisionId.isNotEmpty) {
+      await _setSetting(SettingsKeys.syncDbRevisionId, adoptRevisionId);
+    }
     final db = ref.read(databaseProvider);
     final timestampMillis =
         authoritativeTimestampMillis ?? DateTime.now().millisecondsSinceEpoch;
-    if (db != null) {
-      await db.setSyncDbTimestampMillis(timestampMillis);
-    }
+    if (db != null) await db.setSyncDbTimestampMillis(timestampMillis);
     await _setSetting(
       SettingsKeys.syncLastSyncAtIso,
       DateTime.fromMillisecondsSinceEpoch(timestampMillis).toIso8601String(),
@@ -1279,22 +1303,6 @@ class DeviceSyncService {
     if (peerId != null && peerId.isNotEmpty) {
       await _setSetting(SettingsKeys.syncLastTrustedPeerId, peerId);
     }
-  }
-
-  bool _isValidDatabaseFileName(String fileName) {
-    final trimmed = fileName.trim();
-    if (trimmed.isEmpty || trimmed == '.' || trimmed == '..') {
-      return false;
-    }
-    if (trimmed != p.basename(trimmed)) {
-      return false;
-    }
-    if (!kIsWeb && Platform.isWindows) {
-      if (RegExp(r'[<>:"/\\|?*]').hasMatch(trimmed)) {
-        return false;
-      }
-    }
-    return true;
   }
 
   TrustedSyncPeer _mergePeerFromDiscovery({
@@ -1308,201 +1316,243 @@ class DeviceSyncService {
       name: _normalizeDeviceName(discoveredPeer.name, fallbackType: mergedType),
       host: discoveredPeer.host,
       port: discoveredPeer.port,
+      transferPort: discoveredPeer.transferPort,
       deviceType: mergedType,
       lastSeenAtIso: DateTime.now().toIso8601String(),
     );
   }
 
-  bool _peerEndpointChanged(TrustedSyncPeer a, TrustedSyncPeer b) {
-    return a.host != b.host ||
-        a.port != b.port ||
-        a.name != b.name ||
-        a.deviceType != b.deviceType;
-  }
+  bool _peerEndpointChanged(TrustedSyncPeer a, TrustedSyncPeer b) =>
+      a.host != b.host ||
+      a.port != b.port ||
+      a.name != b.name ||
+      a.deviceType != b.deviceType;
 
   DiscoveredSyncPeer? _freshAnnouncedPeerById(String peerId) {
     final announced = _announcedPeers[peerId];
     final seenAt = _announcedPeersSeenAt[peerId];
-    if (announced == null || seenAt == null) {
-      return null;
-    }
-    final announceExpiry = _announceInterval * 6;
-    if (DateTime.now().difference(seenAt) > announceExpiry) {
+    if (announced == null ||
+        seenAt == null ||
+        DateTime.now().difference(seenAt) > _announceFreshness) {
       return null;
     }
     return announced;
+  }
+
+  /// Saves the address [discovered] reports for [peer] once the peer answers
+  /// there as paired. Returns [peer] when nothing changed and null when the
+  /// new address does not answer.
+  Future<TrustedSyncPeer?> _adoptDiscoveredEndpoint(
+    TrustedSyncPeer peer,
+    DiscoveredSyncPeer discovered,
+  ) async {
+    if (!discovered.isSyncCompatible) {
+      throw const DeviceSyncException(_incompatibleSyncMessage);
+    }
+    final refreshed = _mergePeerFromDiscovery(
+      trustedPeer: peer,
+      discoveredPeer: discovered,
+    );
+    if (!_peerEndpointChanged(peer, refreshed)) return peer;
+
+    final probe = await _pingPeer(refreshed);
+    if (!probe.reachable || !probe.remoteTrusted) return null;
+
+    return _upsertTrustedPeer(
+      DiscoveredSyncPeer(
+        id: refreshed.id,
+        name: refreshed.name,
+        host: refreshed.host,
+        port: refreshed.port,
+        deviceType: refreshed.deviceType,
+      ),
+      fingerprint: peer.fingerprint,
+    );
   }
 
   Future<TrustedSyncPeer> _resolveTrustedPeerEndpoint(
     TrustedSyncPeer peer,
   ) async {
     final announcedPeer = _freshAnnouncedPeerById(peer.id);
-    if (announcedPeer == null) {
-      return peer;
-    }
+    if (announcedPeer == null) return peer;
+    return await _adoptDiscoveredEndpoint(peer, announcedPeer) ?? peer;
+  }
 
-    final refreshed = _mergePeerFromDiscovery(
-      trustedPeer: peer,
-      discoveredPeer: announcedPeer,
+  /// An authenticated signal comes from the paired device's current address,
+  /// so a changed address is saved without waiting for an announcement.
+  Future<void> _learnPeerAddress(String peerId, Datagram datagram) async {
+    final peer = _trustedPeerById(peerId);
+    final host = datagram.address.address;
+    if (peer == null || (peer.host == host && peer.port == datagram.port)) {
+      return;
+    }
+    await _setSetting(
+      SettingsKeys.syncTrustedPeersJson,
+      encodeTrustedPeers([
+        for (final trusted in _trustedPeers)
+          trusted.id == peerId
+              ? trusted.copyWith(host: host, port: datagram.port)
+              : trusted,
+      ]),
     );
-    if (!_peerEndpointChanged(peer, refreshed)) {
-      return peer;
-    }
+  }
 
-    final probe = await _pingPeer(refreshed);
-    if (!probe.reachable || !probe.remoteTrusted) {
-      return peer;
-    }
+  /// Forgets [peerId]'s announcement once it stops answering, as if it had
+  /// said it was going offline: a scan then shows it only if it replies.
+  void forgetAnnouncement(String peerId) {
+    _announcedPeers.remove(peerId);
+    _announcedPeersSeenAt.remove(peerId);
+  }
 
-    return _upsertTrustedPeer(
-      DiscoveredSyncPeer(
-        id: refreshed.id,
-        name: refreshed.name,
-        host: refreshed.host,
-        port: refreshed.port,
-        deviceType: refreshed.deviceType,
-      ),
-      fingerprint: peer.fingerprint,
-    );
+  /// Looks for a paired device that stopped answering at its saved address.
+  /// Returns whether a new address was found and saved.
+  Future<bool> rediscoverPeer(String peerId) async {
+    final peer = _trustedPeerById(peerId);
+    if (peer == null) return false;
+    try {
+      final found = await _rediscoverTrustedPeerEndpoint(peer);
+      return found != null && _peerEndpointChanged(peer, found);
+    } catch (_) {
+      return false;
+    }
   }
 
   Future<TrustedSyncPeer?> _rediscoverTrustedPeerEndpoint(
     TrustedSyncPeer peer,
   ) async {
-    final discoveredPeers = await discoverPeers();
-    DiscoveredSyncPeer? matched;
-    for (final candidate in discoveredPeers) {
-      if (candidate.id == peer.id) {
-        matched = candidate;
-        break;
-      }
-    }
-    if (matched == null) {
-      return null;
-    }
-
-    final refreshed = _mergePeerFromDiscovery(
-      trustedPeer: peer,
-      discoveredPeer: matched,
-    );
-    if (!_peerEndpointChanged(peer, refreshed)) {
-      return peer;
-    }
-
-    final probe = await _pingPeer(refreshed);
-    if (!probe.reachable || !probe.remoteTrusted) {
-      return null;
-    }
-
-    return _upsertTrustedPeer(
-      DiscoveredSyncPeer(
-        id: refreshed.id,
-        name: refreshed.name,
-        host: refreshed.host,
-        port: refreshed.port,
-        deviceType: refreshed.deviceType,
-      ),
-      fingerprint: peer.fingerprint,
-    );
+    final matched = (await discoverPeers())
+        .where((candidate) => candidate.id == peer.id)
+        .firstOrNull;
+    return matched == null ? null : _adoptDiscoveredEndpoint(peer, matched);
   }
 
   Future<void> _alignLocalDatabaseToRemoteNameForPull({
     required TrustedSyncPeer targetPeer,
     required String? remoteDbName,
   }) async {
-    final normalizedRemoteName = (remoteDbName ?? '').trim();
-    if (normalizedRemoteName.isEmpty) {
-      return;
-    }
-
-    final settings = ref.read(settingsProvider);
-    final currentBasePath =
-        (settings[SettingsKeys.databasePath] as String?)?.trim() ?? '';
-    if (currentBasePath.isEmpty) {
-      return;
-    }
-
-    final currentName = p.basename(currentBasePath);
-    if (currentName == normalizedRemoteName) {
-      return;
-    }
-
-    if (!_isValidDatabaseFileName(normalizedRemoteName)) {
+    final name = (remoteDbName ?? '').trim();
+    if (name.isEmpty || _currentDatabaseName() == name) return;
+    if (!isValidSyncDatabaseFileName(name)) {
       throw DeviceSyncException(
-        'Remote database file "$normalizedRemoteName" is not a valid filename on this device.',
+        'Remote database file "$name" is not a valid filename on this device.',
       );
     }
+    _reportTransfer(
+      '[${targetPeer.name}] Switching local database to "$name" to match remote...',
+    );
+    try {
+      await _switchToDatabaseNamed(name);
+    } on DeviceSyncException {
+      rethrow;
+    } catch (error) {
+      throw DeviceSyncException(
+        'Could not switch to remote database file "$name": $error',
+      );
+    }
+  }
 
+  /// Opens (or creates) database file [name], looking in the default database
+  /// folder first so well-known names resolve to their usual location, then
+  /// beside the current database.
+  Future<void> _switchToDatabaseNamed(String name) async {
     final switchCallback = ref.read(databaseSwitchCallbackProvider);
     if (switchCallback == null) {
       throw const DeviceSyncException(
         'Unable to switch database file automatically right now. Please retry.',
       );
     }
-
-    // Resolve the target path: check the default DB directory first so that
-    // well-known filenames (e.g. keys.db) are found in their canonical
-    // location rather than the current DB's directory.
-    final defaultDbPath = await AppDatabase.getDatabasePath();
-    final defaultDbDir = p.dirname(defaultDbPath);
-    var targetBasePath = p.join(defaultDbDir, normalizedRemoteName);
-    if (!File(targetBasePath).existsSync()) {
-      // Fallback: check the current DB's directory.
-      final altPath = p.join(
-        p.dirname(currentBasePath),
-        normalizedRemoteName,
-      );
-      if (File(altPath).existsSync()) {
-        targetBasePath = altPath;
-      }
+    // An encrypted database exists on disk only as `<path>.enc`.
+    bool exists(String path) =>
+        File(path).existsSync() || File('$path.enc').existsSync();
+    final current = _setting<String>(SettingsKeys.databasePath).trim();
+    var target = p.join(p.dirname(await AppDatabase.getDatabasePath()), name);
+    if (!exists(target) && current.isNotEmpty) {
+      final beside = p.join(p.dirname(current), name);
+      if (exists(beside)) target = beside;
     }
-
-    _eventController.add(
-      SyncTransferActivityEvent(
-        active: true,
-        message:
-            '[${targetPeer.name}] Switching local database to "$normalizedRemoteName" to match remote...',
-      ),
+    await switchCallback(
+      exists(target)
+          ? OpenDatabaseRequest(target)
+          : CreateDatabaseRequest(path: target, encrypted: false),
     );
+  }
 
-    final targetFile = File(targetBasePath);
-    try {
-      if (targetFile.existsSync()) {
-        await switchCallback(OpenDatabaseRequest(targetBasePath));
-      } else {
-        await switchCallback(
-          CreateDatabaseRequest(path: targetBasePath, encrypted: false),
-        );
-      }
-    } catch (error) {
-      throw DeviceSyncException(
-        'Could not switch to remote database file "$normalizedRemoteName": $error',
+  Future<void> performAutomaticSync({
+    required String peerId,
+    bool fullScan = false,
+    DeviceSyncCodeCheckResult? preflight,
+  }) async {
+    if (!_foreground || !_syncEnabled) {
+      throw const DeviceSyncException('Device sync is paused.');
+    }
+    var target = _trustedPeerById(peerId);
+    final db = ref.read(databaseProvider);
+    if (target == null || db == null) {
+      throw const DeviceSyncException(
+        'Paired device or database is unavailable.',
       );
+    }
+    final check = preflight ?? await checkSyncCode(peerId: peerId);
+    target = check.peer ?? target;
+    if (!check.reachable || !_isTrustedPeer(peerId)) {
+      throw const DeviceSyncException(
+        'Paired device is offline or was unpaired.',
+      );
+    }
+    if (check.dbNameMismatch) {
+      throw const DeviceSyncException('Devices are using different databases.');
+    }
+    if (check.remoteSyncProtocol != _protocolVersion) {
+      throw const DeviceSyncException(
+        'Update UniKM on the paired device to use automatic multi-device sync.',
+      );
+    }
+    if (check.matches && !fullScan) return;
+    // Background syncs stay quiet unless they turn out to move a lot of data.
+    final progress = _ProgressReporter(
+      _emitSyncEvent,
+      title: 'Syncing with ${target.name}',
+      visible: fullScan,
+    );
+    _reportTransfer('Syncing with ${target.name}...');
+    try {
+      await _runSession(
+        peer: target,
+        mode: _SyncMode.exchange,
+        database: db,
+        databaseName: _currentDatabaseName(),
+        expectedRemoteDbName: check.remoteDbName ?? _currentDatabaseName(),
+        progress: progress,
+      );
+    } catch (error) {
+      progress.fail('Sync with ${target.name} failed: $error');
+      rethrow;
+    } finally {
+      _emitSyncEvent(const SyncTransferActivityEvent(active: false));
     }
   }
 
-  Future<void> _ensureExpectedRemoteDatabaseForPush({
-    required TrustedSyncPeer targetPeer,
-    required String expectedRemoteDbName,
-  }) async {
-    final normalizedExpected = expectedRemoteDbName.trim();
-    if (normalizedExpected.isEmpty) {
-      return;
-    }
+  List<Map<String, dynamic>> _payloadRecords(Object? value) => value is List
+      ? value.whereType<Map>().map(Map<String, dynamic>.from).toList()
+      : const [];
 
-    final recheck = await _pingPeer(targetPeer);
-    if (!recheck.reachable) {
-      throw DeviceSyncException(
-        'Could not re-verify ${targetPeer.name} before sending data.',
-      );
+  void _requireManualSyncContext({
+    required AppDatabase database,
+    required String databaseName,
+    required TrustedSyncPeer peer,
+  }) {
+    if (!_foreground || !ref.mounted) {
+      throw const DeviceSyncException('Device sync is paused.');
     }
-
-    final currentRemoteDbName = (recheck.remoteDbName ?? '').trim();
-    if (currentRemoteDbName != normalizedExpected) {
-      throw DeviceSyncException(
-        '[${targetPeer.name}] Active remote database changed from '
-        '"$normalizedExpected" to "$currentRemoteDbName". '
-        'Sync cancelled before transfer.',
+    final currentPeer = _trustedPeerById(peer.id);
+    if (ref.read(databaseProvider) != database ||
+        _currentDatabaseName() != databaseName ||
+        currentPeer == null ||
+        currentPeer.pairingId != peer.pairingId ||
+        currentPeer.fingerprint != peer.fingerprint ||
+        !_syncEnabled) {
+      throw const DeviceSyncException(
+        'Database or pairing changed during sync. Start sync again.',
       );
     }
   }
@@ -1512,18 +1562,35 @@ class DeviceSyncService {
     bool isPull = false,
     bool fullScan = false,
   }) async {
+    final progress = _ProgressReporter(
+      _emitSyncEvent,
+      title: isPull ? 'Receiving library' : 'Sending library',
+    );
+    try {
+      await _performManualSync(
+        peerId: peerId,
+        isPull: isPull,
+        fullScan: fullScan,
+        progress: progress,
+      );
+    } catch (error) {
+      progress.fail('Sync failed: $error');
+      rethrow;
+    }
+  }
+
+  Future<void> _performManualSync({
+    required String? peerId,
+    required bool isPull,
+    required bool fullScan,
+    required _ProgressReporter progress,
+  }) async {
     final settings = ref.read(settingsProvider);
-    final enabled =
-        (settings[SettingsKeys.syncEnabled] as bool?) ??
-        DefaultSettings.syncEnabled;
-    if (!enabled) {
+    if (!readSetting<bool>(settings, SettingsKeys.syncEnabled)) {
       throw const DeviceSyncException('Device sync is disabled.');
     }
 
-    final trustedPeers = decodeTrustedPeers(
-      settings[SettingsKeys.syncTrustedPeersJson] as String? ??
-          DefaultSettings.syncTrustedPeersJson,
-    );
+    final trustedPeers = _trustedPeers;
     if (trustedPeers.isEmpty) {
       throw const DeviceSyncException('No trusted devices available for sync.');
     }
@@ -1550,12 +1617,8 @@ class DeviceSyncService {
 
     var ping = await _pingPeer(targetPeer);
     if (!ping.reachable) {
-      _eventController.add(
-        SyncTransferActivityEvent(
-          active: true,
-          message:
-              '[${targetPeer.name}] Saved address is unreachable. Refreshing peer address...',
-        ),
+      _reportTransfer(
+        '[${targetPeer.name}] Saved address is unreachable. Refreshing peer address...',
       );
       final rediscovered = await _rediscoverTrustedPeerEndpoint(targetPeer);
       if (rediscovered != null) {
@@ -1575,571 +1638,421 @@ class DeviceSyncService {
       );
     }
 
-    // Backup-first safety guard — labeled so users can identify it on restore.
-    _eventController.add(
-      SyncTransferActivityEvent(
-        active: true,
-        message: '[${targetPeer.name}] Step 1/4: Creating pre-sync backup...',
-      ),
-    );
-    await ref.read(backupServiceProvider).createBackup(label: 'pre-sync');
+    if (ping.remoteSyncProtocol != _protocolVersion) {
+      throw const DeviceSyncException(_incompatibleSyncMessage);
+    }
 
-    // If this is a pull and peer DB name differs, switch/create a local DB
-    // with the remote filename before applying incoming changes.
+    progress.title = isPull
+        ? 'Receiving from ${targetPeer.name}'
+        : 'Sending to ${targetPeer.name}';
+    // A pull adopts the remote database file before applying anything.
+    final remoteDbName = (ping.remoteDbName ?? '').trim();
     if (isPull) {
       await _alignLocalDatabaseToRemoteNameForPull(
         targetPeer: targetPeer,
-        remoteDbName: ping.remoteDbName,
+        remoteDbName: remoteDbName,
       );
     }
-
-    // Needed for the encrypted handshake on both pull and push paths.
-    final localDeviceId = await _ensureDeviceId();
-    final localState = await _getLocalSyncStateForPeer(targetPeer.id);
-    final localRevision = localState['localRevision'] as int? ?? 0;
-    final localKnownRemoteRevision =
-        localState['peerKnownRevision'] as int? ?? 0;
-    final localKnownRemoteSyncAtMillis =
-        localState['peerKnownSyncAt'] as int? ?? 0;
-    final remoteKnownLocalRevision = ping.remoteKnownLocalRevision;
-    final remoteKnownLocalSyncAtMillis = ping.remoteKnownLocalSyncAtMillis;
-    final expectedReceiverDbName = (ping.remoteDbName ?? '').trim();
-
-    // ── Double-check: re-ping the peer to verify its active DB hasn't changed ──
-    _eventController.add(
-      SyncTransferActivityEvent(
-        active: true,
-        message:
-            '[${targetPeer.name}] Verifying remote database is still the same...',
-      ),
-    );
-    final recheckPing = await _pingPeer(targetPeer);
-      if (recheckPing.reachable) {
-        final recheckRemoteDbName = (recheckPing.remoteDbName ?? '').trim();
-        final currentLocalDbName = _currentDatabaseName();
-        if (recheckRemoteDbName.isNotEmpty &&
-            currentLocalDbName.isNotEmpty &&
-            recheckRemoteDbName != currentLocalDbName) {
-          _eventController.add(
-            DbMismatchDetectedEvent(
-              peerId: targetPeer.id,
-              peerName: targetPeer.name,
-              localDbName: currentLocalDbName,
-              remoteDbName: recheckRemoteDbName,
-            ),
-          );
-          // For pull operations, the mismatch blocks sync because the local
-          // DB must match the remote's.  For push operations the receiver
-          // side will create / switch to the sender's DB name, so the
-          // mismatch is expected and we continue.
-          if (isPull) {
-            throw DeviceSyncException(
-              '[${targetPeer.name}] Sync aborted: remote device is using '
-              '"$recheckRemoteDbName" but this device uses "$currentLocalDbName". '
-              'Both devices must use the same active database file. '
-              'Use the sync dialog to resolve the mismatch.',
-            );
-          }
-        }
-      }
-
-    // ── Pull mode: ask the remote to send us their database ──────────────────
-    if (isPull) {
-      Socket tcpSocketPull;
-      try {
-        _eventController.add(
-          SyncTransferActivityEvent(
-            active: true,
-            message:
-                '[${targetPeer.name}] Step 2/4: Connecting to pull data...',
-          ),
-        );
-        tcpSocketPull = await Socket.connect(
-          targetPeer.host,
-          _syncDataTcpPort,
-        ).timeout(const Duration(seconds: 10));
-      } catch (_) {
-        throw DeviceSyncException(
-          'Could not connect to ${targetPeer.name}. '
-          'Make sure the remote device has sync enabled.',
-        );
-      }
-
-      try {
-        _eventController.add(
-          SyncTransferActivityEvent(
-            active: true,
-            message:
-                '[${targetPeer.name}] Step 3/4: Requesting remote database...',
-          ),
-        );
-
-        // ── Encrypted handshake ──────────────────────────────────────────
-        final (:sessionKey, :lineIter) = await _performClientHandshake(
-          tcpSocketPull,
-          targetPeer,
-          localDeviceId,
-        );
-
-        _eventController.add(
-          SyncTransferActivityEvent(
-            active: true,
-            message:
-                '[${targetPeer.name}] Step 4/4: Waiting for remote data...',
-          ),
-        );
-
-        // Send encrypted pull request.
-        final pullRequest = jsonEncode({
-          'pullRequest': true,
-          'requestFullDataset': fullScan,
-          'syncRevisionId': _currentSyncCode(),
-          'deviceName': _currentDeviceName(),
-          'requestingPeerId': localDeviceId,
-          'knownRemoteRevision': localKnownRemoteRevision,
-          'knownRemoteSyncAt': localKnownRemoteSyncAtMillis,
-        });
-        tcpSocketPull.add(
-          utf8.encode('${await SyncCrypto.encrypt(pullRequest, sessionKey)}\n'),
-        );
-        await tcpSocketPull.flush();
-
-        // Read and decrypt the single data line from the server.
-        const perLineTimeout = Duration(seconds: 20);
-        final overallDeadline = DateTime.now().add(const Duration(minutes: 3));
-        String? dataLine;
-        try {
-          while (await lineIter.moveNext().timeout(
-            perLineTimeout,
-            onTimeout: () => false,
-          )) {
-            if (DateTime.now().isAfter(overallDeadline)) {
-              throw const DeviceSyncException(
-                'Pull timed out — 3-minute limit exceeded.',
-              );
-            }
-            final trimmed = lineIter.current.trim();
-            if (trimmed.isEmpty) continue;
-            dataLine = trimmed;
-            break;
-          }
-        } finally {
-          await lineIter.cancel();
-        }
-
-        if (dataLine == null || dataLine.isEmpty) {
-          throw const DeviceSyncException(
-            'Remote device did not send any data.',
-          );
-        }
-
-        final decryptedData = await SyncCrypto.decrypt(dataLine, sessionKey);
-        final remotePayload =
-            jsonDecode(decryptedData) as Map<String, dynamic>?;
-        if (remotePayload == null) {
-          throw const DeviceSyncException('Remote data could not be parsed.');
-        }
-
-        final incomingSteamCache = remotePayload['steamCache'];
-        if (incomingSteamCache is Map) {
-          await mergeSteamCacheSnapshotFromSync(
-            Map<String, dynamic>.from(incomingSteamCache),
-          );
-        }
-
-        final gamesRaw = remotePayload['games'];
-        final games = gamesRaw is List
-            ? gamesRaw
-                  .whereType<Map>()
-                  .map((e) => Map<String, dynamic>.from(e))
-                  .toList(growable: false)
-            : const <Map<String, dynamic>>[];
-        final tombstonesRaw = remotePayload['tombstones'];
-        final tombstones = tombstonesRaw is List
-            ? tombstonesRaw
-                  .whereType<Map>()
-                  .map((e) => Map<String, dynamic>.from(e))
-                  .toList(growable: false)
-            : const <Map<String, dynamic>>[];
-        final remoteFullDataset = remotePayload['fullDataset'] == true;
-
-        _eventController.add(
-          SyncTransferActivityEvent(
-            active: true,
-            message: remoteFullDataset
-                ? '[${targetPeer.name}] Applying ${games.length} records and ${tombstones.length} deletions...'
-                : '[${targetPeer.name}] Applying ${games.length} changed records and ${tombstones.length} deletions...',
-          ),
-        );
-
-        final result = await _codec.applyDeltaPayload(
-          games,
-          tombstones: tombstones,
-          lastSyncAt: localKnownRemoteSyncAtMillis <= 0
-              ? null
-              : DateTime.fromMillisecondsSinceEpoch(
-                  localKnownRemoteSyncAtMillis,
-                ),
-        );
-
-        // Adopt the remote's revision ID.
-        final remoteRevisionId =
-            (remotePayload['syncRevisionId'] as String?)?.trim() ?? '';
-        if (remoteRevisionId.isNotEmpty) {
-          await _setSetting(SettingsKeys.syncDbRevisionId, remoteRevisionId);
-        }
-        final remoteDbTimestampMillis =
-            (remotePayload['dbTimestampMillis'] as num?)?.toInt() ?? 0;
-        if (remoteDbTimestampMillis > 0) {
-          final dbMeta = ref.read(databaseProvider);
-          if (dbMeta != null) {
-            await dbMeta.setSyncDbTimestampMillis(remoteDbTimestampMillis);
-          }
-          await _setSetting(
-            SettingsKeys.syncDbTimestampMillis,
-            remoteDbTimestampMillis,
-          );
-        }
-        final dbAfterPull = ref.read(databaseProvider);
-        if (dbAfterPull != null) {
-          await dbAfterPull.savePeerSyncCheckpoint(
-            peerId: targetPeer.id,
-            lastRevision:
-                (remotePayload['localRevision'] as num?)?.toInt() ??
-                ping.remoteRevision,
-            lastSyncAt: DateTime.fromMillisecondsSinceEpoch(
-              remoteDbTimestampMillis > 0
-                  ? remoteDbTimestampMillis
-                  : DateTime.now().millisecondsSinceEpoch,
-            ),
-            remoteRevisionId: remoteRevisionId,
-          );
-        }
-        await markSyncCompleted(
-          peerId: targetPeer.id,
-          authoritativeTimestampMillis: remoteDbTimestampMillis > 0
-              ? remoteDbTimestampMillis
-              : null,
-        );
-
-        _eventController.add(SyncDataAppliedEvent(result));
-        _eventController.add(const SyncTransferActivityEvent(active: false));
-      } on TimeoutException {
-        throw const DeviceSyncException(
-          'Remote device stopped responding during pull.',
-        );
-      } finally {
-        tcpSocketPull.destroy();
-      }
-      return;
-    }
-
-    // ── Push mode: serialize our database and send it to the peer ─────────
-    final db = ref.read(databaseProvider);
-    if (db == null) {
+    final database = ref.read(databaseProvider);
+    if (database == null) {
       throw const DeviceSyncException('Database is not available.');
     }
-
-    final currentRevisionId = _currentSyncCode();
-
-    _eventController.add(
-      SyncTransferActivityEvent(
-        active: true,
-        message:
-            '[${targetPeer.name}] Step 2/4: Serialising local data snapshot...',
-      ),
-    );
-    final builtPayload = await _codec.buildDeltaPayload(
-      syncRevisionId: currentRevisionId,
-      deviceName: _currentDeviceName(),
-      baseRevision: remoteKnownLocalRevision,
-      baseSyncAtMillis: remoteKnownLocalSyncAtMillis,
-      localRevision: localRevision,
-      includeAllGames: fullScan,
-    );
-    if (expectedReceiverDbName.isNotEmpty) {
-      builtPayload['expectedReceiverDbName'] = expectedReceiverDbName;
-    }
-    builtPayload['senderDbName'] = _currentDatabaseName();
-    builtPayload['requestingPeerId'] = localDeviceId;
-    await _ensureExpectedRemoteDatabaseForPush(
-      targetPeer: targetPeer,
-      expectedRemoteDbName: expectedReceiverDbName,
-    );
-    var lastRound = await _pushDeltaRound(
-      targetPeer: targetPeer,
-      localDeviceId: localDeviceId,
-      builtPayload: builtPayload,
-      expectedRevisionId: currentRevisionId,
-      fallbackRemoteRevision: ping.remoteRevision,
-    );
-
-    var finalSyncedRevisionId = currentRevisionId;
-    final firstRoundBaseSyncAt =
-        (builtPayload['dbTimestampMillis'] as num?)?.toInt() ?? 0;
-
-    final localRevisionAfterFirstRound = await db.getLocalSyncRevision();
-    if (localRevisionAfterFirstRound > localRevision) {
-      final followUpRevisionId = _currentSyncCode();
-      final followUpPayload = await _codec.buildDeltaPayload(
-        syncRevisionId: followUpRevisionId,
-        deviceName: _currentDeviceName(),
-        baseRevision: localRevision,
-        baseSyncAtMillis: firstRoundBaseSyncAt,
-        localRevision: localRevisionAfterFirstRound,
-      );
-      if (expectedReceiverDbName.isNotEmpty) {
-        followUpPayload['expectedReceiverDbName'] = expectedReceiverDbName;
-      }
-      followUpPayload['senderDbName'] = _currentDatabaseName();
-      followUpPayload['requestingPeerId'] = localDeviceId;
-
-      _eventController.add(
-        SyncTransferActivityEvent(
-          active: true,
-          message:
-              '[${targetPeer.name}] Mid-sync local edits detected. Sending follow-up delta...',
+    final databaseName = _currentDatabaseName();
+    if (remoteDbName.isNotEmpty &&
+        databaseName.isNotEmpty &&
+        remoteDbName != databaseName) {
+      _emitSyncEvent(
+        DbMismatchDetectedEvent(
+          peerId: targetPeer.id,
+          peerName: targetPeer.name,
+          localDbName: databaseName,
+          remoteDbName: remoteDbName,
         ),
       );
-
-      await _ensureExpectedRemoteDatabaseForPush(
-        targetPeer: targetPeer,
-        expectedRemoteDbName: expectedReceiverDbName,
-      );
-
-      lastRound = await _pushDeltaRound(
-        targetPeer: targetPeer,
-        localDeviceId: localDeviceId,
-        builtPayload: followUpPayload,
-        expectedRevisionId: followUpRevisionId,
-        fallbackRemoteRevision: lastRound.remoteLocalRevision,
-      );
-
-      finalSyncedRevisionId = followUpRevisionId;
+      // A push makes the receiver switch to this device's database instead.
+      if (isPull) {
+        throw DeviceSyncException(
+          '[${targetPeer.name}] Sync aborted: remote device is using '
+          '"$remoteDbName" but this device uses "$databaseName". '
+          'Both devices must use the same active database file. '
+          'Use the sync dialog to resolve the mismatch.',
+        );
+      }
     }
-
-    _eventController.add(const SyncTransferActivityEvent(active: false));
-
-    // Re-anchor our revision ID to the one we sent.  The receiver has adopted
-    // this same ID, so both devices now share an identical code and the next
-    // checkSyncCode poll returns `matches = true`.  Without this, a concurrent
-    // incoming sync (receiver role on the same device) could have overwritten
-    // syncDbRevisionId with the remote peer's old code, creating a permanent
-    // mismatch that would trigger an infinite sync loop.
-    await _setSetting(SettingsKeys.syncDbRevisionId, finalSyncedRevisionId);
-    await markSyncCompleted(
-      peerId: targetPeer.id,
-      authoritativeTimestampMillis: lastRound.confirmedTimestampMillis > 0
-          ? lastRound.confirmedTimestampMillis
-          : null,
-    );
+    if (isPull) {
+      progress.update('Creating pre-sync backup...', 0.02);
+      final failure = await _backUpBeforeSync(targetPeer.name);
+      if (failure != null) throw DeviceSyncException(failure);
+    }
+    try {
+      await _runSession(
+        peer: targetPeer,
+        mode: isPull ? _SyncMode.pull : _SyncMode.push,
+        database: database,
+        databaseName: databaseName,
+        expectedRemoteDbName: remoteDbName,
+        progress: progress,
+        manual: true,
+      );
+    } finally {
+      _emitSyncEvent(const SyncTransferActivityEvent(active: false));
+    }
   }
 
-  Future<({int confirmedTimestampMillis, int remoteLocalRevision})>
-  _pushDeltaRound({
-    required TrustedSyncPeer targetPeer,
-    required String localDeviceId,
-    required Map<String, dynamic> builtPayload,
-    required String expectedRevisionId,
-    required int fallbackRemoteRevision,
-  }) async {
-    final payload = jsonEncode(builtPayload);
-    final gameCount = (builtPayload['games'] as List?)?.length ?? 0;
-    final deletedCount = (builtPayload['tombstones'] as List?)?.length ?? 0;
-    final fullDataset = builtPayload['fullDataset'] == true;
+  // ── Sync sessions ─────────────────────────────────────────────────────────
 
-    Socket tcpSocket;
+  /// One encrypted session with [peer]. The request carries this device's
+  /// bucket digests; the reply carries the peer's records for buckets that
+  /// differ (unless pushing) and the buckets it wants back (unless pulling).
+  /// Each side captures what it sends before applying what it receives.
+  /// A manual push repeats on the same connection if local edits landed
+  /// meanwhile.
+  Future<void> _runSession({
+    required TrustedSyncPeer peer,
+    required _SyncMode mode,
+    required AppDatabase database,
+    required String databaseName,
+    required String expectedRemoteDbName,
+    required _ProgressReporter progress,
+    bool manual = false,
+  }) async {
+    void requireContext() => _requireManualSyncContext(
+      database: database,
+      databaseName: databaseName,
+      peer: peer,
+    );
+    requireContext();
+    final codec = _codecFor(() => database);
+    final localId = await _ensureDeviceId();
+    final Socket socket;
     try {
-      _eventController.add(
-        SyncTransferActivityEvent(
-          active: true,
-          message: '[${targetPeer.name}] Connecting for data transfer...',
-        ),
+      socket = await _connectSyncSocket(
+        peer.host,
+        peer.transferPort ?? transferPort,
       );
-      tcpSocket = await Socket.connect(
-        targetPeer.host,
-        _syncDataTcpPort,
-      ).timeout(const Duration(seconds: 10));
     } catch (_) {
       throw DeviceSyncException(
-        'Could not connect to ${targetPeer.name} for data transfer. '
+        'Could not connect to ${peer.name}. '
         'Make sure the remote device has sync enabled.',
       );
     }
-
-    _eventController.add(
-      SyncTransferActivityEvent(
-        active: true,
-        message: fullDataset
-            ? '[${targetPeer.name}] Sending $gameCount records and $deletedCount deletions...'
-            : '[${targetPeer.name}] Sending $gameCount changed records and $deletedCount deletions...',
-      ),
-    );
-
-    var confirmedTimestampMillis = 0;
-    var remoteLocalRevision = fallbackRemoteRevision;
-
+    final SyncChannel channel;
     try {
-      final (:sessionKey, :lineIter) = await _performClientHandshake(
-        tcpSocket,
-        targetPeer,
-        localDeviceId,
-      );
+      channel = await _performClientHandshake(socket, peer, localId);
+    } catch (_) {
+      socket.destroy();
+      rethrow;
+    }
+    final steamDigest = manual ? await _steamCacheDigest() : null;
+    final sent = <String>[];
+    var received = _noChanges;
+    try {
+      for (var round = 0; ; round++) {
+        requireContext();
+        progress.update('Comparing databases...', 0.05);
+        await codec.getDatasetDigest();
+        final count = SyncPayloadCodec.bucketCountFor(codec.hashedRecordCount);
+        final local = await codec.getBucketDigests(count);
+        final revisionId = _currentSyncCode();
+        await channel.sendJson({
+          't': 'sync',
+          'mode': mode.name,
+          'syncProtocol': _protocolVersion,
+          'requestingPeerId': localId,
+          'deviceName': _currentDeviceName(),
+          'senderDbName': databaseName,
+          'expectedReceiverDbName': expectedRemoteDbName,
+          'syncRevisionId': revisionId,
+          'interactive': manual || progress.visible,
+          'buckets': local.digests,
+          if (mode.initiatorReceives)
+            'storedCovers': await codec.getLocalCoverDigests(),
+          'steamCacheDigest': ?steamDigest,
+        });
+        progress.update('Waiting for ${peer.name}...', 0.1);
+        final response = _requireReply(
+          await channel.readPayload(
+            onKeepAlive: () =>
+                progress.update('${peer.name} is comparing databases...', 0.12),
+            onProgress: (done, total) =>
+                progress.bytes('Receiving', done, total, from: 0.12, to: 0.5),
+          ),
+          peer,
+        );
+        requireContext();
+        if (_isLargeTransfer(response)) progress.show();
 
-      tcpSocket.add(
-        utf8.encode('${await SyncCrypto.encrypt(payload, sessionKey)}\n'),
-      );
-      await tcpSocket.flush();
+        // Send ours before applying theirs, so their records never echo back.
+        int? sentRevision;
+        if (mode.initiatorSends) {
+          final outgoing = await codec.buildDeltaPayload(
+            syncRevisionId: revisionId,
+            deviceName: _currentDeviceName(),
+            includeSteamCache:
+                steamDigest != null &&
+                response['steamCacheDigest'] != steamDigest,
+            onlyBuckets: (
+              count: count,
+              buckets: _setOf<int>(response, 'want'),
+              hashedRevision: local.revision,
+            ),
+            peerCovers: _setOf<String>(response, 'storedCovers'),
+          );
+          requireContext();
+          sentRevision = outgoing['localRevision'] as int;
+          final summary = _changeSummary(outgoing);
+          sent.add(summary);
+          if (_isLargeTransfer(outgoing)) progress.show();
+          _reportTransfer('[${peer.name}] Sending $summary...');
+          progress.update('Sending $summary...', 0.5);
+          await channel.sendPayload(
+            outgoing,
+            onProgress: (done, total) =>
+                progress.bytes('Sending', done, total, from: 0.5, to: 0.75),
+          );
+        }
 
-      _eventController.add(
-        SyncTransferActivityEvent(
-          active: true,
-          message: '[${targetPeer.name}] Waiting for confirmation...',
+        if (mode.initiatorReceives) {
+          received = _changeSummary(response);
+          _reportTransfer('[${peer.name}] Applying $received...');
+          progress.update('Applying $received...', 0.8);
+          final remoteTimestamp = _intOf(response, 'dbTimestampMillis');
+          final result = await _applyPayload(
+            response,
+            peer: peer,
+            database: database,
+            codec: codec,
+            requireContext: requireContext,
+            manual: manual,
+          );
+          await markSyncCompleted(
+            peerId: peer.id,
+            authoritativeTimestampMillis: manual && remoteTimestamp > 0
+                ? remoteTimestamp
+                : null,
+            adoptRevisionId: manual
+                ? response['syncRevisionId'] as String?
+                : null,
+          );
+          _emitSyncEvent(SyncDataAppliedEvent(result));
+        }
+
+        if (mode.initiatorSends) {
+          progress.update('Waiting for ${peer.name} to apply changes...', 0.9);
+          final ack = _requireReply(
+            await channel.readJson(
+              onKeepAlive: () =>
+                  progress.update('${peer.name} is applying changes...', 0.92),
+            ),
+            peer,
+          );
+          if (ack['syncApplied'] != true) {
+            throw const DeviceSyncException(
+              'Remote device did not confirm sync.',
+            );
+          }
+          requireContext();
+          if (ack['steamCache'] case final Map cache) {
+            await mergeSteamCacheSnapshotFromSync(
+              Map<String, dynamic>.from(cache),
+            );
+          }
+          if (mode == _SyncMode.push) {
+            // The receiver adopted the revision ID sent, so both now match.
+            final timestamp = _intOf(ack, 'dbTimestampMillis');
+            await markSyncCompleted(
+              peerId: peer.id,
+              authoritativeTimestampMillis: timestamp > 0 ? timestamp : null,
+              adoptRevisionId: revisionId,
+            );
+          }
+        }
+
+        final editedMeanwhile =
+            mode == _SyncMode.push &&
+            sentRevision != null &&
+            await database.getLocalSyncRevision() > sentRevision;
+        if (!editedMeanwhile || round >= 2) break;
+        _reportTransfer(
+          '[${peer.name}] Mid-sync local edits detected. Sending follow-up delta...',
+        );
+      }
+      progress.finish(switch (mode) {
+        _SyncMode.exchange =>
+          'Databases match. Sent ${sent.single}, received $received.',
+        _SyncMode.pull => _transferOutcome(
+          'Received',
+          received,
+          'from',
+          peer.name,
+        ),
+        _SyncMode.push => _transferOutcome(
+          'Sent',
+          sent.join(', then '),
+          'to',
+          peer.name,
+        ),
+      });
+      await database.setPeerLastSessionAt(peer.id, DateTime.now());
+    } on TimeoutException {
+      throw DeviceSyncException('${peer.name} stopped responding during sync.');
+    } on SyncFrameException catch (error) {
+      throw DeviceSyncException(error.message);
+    } finally {
+      await channel.close();
+    }
+  }
+
+  /// Applies a peer's records with its checkpoint in one transaction that
+  /// rolls back if the database or pairing changes meanwhile.
+  Future<SyncImportResult> _applyPayload(
+    Map<String, dynamic> payload, {
+    required TrustedSyncPeer peer,
+    required AppDatabase database,
+    required SyncPayloadCodec codec,
+    required void Function() requireContext,
+    required bool manual,
+  }) async {
+    if (payload['steamCache'] case final Map cache) {
+      await mergeSteamCacheSnapshotFromSync(Map<String, dynamic>.from(cache));
+    }
+    final remoteTimestamp = _intOf(payload, 'dbTimestampMillis');
+    final previousApplied = _appliedRevision;
+    final SyncImportResult result;
+    try {
+      result = await database.transaction(() async {
+        requireContext();
+        final applied = await codec.applyDeltaPayload(
+          _payloadRecords(payload['games']),
+          tombstones: _payloadRecords(payload['tombstones']),
+          covers: payload['covers'] as Map<String, SyncCover>? ?? const {},
+        );
+        requireContext();
+        await database.savePeerSyncCheckpoint(
+          peerId: peer.id,
+          lastRevision: _intOf(payload, 'localRevision'),
+          lastSyncAt: manual && remoteTimestamp > 0
+              ? DateTime.fromMillisecondsSinceEpoch(remoteTimestamp)
+              : DateTime.now(),
+          remoteRevisionId: manual
+              ? payload['syncRevisionId'] as String? ?? ''
+              : payload['contentDigest'] as String? ?? '',
+        );
+        requireContext();
+        // Noted before the commit: the revision watch wakes on commit and
+        // must already know the records came from [peer], or it would
+        // signal them back as a local edit and start another sync.
+        _appliedRevision = (
+          revision: await database.getLocalSyncRevision(),
+          peerId: peer.id,
+        );
+        return applied;
+      });
+    } catch (_) {
+      _appliedRevision = previousApplied;
+      rethrow;
+    }
+    // An encrypted database runs on a decrypted copy, which is gone if the
+    // app is killed before its next save.
+    await persistEncryptedDbIfNeeded(ref, database: database);
+    return result;
+  }
+
+  /// Backs up the active database before a manual sync applies anything to
+  /// it, labelled so the Backup Manager can undo the sync; the reason the
+  /// sync must stop, or null.
+  Future<String?> _backUpBeforeSync(String peerName) async {
+    _reportTransfer('[$peerName] Creating pre-sync backup...');
+    final backup = await ref
+        .read(backupServiceProvider)
+        .createBackup(kind: BackupKind.preSync, peerName: peerName);
+    if (backup.success) return null;
+    return 'Sync stopped: the pre-sync backup failed. ${backup.error ?? ''}'
+        .trim();
+  }
+
+  /// A reply from the peer, or the reason it could not serve the session.
+  Map<String, dynamic> _requireReply(
+    Map<String, dynamic>? reply,
+    TrustedSyncPeer peer,
+  ) {
+    if (reply == null) {
+      throw const DeviceSyncException('Remote device did not confirm sync.');
+    }
+    if (reply['syncProtocol'] != _protocolVersion) {
+      throw const DeviceSyncException(_incompatibleSyncMessage);
+    }
+    if (reply['errorCode'] == 'receiver_db_changed') {
+      throw DeviceSyncException(
+        '[${peer.name}] Sync cancelled because the receiver switched active '
+        'database from "${reply['expectedReceiverDbName']}" to '
+        '"${reply['receiverDbName']}" before apply. '
+        'Please recheck and start sync again.',
+      );
+    }
+    final error = (reply['error'] as String?)?.trim() ?? '';
+    if (error.isNotEmpty) throw DeviceSyncException('[${peer.name}] $error');
+    return reply;
+  }
+
+  /// Steam metadata travels only when the two caches differ.
+  Future<String> _steamCacheDigest() async =>
+      steamCacheDigest(await _codec.exportSteamCache());
+
+  /// The digest of a Steam cache without cover addresses: a merge keeps
+  /// each device's own, so they would always differ.
+  @visibleForTesting
+  static String steamCacheDigest(Map<String, dynamic> cache) =>
+      SyncEntryFingerprint.hashBytes(
+        _jsonBytes(
+          _canonicalizeJson({
+            for (final MapEntry(:key, :value) in cache.entries)
+              key: value is Map ? (Map.of(value)..remove('image_url')) : value,
+          }),
         ),
       );
 
-      const perLineTimeout = Duration(seconds: 15);
-      final overallDeadline = DateTime.now().add(const Duration(minutes: 3));
-      String? confirmationLine;
-      try {
-        while (await lineIter.moveNext().timeout(
-          perLineTimeout,
-          onTimeout: () => false,
-        )) {
-          if (DateTime.now().isAfter(overallDeadline)) {
-            throw const DeviceSyncException(
-              'Sync timed out — overall 3-minute limit exceeded.',
-            );
-          }
-          final trimmed = lineIter.current.trim();
-          if (trimmed.isEmpty) continue;
-          final decrypted = await SyncCrypto.decrypt(trimmed, sessionKey);
-          try {
-            final probe = jsonDecode(decrypted);
-            if (probe is Map<String, dynamic> && probe['keepAlive'] == true) {
-              _eventController.add(
-                SyncTransferActivityEvent(
-                  active: true,
-                  message: '[${targetPeer.name}] Remote is still processing...',
-                ),
-              );
-              continue;
-            }
-          } catch (_) {}
-          confirmationLine = decrypted;
-          break;
-        }
-      } on TimeoutException {
-        throw const DeviceSyncException(
-          'Remote device stopped responding during sync.',
-        );
-      } finally {
-        await lineIter.cancel();
-      }
+  // ── Transfer helpers ──────────────────────────────────────────────────────
 
-      if (confirmationLine == null || confirmationLine.isEmpty) {
-        throw const DeviceSyncException(
-          'Remote device did not return sync confirmation.',
-        );
-      }
+  /// Automatic syncs moving at least this many records show a progress
+  /// notification; smaller ones stay in the background.
+  static const int _progressNotifyRecords = 100;
 
-      try {
-        final responsePayload = jsonDecode(confirmationLine);
-        if (responsePayload is Map<String, dynamic>) {
-          final receiverApplied = responsePayload['syncApplied'] == true;
-          if (!receiverApplied) {
-            final errorCode =
-                (responsePayload['errorCode'] as String?)?.trim() ?? '';
-            final expectedDbName =
-                (responsePayload['expectedReceiverDbName'] as String?)
-                    ?.trim() ??
-                '';
-            final receiverDbName =
-                (responsePayload['receiverDbName'] as String?)?.trim() ?? '';
-            if (errorCode == 'receiver_db_changed') {
-              throw DeviceSyncException(
-                '[${targetPeer.name}] Sync cancelled because the receiver switched active database '
-                'from "$expectedDbName" to "$receiverDbName" before apply. '
-                'Please recheck and start sync again.',
-              );
-            }
+  static bool _isLargeTransfer(Map<String, dynamic> payload) =>
+      ((payload['games'] as List?)?.length ?? 0) +
+          ((payload['tombstones'] as List?)?.length ?? 0) >=
+      _progressNotifyRecords;
 
-            final remoteError =
-                (responsePayload['error'] as String?)?.trim() ?? '';
-            if (remoteError.isNotEmpty) {
-              throw DeviceSyncException('[${targetPeer.name}] $remoteError');
-            }
+  static String _transferOutcome(
+    String verb,
+    String summary,
+    String preposition,
+    String peerName,
+  ) => summary == _noChanges
+      ? 'Databases already match $peerName.'
+      : '$verb $summary $preposition $peerName.';
 
-            throw const DeviceSyncException(
-              'Remote device did not confirm synced state.',
-            );
-          }
+  static const String _noChanges = 'no changes';
 
-          final confirmedRevisionId =
-              (responsePayload['syncRevisionId'] as String?)?.trim() ?? '';
-          if (confirmedRevisionId.isNotEmpty &&
-              confirmedRevisionId != expectedRevisionId) {
-            throw DeviceSyncException(
-              '[${targetPeer.name}] Sync ID mismatch after apply '
-              '(sent: $expectedRevisionId, got: $confirmedRevisionId). '
-              'Sync may be incomplete.',
-            );
-          }
-
-          final responseSteamCache = responsePayload['steamCache'];
-          if (responseSteamCache is Map) {
-            await mergeSteamCacheSnapshotFromSync(
-              Map<String, dynamic>.from(responseSteamCache),
-            );
-          }
-
-          confirmedTimestampMillis =
-              (responsePayload['dbTimestampMillis'] as num?)?.toInt() ?? 0;
-          remoteLocalRevision =
-              (responsePayload['localRevision'] as num?)?.toInt() ??
-              fallbackRemoteRevision;
-
-          final dbAfterPush = ref.read(databaseProvider);
-          if (dbAfterPush != null) {
-            await dbAfterPush.savePeerSyncCheckpoint(
-              peerId: targetPeer.id,
-              lastRevision: remoteLocalRevision,
-              lastSyncAt: DateTime.fromMillisecondsSinceEpoch(
-                confirmedTimestampMillis > 0
-                    ? confirmedTimestampMillis
-                    : DateTime.now().millisecondsSinceEpoch,
-              ),
-              remoteRevisionId: confirmedRevisionId,
-            );
-          }
-        }
-      } catch (e) {
-        if (e is DeviceSyncException) {
-          rethrow;
-        }
-        throw const DeviceSyncException(
-          'Failed to confirm remote sync completion.',
-        );
-      }
-    } finally {
-      tcpSocket.destroy();
-    }
-
-    return (
-      confirmedTimestampMillis: confirmedTimestampMillis,
-      remoteLocalRevision: remoteLocalRevision,
-    );
+  static String _changeSummary(Map<String, dynamic> payload) {
+    final games = (payload['games'] as List?)?.length ?? 0;
+    final deletions = (payload['tombstones'] as List?)?.length ?? 0;
+    if (games == 0 && deletions == 0) return _noChanges;
+    final parts = [
+      if (games > 0) '$games record${games == 1 ? '' : 's'}',
+      if (deletions > 0) '$deletions deletion${deletions == 1 ? '' : 's'}',
+    ];
+    return parts.join(' and ');
   }
 
-  Future<void> _setSetting<T>(String key, T value) {
-    return ref.read(settingsProvider.notifier).setSetting(key, value);
-  }
+  T _setting<T>(String key) => readSetting<T>(ref.read(settingsProvider), key);
+
+  Future<void> _setSetting<T>(String key, T value) =>
+      ref.read(settingsProvider.notifier).set(key, value);
 
   Future<String> _ensureDeviceId() async {
     final settings = ref.read(settingsProvider);
-    var deviceId =
-        (settings[SettingsKeys.syncDeviceId] as String?) ??
-        DefaultSettings.syncDeviceId;
+    var deviceId = readSetting<String>(settings, SettingsKeys.syncDeviceId);
 
     if (deviceId.isEmpty) {
       deviceId = _uuid.v4();
@@ -2150,35 +2063,40 @@ class DeviceSyncService {
   }
 
   Future<void> ensureDiscoveryResponder({required String deviceId}) async {
-    if (kIsWeb || _responderSocket != null) {
-      return;
+    if (!_foreground || kIsWeb) return;
+    final pending = _responderStartup;
+    if (pending != null) return pending;
+    if (_responderSocket != null) return _startSyncServer();
+    final startup = _initializeDiscoveryResponder(deviceId: deviceId);
+    _responderStartup = startup;
+    try {
+      await startup;
+    } finally {
+      if (identical(_responderStartup, startup)) _responderStartup = null;
     }
+  }
+
+  Future<void> _initializeDiscoveryResponder({required String deviceId}) async {
+    final epoch = _networkEpoch;
 
     // Bind to all network interfaces (0.0.0.0) to enable LAN discovery.
     // This will trigger Windows Firewall prompt on first run for portable versions.
-    final socket = await RawDatagramSocket.bind(
-      InternetAddress.anyIPv4,
-      defaultLanPort,
-      reuseAddress: true,
-      reusePort: false,
+    final socket = await _bindSyncPort(
+      'discovery',
+      discoveryPort,
+      () => RawDatagramSocket.bind(InternetAddress.anyIPv4, discoveryPort),
     );
+    if (!_foreground || epoch != _networkEpoch) {
+      socket.close();
+      return;
+    }
     _responderSocket = socket;
 
     _responderSub = socket.listen(
       (event) {
-        if (event != RawSocketEvent.read) {
-          return;
-        }
-
-        final datagram = socket.receive();
-        if (datagram == null) {
-          return;
-        }
-
-        final payload = _decodePacket(datagram.data);
-        if (payload == null) {
-          return;
-        }
+        final packet = _receivePacket(socket, event);
+        if (packet == null) return;
+        final (:datagram, :payload) = packet;
 
         if (payload['type'] != _discoverType) {
           unawaited(
@@ -2187,436 +2105,421 @@ class DeviceSyncService {
               datagram: datagram,
               payload: payload,
               deviceId: deviceId,
+            ).catchError(
+              (Object error, StackTrace stack) => AppLog.w(
+                'Sync control packet ignored',
+                error: error,
+                name: 'Sync',
+              ),
             ),
           );
           return;
         }
 
-        final from = payload['from'];
-        if (from is! Map) {
-          return;
-        }
-
-        final fromMap = Map<String, dynamic>.from(from);
-        final fromId = (fromMap['id'] as String?)?.trim() ?? '';
-        if (fromId.isNotEmpty && fromId == deviceId) {
-          return;
-        }
+        final fromId = _senderId(payload);
+        if (fromId == null) return;
+        if (fromId.isNotEmpty && fromId == deviceId) return;
 
         final replyPort =
             (payload['replyPort'] as num?)?.toInt() ?? datagram.port;
 
-        final replyPacket = utf8.encode(
-          jsonEncode({
-            'type': _discoverResponseType,
-            'protocol': _protocolVersion,
-            'from': _localIdentityMap(deviceId),
-            'port': defaultLanPort,
-          }),
-        );
+        final replyPacket = _jsonBytes({
+          'type': _discoverResponseType,
+          'protocol': _protocolVersion,
+          'from': _localIdentityMap(deviceId),
+          'port': discoveryPort,
+          'transferPort': transferPort,
+        });
 
         socket.send(replyPacket, datagram.address, replyPort);
       },
-      onError: (Object error, StackTrace stackTrace) async {
-        await stopDiscoveryResponder();
-      },
-      onDone: () async {
-        await stopDiscoveryResponder();
-      },
+      // dart:io closes the socket on any error, such as a reply sent while
+      // Wi-Fi drops. Only the responder reopens: pairing and the sync server
+      // carry on, and the device stays visible.
+      onError: (Object _) => _reopenResponder(socket, deviceId),
+      onDone: () => _reopenResponder(socket, deviceId),
     );
 
     // Start the TCP sync data server alongside the UDP responder.
-    await _startSyncServer();
+    try {
+      await _startSyncServer();
+    } catch (_) {
+      await stopDiscoveryResponder();
+      rethrow;
+    }
+  }
+
+  void _reopenResponder(RawDatagramSocket socket, String deviceId) {
+    if (!identical(socket, _responderSocket)) return;
+    unawaited(_responderSub?.cancel());
+    _responderSub = null;
+    _responderSocket = null;
+    socket.close();
+    if (_foreground && _syncEnabled) {
+      // Binding works while the network is down; a later scan retries if not.
+      unawaited(
+        ensureDiscoveryResponder(deviceId: deviceId).catchError((Object _) {}),
+      );
+    }
   }
 
   Future<void> _startSyncServer() async {
-    if (kIsWeb || _syncServer != null) return;
+    if (!_foreground || kIsWeb || _syncServer != null) return;
+    final pending = _serverStartup;
+    if (pending != null) return pending;
+    final startup = _initializeSyncServer();
+    _serverStartup = startup;
     try {
-      // Bind to all network interfaces (0.0.0.0) to accept connections from LAN.
-      // This will trigger Windows Firewall prompt on first run, allowing users
-      // to grant network access for the portable version of the app.
-      _syncServer = await ServerSocket.bind(
-        InternetAddress.anyIPv4,
-        _syncDataTcpPort,
-        shared: true,
+      await startup;
+    } finally {
+      if (identical(_serverStartup, startup)) _serverStartup = null;
+    }
+  }
+
+  Future<void> _initializeSyncServer() async {
+    final epoch = _networkEpoch;
+    // Bind to all network interfaces (0.0.0.0) to accept connections from LAN.
+    // This will trigger Windows Firewall prompt on first run, allowing users
+    // to grant network access for the portable version of the app.
+    final server = await _bindSyncPort(
+      'transfer',
+      transferPort,
+      () => ServerSocket.bind(InternetAddress.anyIPv4, transferPort),
+    );
+    if (!_foreground || epoch != _networkEpoch) {
+      await server.close();
+      return;
+    }
+    _syncServer = server;
+    server.listen(
+      _handleIncomingSyncConnection,
+      onError: (_) {},
+      cancelOnError: false,
+    );
+  }
+
+  /// Binds one of the sync ports, logging the real error and naming the port
+  /// when another program holds it: EADDRINUSE is 98 on Linux and Android,
+  /// 48 on macOS and 10048 on Windows. With no OS error, dart:io refused a
+  /// second bind of the port within this process.
+  Future<T> _bindSyncPort<T>(
+    String role,
+    int port,
+    Future<T> Function() bind,
+  ) async {
+    try {
+      return await bind();
+    } on SocketException catch (error) {
+      AppLog.w('Sync $role port $port bind failed', error: error, name: 'Sync');
+      final os = error.osError;
+      final inUse = os == null || const {98, 48, 10048}.contains(os.errorCode);
+      throw DeviceSyncException(
+        inUse
+            ? 'Could not start device sync. The $role port ($port) is in use '
+                  'by another program, or UniKM is already running.'
+            : 'Could not start device sync. The $role port ($port) could not '
+                  'be opened: ${os.message}',
       );
-      _syncServer!.listen(
-        _handleIncomingSyncConnection,
-        onError: (_) {},
-        cancelOnError: false,
-      );
-    } catch (_) {
-      _syncServer = null;
     }
   }
 
   Future<void> _handleIncomingSyncConnection(Socket socket) async {
-    // Set the flag synchronously before any await so that _pollSyncCode (which
-    // runs on the timer) sees it immediately and does not launch a competing
-    // initiator sync that would race to overwrite the revision ID we are about
-    // to adopt from the incoming sender.
-    _receiverSyncInFlight = true;
-    // Single StreamIterator for all reads on this socket.
-    final lineIter = StreamIterator<String>(
-      utf8.decoder.bind(socket).transform(const LineSplitter()),
+    if (!_foreground) {
+      socket.destroy();
+      return;
+    }
+    _trackSyncSocket(socket);
+    // Counted before any await so a competing initiator sync sees it at once.
+    _incomingSyncCount++;
+    var countedAsSync = true;
+    final reader = SyncByteReader(socket);
+    // Shown once the peer asks for it, or once the transfer proves large.
+    final progress = _ProgressReporter(
+      _emitSyncEvent,
+      title: 'Syncing',
+      visible: false,
     );
     try {
-      _eventController.add(
-        const SyncTransferActivityEvent(
-          active: true,
-          message: 'Incoming sync: waiting for data...',
-        ),
-      );
-
-      // ── Read first line and detect protocol version ───────────────────────
-      bool gotFirst;
+      final Map<String, dynamic> hello;
       try {
-        gotFirst = await lineIter.moveNext().timeout(
-          const Duration(seconds: 10),
-        );
-      } on TimeoutException {
-        return;
-      }
-      if (!gotFirst || lineIter.current.trim().isEmpty) return;
-      final firstLine = lineIter.current.trim();
-
-      Map<String, dynamic>? firstParsed;
-      try {
-        firstParsed = jsonDecode(firstLine) as Map<String, dynamic>?;
+        final line = await reader.readLine();
+        if (line == null || line.isEmpty) return;
+        hello = jsonDecode(line) as Map<String, dynamic>;
       } catch (_) {
         return;
       }
-      if (firstParsed == null) return;
-
-      // ── Encrypted protocol only (v2) ─────────────────────────────────────
-      if (firstParsed['v'] != 2) {
-        debugPrint('Sync: rejected non-v2 connection on encrypted channel.');
+      if (hello['t'] == 'pair') {
+        _incomingSyncCount--;
+        countedAsSync = false;
+        await _servePairing(socket, reader, hello);
         return;
       }
-
-      // Complete key exchange, then read and decrypt the payload line.
-      final handshakeResult = await _performServerHandshake(
+      _reportTransfer('Incoming sync: waiting for data...');
+      if (hello['v'] != 2) {
+        AppLog.w(
+          'Rejected non-v2 connection on encrypted channel',
+          name: 'Sync',
+        );
+        return;
+      }
+      final handshake = await _performServerHandshake(socket, hello);
+      if (handshake == null) return;
+      final channel = SyncChannel(
         socket,
-        firstParsed,
+        reader,
+        handshake.sessionKey,
+        client: false,
       );
-      if (handshakeResult == null) return;
-      final sessionKey = handshakeResult.sessionKey;
-
-      bool gotPayload;
-      try {
-        gotPayload = await lineIter.moveNext().timeout(
-          const Duration(seconds: 20),
+      final peerId = hello['peerId'] as String? ?? '';
+      progress.title =
+          'Syncing with ${_trustedPeerById(peerId)?.name ?? 'paired device'}';
+      while (true) {
+        // The peer cannot impersonate another paired device, and an unpair
+        // during the session ends it.
+        final request = await channel.readJson(
+          idle: const Duration(seconds: 60),
         );
-      } on TimeoutException {
-        return;
-      }
-      if (!gotPayload || lineIter.current.trim().isEmpty) return;
-      final encryptedLine = lineIter.current.trim();
-
-      String requestLine;
-      try {
-        requestLine = await SyncCrypto.decrypt(encryptedLine, sessionKey);
-      } catch (e) {
-        debugPrint('Sync: decryption failed for incoming payload: $e');
-        return;
-      }
-
-      Map<String, dynamic>? payload;
-      try {
-        payload = jsonDecode(requestLine) as Map<String, dynamic>?;
-      } catch (_) {
-        return;
-      }
-      if (payload == null) return;
-
-      final syncRevisionId =
-          (payload['syncRevisionId'] as String?)?.trim() ?? '';
-      final senderPeerId =
-          (payload['requestingPeerId'] as String?)?.trim() ?? '';
-      final senderName = (payload['deviceName'] as String?)?.trim() ?? '';
-      final displayName = senderName.isNotEmpty ? senderName : 'remote device';
-
-      // Helper: sends [json] to the client as an encrypted line.
-      Future<void> sendLine(Map<String, dynamic> json) async {
-        final content = await SyncCrypto.encrypt(jsonEncode(json), sessionKey);
-        socket.add(utf8.encode('$content\n'));
-      }
-
-      // ── Pull request: remote is asking US to push our database to them ──
-      if (payload['pullRequest'] == true) {
-        final requesterPeerId =
-            (payload['requestingPeerId'] as String?)?.trim() ?? '';
-        final requestFullDataset = payload['requestFullDataset'] == true;
-        _eventController.add(
-          SyncTransferActivityEvent(
-            active: true,
-            message: requestFullDataset
-                ? '[$displayName] Pull request received. Sending full data snapshot...'
-                : '[$displayName] Pull request received. Sending delta snapshot...',
-          ),
-        );
-        final currentRevisionId = _currentSyncCode();
-        final peerState = await _getLocalSyncStateForPeer(requesterPeerId);
-        final responsePayload = await _codec.buildDeltaPayload(
-          syncRevisionId: currentRevisionId,
-          deviceName: _currentDeviceName(),
-          baseRevision: (payload['knownRemoteRevision'] as num?)?.toInt() ?? 0,
-          baseSyncAtMillis:
-              (payload['knownRemoteSyncAt'] as num?)?.toInt() ?? 0,
-          localRevision: peerState['localRevision'] as int? ?? 0,
-          includeAllGames: requestFullDataset,
-        );
-        await sendLine(responsePayload);
-        await socket.flush();
-        final db = ref.read(databaseProvider);
-        if (db != null && requesterPeerId.isNotEmpty) {
-          final responseDbTimestampMillis =
-              (responsePayload['dbTimestampMillis'] as num?)?.toInt() ??
-              DateTime.now().millisecondsSinceEpoch;
-          await db.savePeerSyncCheckpoint(
-            peerId: requesterPeerId,
-            lastRevision: (peerState['localRevision'] as int?) ?? 0,
-            lastSyncAt: DateTime.fromMillisecondsSinceEpoch(
-              responseDbTimestampMillis,
-            ),
-            remoteRevisionId: currentRevisionId,
-          );
-        }
-        _eventController.add(const SyncTransferActivityEvent(active: false));
-        return;
-      }
-
-      // ── Normal push: remote is sending their database to us ──
-      final senderDbName =
-          (payload['senderDbName'] as String?)?.trim() ?? '';
-      final expectedReceiverDbName =
-          (payload['expectedReceiverDbName'] as String?)?.trim() ?? '';
-
-      // If the sender included its DB name and it differs from ours,
-      // switch to (or create) the sender's database file first.
-      var switchedBySenderDb = false;
-      if (senderDbName.isNotEmpty) {
-        final activeReceiverDbName = _currentDatabaseName();
-        if (activeReceiverDbName != senderDbName) {
-          final switchCallback = ref.read(databaseSwitchCallbackProvider);
-          if (switchCallback != null) {
-            // Resolve the target path using the default DB directory so that
-            // well-known filenames (e.g. keys.db) are found/created in their
-            // canonical location rather than the current DB's directory.
-            final defaultDbPath = await AppDatabase.getDatabasePath();
-            final defaultDbDir = p.dirname(defaultDbPath);
-            var targetBasePath = p.join(defaultDbDir, senderDbName);
-            if (!File(targetBasePath).existsSync()) {
-              // Also check the current DB's directory as a fallback.
-              final currentBasePath = ref
-                      .read(settingsProvider)[SettingsKeys.databasePath]
-                  as String? ??
-                  '';
-              if (currentBasePath.isNotEmpty) {
-                final altPath = p.join(
-                  p.dirname(currentBasePath),
-                  senderDbName,
-                );
-                if (File(altPath).existsSync()) {
-                  targetBasePath = altPath;
-                }
-              }
-            }
-            _eventController.add(
-              SyncTransferActivityEvent(
-                active: true,
-                message:
-                    '[$displayName] Switching database to "$senderDbName" '
-                    'to match sender...',
-              ),
-            );
-            final targetFile = File(targetBasePath);
-            if (targetFile.existsSync()) {
-              await switchCallback(OpenDatabaseRequest(targetBasePath));
-            } else {
-              await switchCallback(
-                CreateDatabaseRequest(
-                  path: targetBasePath,
-                  encrypted: false,
-                ),
-              );
-            }
-            switchedBySenderDb = true;
-            _eventController.add(
-              SyncTransferActivityEvent(
-                active: true,
-                message:
-                    '[$displayName] Database switched to "$senderDbName". '
-                    'Applying incoming data...',
-              ),
-            );
-          }
-        }
-      }
-
-      if (!switchedBySenderDb && expectedReceiverDbName.isNotEmpty) {
-        final activeReceiverDbName = _currentDatabaseName();
-        if (activeReceiverDbName != expectedReceiverDbName) {
-          await sendLine({
-            'syncApplied': false,
-            'errorCode': 'receiver_db_changed',
-            'error':
-                'Receiver active database changed before apply. Sync cancelled.',
-            'expectedReceiverDbName': expectedReceiverDbName,
-            'receiverDbName': activeReceiverDbName,
-            'syncRevisionId': syncRevisionId,
-          });
-          await socket.flush();
-          _eventController.add(
-            SyncTransferActivityEvent(
-              active: true,
-              message:
-                  '[$displayName] Sync blocked: active database changed from "$expectedReceiverDbName" to "$activeReceiverDbName".',
-            ),
-          );
-          _eventController.add(const SyncTransferActivityEvent(active: false));
+        final peer = _trustedPeerById(peerId);
+        final mode = _SyncMode.values.asNameMap()[request?['mode']];
+        if (request == null ||
+            mode == null ||
+            request['t'] != 'sync' ||
+            request['syncProtocol'] != _protocolVersion ||
+            request['requestingPeerId'] != peerId ||
+            peer == null ||
+            peer.pairingId != (hello['pairingId'] ?? '') ||
+            peer.fingerprint != hello['spub']) {
           return;
         }
-      }
-
-      final incomingSteamCache = payload['steamCache'];
-      if (incomingSteamCache is Map) {
-        await mergeSteamCacheSnapshotFromSync(
-          Map<String, dynamic>.from(incomingSteamCache),
+        final keepAlive = Timer.periodic(
+          const Duration(seconds: 4),
+          (_) => unawaited(channel.keepAlive().catchError((Object _) {})),
         );
-      }
-      final gamesRaw = payload['games'];
-      final games = gamesRaw is List
-          ? gamesRaw
-                .whereType<Map>()
-                .map((e) => Map<String, dynamic>.from(e))
-                .toList(growable: false)
-          : const <Map<String, dynamic>>[];
-      final tombstonesRaw = payload['tombstones'];
-      final tombstones = tombstonesRaw is List
-          ? tombstonesRaw
-                .whereType<Map>()
-                .map((e) => Map<String, dynamic>.from(e))
-                .toList(growable: false)
-          : const <Map<String, dynamic>>[];
-      final incomingFullDataset = payload['fullDataset'] == true;
-
-      _eventController.add(
-        SyncTransferActivityEvent(
-          active: true,
-          message: incomingFullDataset
-              ? '[$displayName] Received ${games.length} records and ${tombstones.length} deletions. Applying...'
-              : '[$displayName] Received ${games.length} changed records and ${tombstones.length} deletions. Applying...',
-        ),
-      );
-
-      // Send keep-alive pings every 4 seconds so the initiator doesn't time
-      // out while applying cover images and DB writes.
-      Timer? keepAliveTimer;
-      keepAliveTimer = Timer.periodic(const Duration(seconds: 4), (_) async {
         try {
-          final content = await SyncCrypto.encrypt(
-            '{"keepAlive":true}',
-            sessionKey,
-          );
-          socket.add(utf8.encode('$content\n'));
-        } catch (_) {}
-      });
-
-      final SyncImportResult result;
-      try {
-        final receiverPeerState = await _getLocalSyncStateForPeer(senderPeerId);
-        final peerKnownSyncAtMillis =
-            receiverPeerState['peerKnownSyncAt'] as int? ?? 0;
-        result = await _codec.applyDeltaPayload(
-          games,
-          tombstones: tombstones,
-          lastSyncAt: peerKnownSyncAtMillis <= 0
-              ? null
-              : DateTime.fromMillisecondsSinceEpoch(peerKnownSyncAtMillis),
-        );
-      } finally {
-        keepAliveTimer.cancel();
-        keepAliveTimer = null;
-      }
-
-      _eventController.add(
-        SyncTransferActivityEvent(
-          active: true,
-          message:
-              '[$displayName] Replaced database: ${result.inserted} game records applied. Confirming...',
-        ),
-      );
-
-      // Adopt the initiator's revision ID so both devices share the same sync
-      // code after this exchange.
-      final adoptedRevisionId = syncRevisionId.isEmpty
-          ? _currentSyncCode()
-          : syncRevisionId;
-      if (syncRevisionId.isNotEmpty) {
-        await _setSetting(SettingsKeys.syncDbRevisionId, adoptedRevisionId);
-      }
-      final db = ref.read(databaseProvider);
-      final senderDbTimestampMillis =
-          (payload['dbTimestampMillis'] as num?)?.toInt() ?? 0;
-      if (senderDbTimestampMillis > 0) {
-        await _setSetting(
-          SettingsKeys.syncDbTimestampMillis,
-          senderDbTimestampMillis,
-        );
-        if (db != null) {
-          await db.setSyncDbTimestampMillis(senderDbTimestampMillis);
+          if (!await _serveSession(channel, request, mode, peer, progress)) {
+            return;
+          }
+          await ref
+              .read(databaseProvider)
+              ?.setPeerLastSessionAt(peer.id, DateTime.now());
+        } finally {
+          keepAlive.cancel();
         }
       }
-      if (db != null && senderPeerId.isNotEmpty) {
-        await db.savePeerSyncCheckpoint(
-          peerId: senderPeerId,
-          lastRevision: (payload['localRevision'] as num?)?.toInt() ?? 0,
-          lastSyncAt: DateTime.fromMillisecondsSinceEpoch(
-            senderDbTimestampMillis > 0
-                ? senderDbTimestampMillis
-                : DateTime.now().millisecondsSinceEpoch,
-          ),
-          remoteRevisionId: adoptedRevisionId,
-        );
-      }
-      // Record the sync timestamp on the receiver side.
-      await markSyncCompleted(
-        authoritativeTimestampMillis: senderDbTimestampMillis > 0
-            ? senderDbTimestampMillis
-            : null,
-      );
-
-      // Send a lightweight confirmation — NO games — so the initiator never
-      // applies our data back and accidentally restores anything it deleted.
-      // Include steam cache so metadata stays bidirectional.
-      final steamCache = await exportSteamCacheSnapshotForSync();
-      final confirmedLocalState = await _getLocalSyncStateForPeer(senderPeerId);
-      await sendLine({
-        'syncApplied': true,
-        'syncRevisionId': adoptedRevisionId,
-        'localRevision': (confirmedLocalState['localRevision'] as int?) ?? 0,
-        'dbTimestampMillis':
-            (confirmedLocalState['localDbTimestamp'] as int?) ??
-            DateTime.now().millisecondsSinceEpoch,
-        'steamCache': steamCache,
-      });
-      await socket.flush();
-
-      _eventController.add(SyncDataAppliedEvent(result));
-      _eventController.add(const SyncTransferActivityEvent(active: false));
     } catch (e) {
-      debugPrint('Sync server receive error: $e');
+      AppLog.w('Sync server receive error', error: e, name: 'Sync');
+      progress.fail('Sync failed: $e');
     } finally {
-      await lineIter.cancel();
+      await reader.cancel();
       socket.destroy();
-      _receiverSyncInFlight = false;
+      if (countedAsSync) {
+        _incomingSyncCount--;
+        if (!_receiverSyncInFlight) {
+          _emitSyncEvent(const SyncTransferActivityEvent(active: false));
+        }
+      }
     }
   }
 
+  /// Serves one request; false ends the connection.
+  Future<bool> _serveSession(
+    SyncChannel channel,
+    Map<String, dynamic> request,
+    _SyncMode mode,
+    TrustedSyncPeer peer,
+    _ProgressReporter progress,
+  ) async {
+    final senderName = (request['deviceName'] as String?)?.trim() ?? '';
+    final displayName = peer.name.trim().isNotEmpty
+        ? peer.name
+        : senderName.isNotEmpty
+        ? senderName
+        : 'remote device';
+    progress.title = switch (mode) {
+      _SyncMode.pull => 'Sending to $displayName',
+      _SyncMode.exchange => 'Syncing with $displayName',
+      _SyncMode.push => 'Receiving from $displayName',
+    };
+    if (request['interactive'] == true) progress.show();
+    final senderDbName = (request['senderDbName'] as String?)?.trim() ?? '';
+    final expected =
+        (request['expectedReceiverDbName'] as String?)?.trim() ?? '';
+
+    // A push switches this device to (or creates) the sender's database file.
+    var switched = false;
+    if (mode == _SyncMode.push &&
+        senderDbName.isNotEmpty &&
+        senderDbName != _currentDatabaseName()) {
+      if (!isValidSyncDatabaseFileName(senderDbName)) return false;
+      _reportTransfer(
+        '[$displayName] Switching database to "$senderDbName" to match sender...',
+      );
+      await _switchToDatabaseNamed(senderDbName);
+      switched = true;
+    }
+    final database = ref.read(databaseProvider);
+    final dbName = _currentDatabaseName();
+    Future<bool> refuse(Map<String, dynamic> reply, String reason) async {
+      await channel.sendPayload({
+        'syncProtocol': _protocolVersion,
+        'syncApplied': false,
+        ...reply,
+      });
+      _reportTransfer('[$displayName] $reason');
+      progress.fail(reason);
+      return false;
+    }
+
+    if (mode == _SyncMode.push &&
+        !switched &&
+        expected.isNotEmpty &&
+        expected != dbName) {
+      return refuse({
+        'errorCode': 'receiver_db_changed',
+        'error':
+            'Receiver active database changed before apply. Sync cancelled.',
+        'expectedReceiverDbName': expected,
+        'receiverDbName': dbName,
+      }, 'Sync blocked: the active database changed.');
+    }
+    final error = switch (mode) {
+      _ when database == null => 'Database is not available.',
+      _SyncMode.exchange when senderDbName != dbName || expected != dbName =>
+        'Active database changed or does not match.',
+      _SyncMode.pull when expected.isNotEmpty && expected != dbName =>
+        'Remote database changed during pull.',
+      _SyncMode.push when senderDbName.isNotEmpty && senderDbName != dbName =>
+        'Could not align the receiving database.',
+      _ => null,
+    };
+    if (error != null) return refuse({'error': error}, error);
+    if (mode == _SyncMode.push) {
+      progress.update('Creating pre-sync backup...', 0.02);
+      final failure = await _backUpBeforeSync(displayName);
+      if (failure != null) return refuse({'error': failure}, failure);
+    }
+
+    final db = database!;
+    void requireContext() => _requireManualSyncContext(
+      database: db,
+      databaseName: dbName,
+      peer: peer,
+    );
+    requireContext();
+    final codec = _codecFor(() => db);
+    final remoteBuckets = request['buckets'] as List? ?? const [];
+    if (remoteBuckets.isEmpty || remoteBuckets.length > 4096) return false;
+    progress.update('Comparing databases...', 0.05);
+    final local = await codec.getBucketDigests(remoteBuckets.length);
+    final differing = SyncPayloadCodec.differingBuckets(
+      local.digests,
+      remoteBuckets,
+    );
+    final peerSteamDigest = request['steamCacheDigest'] as String?;
+    final steamDigest = peerSteamDigest == null
+        ? null
+        : await _steamCacheDigest();
+    // Captured before the peer's records are applied.
+    final response = mode.initiatorReceives
+        ? await codec.buildDeltaPayload(
+            syncRevisionId: _currentSyncCode(),
+            deviceName: _currentDeviceName(),
+            includeSteamCache:
+                steamDigest != null && steamDigest != peerSteamDigest,
+            onlyBuckets: (
+              count: remoteBuckets.length,
+              buckets: differing,
+              hashedRevision: local.revision,
+            ),
+            peerCovers: _setOf<String>(request, 'storedCovers'),
+          )
+        : <String, dynamic>{'syncProtocol': _protocolVersion};
+    response['senderDbName'] = dbName;
+    if (mode.initiatorSends) {
+      response['want'] = differing.toList(growable: false);
+      response['storedCovers'] = await codec.getLocalCoverDigests();
+      if (steamDigest != null) response['steamCacheDigest'] = steamDigest;
+    }
+    requireContext();
+    final sent = _changeSummary(response);
+    if (_isLargeTransfer(response)) progress.show();
+    if (mode.initiatorReceives) {
+      _reportTransfer('[$displayName] Sending $sent...');
+    }
+    progress.update('Sending $sent...', 0.1);
+    await channel.sendPayload(
+      response,
+      onProgress: (done, total) =>
+          progress.bytes('Sending', done, total, from: 0.1, to: 0.5),
+    );
+    if (!mode.initiatorSends) {
+      progress.finish(_transferOutcome('Sent', sent, 'to', displayName));
+      return true;
+    }
+
+    final payload = await channel.readPayload(
+      idle: const Duration(seconds: 60),
+      onProgress: (done, total) =>
+          progress.bytes('Receiving', done, total, from: 0.5, to: 0.8),
+    );
+    if (payload == null || payload['syncProtocol'] != _protocolVersion) {
+      return false;
+    }
+    final received = _changeSummary(payload);
+    if (_isLargeTransfer(payload)) progress.show();
+    _reportTransfer('[$displayName] Received $received. Applying...');
+    progress.update('Applying $received...', 0.85);
+    final manual = mode == _SyncMode.push;
+    final result = await _applyPayload(
+      payload,
+      peer: peer,
+      database: db,
+      codec: codec,
+      requireContext: requireContext,
+      manual: manual,
+    );
+    final senderTimestamp = _intOf(payload, 'dbTimestampMillis');
+    final adopted = payload['syncRevisionId'] as String?;
+    await markSyncCompleted(
+      peerId: manual ? null : peer.id,
+      authoritativeTimestampMillis: manual && senderTimestamp > 0
+          ? senderTimestamp
+          : null,
+      adoptRevisionId: manual ? adopted : null,
+    );
+    requireContext();
+    // The merged Steam cache goes back only when it still differs.
+    final returnSteamCache =
+        steamDigest != null && await _steamCacheDigest() != peerSteamDigest;
+    await channel.sendJson({
+      'syncProtocol': _protocolVersion,
+      'syncApplied': true,
+      'syncRevisionId': manual ? adopted : _currentSyncCode(),
+      'localRevision': await db.getLocalSyncRevision(),
+      'dbTimestampMillis': await db.getSyncDbTimestampMillis(),
+      if (returnSteamCache) 'steamCache': await _codec.exportSteamCache(),
+    });
+    _emitSyncEvent(SyncDataAppliedEvent(result));
+    progress.finish(
+      mode == _SyncMode.exchange
+          ? 'Databases match. Received $received, sent $sent.'
+          : _transferOutcome('Received', received, 'from', displayName),
+    );
+    return true;
+  }
+
   Future<void> stopDiscoveryResponder() async {
-    _announceTimer?.cancel();
-    _announceTimer = null;
+    _networkEpoch++;
+    for (final cancellation in _outgoingPairCancellations.values) {
+      if (!cancellation.isCompleted) cancellation.complete();
+    }
+    final incoming = _incomingPairing;
+    if (incoming != null && !incoming.decision.isCompleted) {
+      incoming.canceled = true;
+      incoming.decision.complete(false);
+    }
+    _changeSignalTimer?.cancel();
+    _changeSignalTimer = null;
     await _responderSub?.cancel();
     _responderSub = null;
     _responderSocket?.close();
@@ -2632,41 +2535,23 @@ class DeviceSyncService {
     final pending = _pendingPongs[token];
     if (pending == null || pending.completer.isCompleted) return;
 
-    final from = payload['from'];
-    if (from is! Map) {
-      return;
-    }
-    final fromMap = Map<String, dynamic>.from(from);
-    final fromId = (fromMap['id'] as String?)?.trim() ?? '';
-    if (fromId.isEmpty || fromId != pending.expectedPeerId) {
-      return;
-    }
+    final fromId = _senderId(payload);
+    if (fromId == null) return;
+    if (fromId.isEmpty || fromId != pending.expectedPeerId) return;
 
     final isAuthentic = await _verifyTrustedControlPacketAuth(
       payload: payload,
       fromPeerId: fromId,
     );
-    if (!isAuthentic) {
-      return;
+    if (!isAuthentic) return;
+
+    if (payload['trusted'] == false) {
+      await removeTrustedPeer(fromId, notifyRemote: false);
+      _emitSyncEvent(PeerRemovedEvent(fromId));
     }
 
     _pendingPongs.remove(token);
-    pending.completer.complete(
-      _PeerPingResult(
-        reachable: true,
-        remoteTrusted: payload['trusted'] == true,
-        remoteDbName: (payload['dbName'] as String?)?.trim(),
-        remoteRevision: (payload['localRevision'] as num?)?.toInt() ?? 0,
-        remoteKnownLocalRevision:
-            (payload['peerKnownRevision'] as num?)?.toInt() ?? 0,
-        remoteKnownLocalSyncAtMillis:
-            (payload['peerKnownSyncAt'] as num?)?.toInt() ?? 0,
-        remoteSyncRevisionId: (payload['syncRevisionId'] as String?)?.trim(),
-        remoteDbTimestampMillis:
-            (payload['dbTimestampMillis'] as num?)?.toInt() ?? 0,
-        remoteReceiverSyncInFlight: payload['receiverSyncInFlight'] == true,
-      ),
-    );
+    pending.completer.complete(_PeerPingResult.fromPong(payload));
   }
 
   Future<void> _handleSyncPing(
@@ -2675,30 +2560,59 @@ class DeviceSyncService {
     Map<String, dynamic> payload,
     String deviceId,
   ) async {
-    final from = payload['from'];
-    if (from is! Map) {
-      return;
-    }
+    final fromId = _senderId(payload);
+    if (fromId == null) return;
+    if (fromId.isNotEmpty && fromId == deviceId) return;
 
-    final fromMap = Map<String, dynamic>.from(from);
-    final fromId = (fromMap['id'] as String?)?.trim() ?? '';
-    if (fromId.isNotEmpty && fromId == deviceId) {
-      return;
-    }
-
-    if (_isTrustedPeer(fromId)) {
-      final isAuthentic = await _verifyTrustedControlPacketAuth(
-        payload: payload,
-        fromPeerId: fromId,
-      );
-      if (!isAuthentic) {
+    final revoked = _revocationLedger.find(
+      fromId,
+      pairingId: payload['pairingId'] as String? ?? '',
+    );
+    if (!_isTrustedPeer(fromId) ||
+        (revoked != null &&
+            _trustedPeerById(fromId)?.pairingId != revoked.pairingId)) {
+      // A prepared rollback becomes a revocation only when finalization stops.
+      if (revoked != null &&
+          _outgoingPairCancellations.containsKey(revoked.pairingId)) {
         return;
       }
+      if (revoked == null ||
+          !await _verifyControlAuthForFingerprint(
+            payload: payload,
+            expectedFingerprint: revoked.fingerprint,
+            pairingId: revoked.pairingId,
+          )) {
+        return;
+      }
+      final rejection = await _attachControlAuthForFingerprint(
+        payload: {
+          'type': _syncPongType,
+          'protocol': _protocolVersion,
+          'token': payload['token'],
+          'from': _localIdentityMap(deviceId),
+          'trusted': false,
+          'syncProtocol': _protocolVersion,
+        },
+        remoteStaticPubB64: revoked.fingerprint,
+        pairingId: revoked.pairingId,
+      );
+      socket.send(
+        _jsonBytes(rejection),
+        datagram.address,
+        (payload['replyPort'] as num?)?.toInt() ?? datagram.port,
+      );
+      return;
+    }
+    if (!await _verifyTrustedControlPacketAuth(
+      payload: payload,
+      fromPeerId: fromId,
+    )) {
+      return;
     }
 
     final token = (payload['token'] as String?)?.trim();
     final replyPort = (payload['replyPort'] as num?)?.toInt() ?? datagram.port;
-    final peerState = await _getLocalSyncStateForPeer(fromId);
+    final state = await _localSyncStateForPeer(fromId);
 
     final pongPayload = await _attachControlAuthIfTrusted(
       payload: {
@@ -2706,18 +2620,20 @@ class DeviceSyncService {
         'protocol': _protocolVersion,
         'token': token,
         'from': _localIdentityMap(deviceId),
-        'localRevision': peerState['localRevision'],
-        'dbTimestampMillis': peerState['localDbTimestamp'],
-        'peerKnownRevision': peerState['peerKnownRevision'],
-        'peerKnownSyncAt': peerState['peerKnownSyncAt'],
+        'localRevision': state.revision,
+        'dbTimestampMillis': state.dbTimestamp,
+        'peerKnownRevision': state.peerKnownRevision,
         'trusted': _isTrustedPeer(fromId),
         'dbName': _currentDatabaseName(),
         'syncRevisionId': _currentSyncCode(),
         'receiverSyncInFlight': _receiverSyncInFlight,
+        'contentDigest': state.contentDigest,
+        'syncProtocol': _protocolVersion,
+        'transferPort': transferPort,
       },
       peerId: fromId,
     );
-    final pongPacket = utf8.encode(jsonEncode(pongPayload));
+    final pongPacket = _jsonBytes(pongPayload);
 
     socket.send(pongPacket, datagram.address, replyPort);
   }
@@ -2727,45 +2643,33 @@ class DeviceSyncService {
     String? explicitPeerId,
     String? fallbackPeerId,
   }) {
+    TrustedSyncPeer? byId(String id) =>
+        trustedPeers.where((peer) => peer.id == id).firstOrNull;
     if (explicitPeerId != null && explicitPeerId.isNotEmpty) {
-      for (final peer in trustedPeers) {
-        if (peer.id == explicitPeerId) {
-          return peer;
-        }
-      }
+      return byId(explicitPeerId);
     }
-
-    if (fallbackPeerId != null && fallbackPeerId.isNotEmpty) {
-      for (final peer in trustedPeers) {
-        if (peer.id == fallbackPeerId) {
-          return peer;
-        }
-      }
-    }
-
-    return trustedPeers.first;
+    final fallback = fallbackPeerId != null && fallbackPeerId.isNotEmpty
+        ? byId(fallbackPeerId)
+        : null;
+    return fallback ?? trustedPeers.first;
   }
 
   Future<_PeerPingResult> _pingPeer(TrustedSyncPeer peer) async {
-    if (kIsWeb) {
-      return const _PeerPingResult(reachable: false);
-    }
+    if (kIsWeb) return const _PeerPingResult(reachable: false);
 
     final targetHost = peer.host.trim();
-    if (targetHost.isEmpty) {
-      return const _PeerPingResult(reachable: false);
-    }
+    if (targetHost.isEmpty) return const _PeerPingResult(reachable: false);
 
     final localDeviceId = await _ensureDeviceId();
     final token = _uuid.v4();
     final completer = Completer<_PeerPingResult>();
 
-    // Route pong replies through the already-open responder socket (port
-    // 45871) rather than a new ephemeral port.  Windows Firewall has a
-    // persistent rule for the responder socket and allows replies to it;
-    // replies to short-lived ephemeral ports are often silently dropped,
-    // which is why the ping always appeared to fail on Windows even when
-    // the peer was reachable.
+    // Route pong replies through the already-open responder socket
+    // ([SyncPorts.discovery]) rather than a new ephemeral port. Windows
+    // Firewall has a persistent rule for the responder socket and allows
+    // replies to it; replies to short-lived ephemeral ports are often
+    // silently dropped, which is why the ping always appeared to fail on
+    // Windows even when the peer was reachable.
     final responderPort = _responderSocket?.port;
     final useResponderPort = responderPort != null && responderPort > 0;
     if (useResponderPort) {
@@ -2778,77 +2682,37 @@ class DeviceSyncService {
     // Open a short-lived socket solely for sending the ping packet.
     // When the responder port is available it also acts as the fallback
     // receiver; otherwise it is the sole receiver.
-    final socket = await RawDatagramSocket.bind(
-      InternetAddress.anyIPv4,
-      0,
-      reuseAddress: true,
-      reusePort: false,
-    );
+    final socket = useResponderPort
+        ? _responderSocket!
+        : await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
 
     StreamSubscription<RawSocketEvent>? sub;
     if (!useResponderPort) {
       // Fallback: receive the pong on this ephemeral socket (original path,
       // used when the responder socket is not yet open).
       sub = socket.listen((event) {
-        if (event != RawSocketEvent.read || completer.isCompleted) {
-          return;
-        }
-
-        final datagram = socket.receive();
-        if (datagram == null) {
-          return;
-        }
-
-        final payload = _decodePacket(datagram.data);
-        if (payload == null || payload['type'] != _syncPongType) {
-          return;
-        }
+        if (completer.isCompleted) return;
+        final payload = _receivePacket(socket, event)?.payload;
+        if (payload == null || payload['type'] != _syncPongType) return;
 
         final incomingToken = (payload['token'] as String?)?.trim();
-        if (incomingToken != token) {
-          return;
-        }
+        if (incomingToken != token) return;
 
-        final from = payload['from'];
-        if (from is! Map) {
-          return;
-        }
-
-        final fromMap = Map<String, dynamic>.from(from);
-        final fromId = (fromMap['id'] as String?)?.trim() ?? '';
-        if (fromId.isEmpty || fromId != peer.id) {
-          return;
-        }
+        final fromId = _senderId(payload);
+        if (fromId == null) return;
+        if (fromId.isEmpty || fromId != peer.id) return;
 
         unawaited(() async {
           final isAuthentic = await _verifyTrustedControlPacketAuth(
             payload: payload,
             fromPeerId: fromId,
           );
-          if (!isAuthentic || completer.isCompleted) {
-            return;
-          }
+          if (!isAuthentic || completer.isCompleted) return;
 
-          completer.complete(
-            _PeerPingResult(
-              reachable: true,
-              remoteTrusted: payload['trusted'] == true,
-              remoteDbName: (payload['dbName'] as String?)?.trim(),
-              remoteRevision: (payload['localRevision'] as num?)?.toInt() ?? 0,
-              remoteKnownLocalRevision:
-                  (payload['peerKnownRevision'] as num?)?.toInt() ?? 0,
-              remoteKnownLocalSyncAtMillis:
-                  (payload['peerKnownSyncAt'] as num?)?.toInt() ?? 0,
-              remoteSyncRevisionId: (payload['syncRevisionId'] as String?)
-                  ?.trim(),
-              remoteDbTimestampMillis:
-                  (payload['dbTimestampMillis'] as num?)?.toInt() ?? 0,
-              remoteReceiverSyncInFlight:
-                  payload['receiverSyncInFlight'] == true,
-            ),
-          );
+          completer.complete(_PeerPingResult.fromPong(payload));
         }());
-      });
+        // A failed send closes this socket; the ping times out.
+      }, onError: (Object _) {});
     }
 
     final replyPort = useResponderPort ? responderPort : socket.port;
@@ -2862,30 +2726,33 @@ class DeviceSyncService {
       },
       peerId: peer.id,
     );
-    final packet = utf8.encode(jsonEncode(packetPayload));
+    final packet = _jsonBytes(packetPayload);
 
     socket.send(packet, InternetAddress(targetHost), peer.port);
 
-    _PeerPingResult result = const _PeerPingResult(reachable: false);
+    final retry = Timer(const Duration(milliseconds: 500), () {
+      if (!completer.isCompleted && _foreground) {
+        try {
+          socket.send(packet, InternetAddress(targetHost), peer.port);
+        } catch (_) {}
+      }
+    });
     try {
-      result = await completer.future.timeout(
+      return await completer.future.timeout(
         _syncPingTimeout,
         onTimeout: () => const _PeerPingResult(reachable: false),
       );
     } finally {
+      retry.cancel();
       if (useResponderPort) _pendingPongs.remove(token);
       await sub?.cancel();
-      socket.close();
+      if (!useResponderPort) socket.close();
     }
-    return result;
   }
 
   Future<DeviceSyncCodeCheckResult> checkSyncCode({String? peerId}) async {
     final settings = ref.read(settingsProvider);
-    final trustedPeers = decodeTrustedPeers(
-      settings[SettingsKeys.syncTrustedPeersJson] as String? ??
-          DefaultSettings.syncTrustedPeersJson,
-    );
+    final trustedPeers = _trustedPeers;
     if (trustedPeers.isEmpty) {
       return const DeviceSyncCodeCheckResult(reachable: false);
     }
@@ -2900,7 +2767,8 @@ class DeviceSyncService {
       return const DeviceSyncCodeCheckResult(reachable: false);
     }
 
-    _PeerPingResult ping;
+    // Prefer a freshly announced address when the peer answers there.
+    _PeerPingResult? ping;
     final announcedPeer = _freshAnnouncedPeerById(target.id);
     if (announcedPeer != null) {
       final candidate = _mergePeerFromDiscovery(
@@ -2912,90 +2780,62 @@ class DeviceSyncService {
         if (candidatePing.reachable) {
           target = candidate;
           ping = candidatePing;
-        } else {
-          ping = await _pingPeer(target);
         }
-      } else {
-        ping = await _pingPeer(target);
       }
-    } else {
-      ping = await _pingPeer(target);
     }
-    final localState = await _getLocalSyncStateForPeer(target.id);
-    final localRevision = localState['localRevision'] as int? ?? 0;
-    final localKnownRemoteRevision =
-        localState['peerKnownRevision'] as int? ?? 0;
-    final localKnownRemoteSyncAtMillis =
-        localState['peerKnownSyncAt'] as int? ?? 0;
-    final localDbTimestampMillis = localState['localDbTimestamp'] as int? ?? 0;
+    ping ??= await _pingPeer(target);
+    if (ping.reachable && !ping.remoteTrusted) {
+      if (_isTrustedPeer(target.id)) {
+        await removeTrustedPeer(target.id, notifyRemote: false);
+        _emitSyncEvent(PeerRemovedEvent(target.id));
+      }
+      return DeviceSyncCodeCheckResult(reachable: false, peer: target);
+    }
+    final local = await _localSyncStateForPeer(target.id);
     final localDbName = _currentDatabaseName();
-    final localSyncRevisionId = _currentSyncCode();
     final remoteDbName = ping.remoteDbName;
-    if (!ping.reachable) {
-      return DeviceSyncCodeCheckResult(
-        reachable: false,
-        peer: target,
-        localDbName: localDbName,
-        localRevision: localRevision,
-        localKnownRemoteRevision: localKnownRemoteRevision,
-        localKnownRemoteSyncAtMillis: localKnownRemoteSyncAtMillis,
-        localSyncRevisionId: localSyncRevisionId,
-        remoteSyncRevisionId: (ping.remoteSyncRevisionId ?? '').trim(),
-        localDbTimestampMillis: localDbTimestampMillis,
-        remoteDbTimestampMillis: ping.remoteDbTimestampMillis,
-        remoteReceiverSyncInFlight: ping.remoteReceiverSyncInFlight,
-      );
-    }
-
-    final dbNameMismatch =
-        remoteDbName != null &&
-        remoteDbName.isNotEmpty &&
-        localDbName.isNotEmpty &&
-        remoteDbName != localDbName;
-    final remoteSyncRevisionId = (ping.remoteSyncRevisionId ?? '').trim();
-
     return DeviceSyncCodeCheckResult(
-      reachable: true,
+      reachable: ping.reachable,
       peer: target,
       localDbName: localDbName,
       remoteDbName: remoteDbName,
-      dbNameMismatch: dbNameMismatch,
-      localRevision: localRevision,
+      dbNameMismatch:
+          remoteDbName != null &&
+          remoteDbName.isNotEmpty &&
+          localDbName.isNotEmpty &&
+          remoteDbName != localDbName,
+      localRevision: local.revision,
       remoteRevision: ping.remoteRevision,
-      localKnownRemoteRevision: localKnownRemoteRevision,
+      localKnownRemoteRevision: local.peerKnownRevision,
       remoteKnownLocalRevision: ping.remoteKnownLocalRevision,
-      localKnownRemoteSyncAtMillis: localKnownRemoteSyncAtMillis,
-      remoteKnownLocalSyncAtMillis: ping.remoteKnownLocalSyncAtMillis,
-      localSyncRevisionId: localSyncRevisionId,
-      remoteSyncRevisionId: remoteSyncRevisionId,
-      localDbTimestampMillis: localDbTimestampMillis,
+      localSyncRevisionId: _currentSyncCode(),
+      remoteSyncRevisionId: (ping.remoteSyncRevisionId ?? '').trim(),
+      localDbTimestampMillis: local.dbTimestamp,
       remoteDbTimestampMillis: ping.remoteDbTimestampMillis,
       remoteReceiverSyncInFlight: ping.remoteReceiverSyncInFlight,
+      localContentDigest: local.contentDigest,
+      remoteContentDigest: ping.remoteContentDigest,
+      remoteSyncProtocol: ping.remoteSyncProtocol,
     );
   }
 
   String _currentSyncCode() {
-    final settings = ref.read(settingsProvider);
-    final revisionId =
-        (settings[SettingsKeys.syncDbRevisionId] as String?)?.trim() ?? '';
+    final revisionId = _setting<String>(SettingsKeys.syncDbRevisionId).trim();
     return revisionId.isEmpty ? 'initial' : revisionId;
   }
 
-  /// Returns just the filename (e.g. "UniKM_Games.db") of the active database
-  /// so peers can detect when they are using different database files.
+  /// The file name of the active database, such as "keys.db", so peers can
+  /// tell when they use different database files. No saved path is the
+  /// default database: a fresh install opens it without saving its path.
   String _currentDatabaseName() {
-    final settings = ref.read(settingsProvider);
-    final path = (settings[SettingsKeys.databasePath] as String?)?.trim() ?? '';
-    if (path.isEmpty) return '';
-    return p.basename(path);
+    final path = _setting<String>(SettingsKeys.databasePath).trim();
+    return path.isEmpty ? kDatabaseName : p.basename(path);
   }
 
-  void _startAnnounceLoop(String deviceId) {
-    _announceTimer?.cancel();
-    _announceTimer = Timer.periodic(_announceInterval, (_) {
-      unawaited(_sendAnnounce(deviceId));
-    });
-    unawaited(_sendAnnounce(deviceId));
+  /// One announcement when this device comes online (start, resume, enable)
+  /// lets paired devices pick up a new address; there is no periodic loop.
+  void _announceOnline(String deviceId) {
+    if (_foreground) unawaited(_sendAnnounce(deviceId));
   }
 
   Future<void> _handleResponderControlPacket({
@@ -3005,40 +2845,32 @@ class DeviceSyncService {
     required String deviceId,
   }) async {
     final type = payload['type'];
-    if (type == _syncPongType) {
-      await _handleSyncPong(payload);
-      return;
-    }
-    if (type == _syncPingType) {
-      await _handleSyncPing(socket, datagram, payload, deviceId);
-      return;
-    }
     if (type == _announceType || type == _discoverResponseType) {
       _handleAnnounce(datagram, payload, deviceId);
       return;
     }
-    if (type == _untrustType) {
-      unawaited(_handleUntrust(datagram, payload));
-      return;
-    }
-    if (type == _pairCancelType) {
-      _handlePairCancel(payload);
-      return;
-    }
-    if (type == _pairCodeRejectedType) {
-      _handlePairCodeRejected(datagram, payload);
-      return;
-    }
-    if (type == _pairRequestType) {
-      unawaited(_handlePairRequest(datagram, payload, deviceId));
-      return;
-    }
-    if (type == _pairCommitType) {
-      unawaited(_handlePairCommit(socket, datagram, payload, deviceId));
-      return;
-    }
-    if (type == _pairFinalizeType) {
-      unawaited(_handlePairFinalize(socket, datagram, payload, deviceId));
+    // Discovery can display older devices, but no control action may run.
+    if (payload['protocol'] != _protocolVersion) return;
+    switch (type) {
+      case _changedType:
+        final from = payload['from'];
+        final peerId = from is Map ? from['id'] as String? ?? '' : '';
+        if (await _verifyTrustedControlPacketAuth(
+              payload: payload,
+              fromPeerId: peerId,
+            ) &&
+            _acceptFreshControl(payload, peerId)) {
+          await _learnPeerAddress(peerId, datagram);
+          _emitSyncEvent(SyncChangeAvailableEvent(peerId: peerId));
+        }
+      case _offlineType:
+        _handleOffline(datagram, payload, deviceId);
+      case _syncPongType:
+        await _handleSyncPong(payload);
+      case _syncPingType:
+        await _handleSyncPing(socket, datagram, payload, deviceId);
+      case _untrustType:
+        await _handleUntrust(datagram, payload);
     }
   }
 
@@ -3047,470 +2879,92 @@ class DeviceSyncService {
     Map<String, dynamic> payload,
     String deviceId,
   ) {
+    // An announcement is trusted only for the address it came from.
+    final peer = _peerFromPacket(payload, deviceId, datagram.address.address);
+    if (peer == null) return;
+    final previous = _freshAnnouncedPeerById(peer.id);
+    _announcedPeers[peer.id] = peer;
+    _announcedPeersSeenAt[peer.id] = DateTime.now();
+    _offlinePeersSeenAt.remove(peer.id);
+    if (previous == null ||
+        previous.host != peer.host ||
+        previous.port != peer.port ||
+        previous.syncProtocol != peer.syncProtocol) {
+      _emitSyncEvent(PeerAvailableEvent(peer));
+    }
+  }
+
+  /// The device an announcement or discovery reply describes, reached at
+  /// [host]; null without a sender, or when the sender is this device.
+  DiscoveredSyncPeer? _peerFromPacket(
+    Map<String, dynamic> payload,
+    String deviceId,
+    String host,
+  ) {
+    final from = _sender(payload);
+    final id = (from?['id'] as String?)?.trim() ?? '';
+    if (from == null || id.isEmpty || id == deviceId) return null;
+    final type = syncDeviceTypeFromWire(
+      from['deviceType'] as String? ?? from['device_type'] as String?,
+    );
+    return DiscoveredSyncPeer(
+      id: id,
+      name: _normalizeDeviceName(
+        (from['name'] as String?)?.trim(),
+        fallbackType: type,
+      ),
+      host: host,
+      port: (payload['port'] as num?)?.toInt() ?? defaultLanPort,
+      transferPort: (payload['transferPort'] as num?)?.toInt(),
+      syncProtocol: _intOf(payload, 'protocol'),
+      deviceType: type,
+    );
+  }
+
+  void _handleOffline(
+    Datagram datagram,
+    Map<String, dynamic> payload,
+    String deviceId,
+  ) {
     final from = payload['from'];
     if (from is! Map) return;
-    final fromMap = Map<String, dynamic>.from(from);
-    final peerId = (fromMap['id'] as String?)?.trim() ?? '';
+    final peerId = (from['id'] as String?)?.trim() ?? '';
     if (peerId.isEmpty || peerId == deviceId) return;
-    final peerName = (fromMap['name'] as String?)?.trim();
-    final peerType = syncDeviceTypeFromWire(
-      fromMap['deviceType'] as String? ?? fromMap['device_type'] as String?,
-    );
-    final port = (payload['port'] as num?)?.toInt() ?? defaultLanPort;
-    _announcedPeers[peerId] = DiscoveredSyncPeer(
-      id: peerId,
-      name: _normalizeDeviceName(peerName, fallbackType: peerType),
-      host: datagram.address.address,
-      port: port,
-      deviceType: peerType,
-    );
-    _announcedPeersSeenAt[peerId] = DateTime.now();
+    final knownHost =
+        _announcedPeers[peerId]?.host ?? _trustedPeerById(peerId)?.host;
+    if (knownHost != datagram.address.address) return;
+    _announcedPeers.remove(peerId);
+    _announcedPeersSeenAt.remove(peerId);
+    _offlinePeersSeenAt[peerId] = DateTime.now();
+    _emitSyncEvent(PeerOfflineEvent(peerId));
   }
 
   Future<void> _handleUntrust(
     Datagram datagram,
     Map<String, dynamic> payload,
   ) async {
-    final from = payload['from'];
-    if (from is! Map) return;
-    final fromMap = Map<String, dynamic>.from(from);
-    final fromId = (fromMap['id'] as String?)?.trim() ?? '';
+    final fromId = _senderId(payload);
+    if (fromId == null) return;
     if (fromId.isEmpty || !_isTrustedPeer(fromId)) return;
 
     final isAuthentic = await _verifyTrustedControlPacketAuth(
       payload: payload,
       fromPeerId: fromId,
     );
-    if (!isAuthentic) {
-      return;
-    }
+    if (!isAuthentic || !_acceptFreshControl(payload, fromId)) return;
 
     await removeTrustedPeer(fromId, notifyRemote: false);
-    _eventController.add(PeerRemovedEvent(fromId));
+    _emitSyncEvent(PeerRemovedEvent(fromId));
   }
 
-  Future<void> _handlePairRequest(
-    Datagram datagram,
-    Map<String, dynamic> payload,
-    String deviceId,
-  ) async {
-    final requestId = (payload['requestId'] as String?)?.trim() ?? '';
-    if (requestId.isEmpty) {
-      return;
-    }
-    final from = payload['from'];
-    if (from is! Map) {
-      return;
-    }
-    final fromMap = Map<String, dynamic>.from(from);
-    final fromId = (fromMap['id'] as String?)?.trim() ?? '';
-    if (fromId.isEmpty || fromId == deviceId) {
-      return;
-    }
-
-    final fromType = syncDeviceTypeFromWire(
-      fromMap['deviceType'] as String? ?? fromMap['device_type'] as String?,
-    );
-
-    final initiatorStaticPubB64 = (payload['spub'] as String?)?.trim();
-    String? receiverStaticPubB64;
-    if (initiatorStaticPubB64 != null && initiatorStaticPubB64.isNotEmpty) {
-      final localStaticPair = await _getOrGenerateStaticKeyPair();
-      final localStaticPub = await localStaticPair.extractPublicKey();
-      receiverStaticPubB64 = base64.encode(localStaticPub.bytes);
-    }
-
-    final replyPort = (payload['replyPort'] as num?)?.toInt() ?? datagram.port;
-    _pendingPairRequests[requestId] = _IncomingPairRequestState(
-      requestId: requestId,
-      peer: DiscoveredSyncPeer(
-        id: fromId,
-        name: _normalizeDeviceName(
-          (fromMap['name'] as String?)?.trim(),
-          fallbackType: fromType,
-        ),
-        host: datagram.address.address,
-        port: defaultLanPort,
-        deviceType: fromType,
-      ),
-      sourceAddress: datagram.address,
-      replyPort: replyPort,
-      createdAt: DateTime.now(),
-      initiatorStaticPubB64: initiatorStaticPubB64,
-      receiverStaticPubB64: receiverStaticPubB64,
-    );
-    _eventController.add(
-      PairRequestReceivedEvent(
-        PendingPairRequest(
-          requestId: requestId,
-          peer: _pendingPairRequests[requestId]!.peer,
-          requestedAt: _pendingPairRequests[requestId]!.createdAt,
-        ),
-      ),
-    );
-    _evictExpiredPairRequests();
-  }
-
-  Future<void> _handlePairCommit(
-    RawDatagramSocket socket,
-    Datagram datagram,
-    Map<String, dynamic> payload,
-    String deviceId,
-  ) async {
-    final requestId = (payload['requestId'] as String?)?.trim() ?? '';
-    if (requestId.isEmpty) {
-      return;
-    }
-
-    final request = _pendingPairRequests[requestId];
-    if (request == null || !request.receiverAccepted) {
-      return;
-    }
-
-    final from = payload['from'];
-    if (from is! Map) {
-      return;
-    }
-    final fromMap = Map<String, dynamic>.from(from);
-    final fromId = (fromMap['id'] as String?)?.trim() ?? '';
-    if (fromId.isEmpty || fromId != request.peer.id) {
-      return;
-    }
-    if (datagram.address.address != request.sourceAddress.address) {
-      return;
-    }
-
-    final initiatorSpub = (payload['spub'] as String?)?.trim() ?? '';
-    final expectedInitiatorSpub = (request.initiatorStaticPubB64 ?? '').trim();
-    final replyPort = (payload['replyPort'] as num?)?.toInt() ?? datagram.port;
-    final commitOk = payload['ok'] == true;
-
-    if (initiatorSpub.isEmpty ||
-        (expectedInitiatorSpub.isNotEmpty &&
-            initiatorSpub != expectedInitiatorSpub) ||
-        !commitOk) {
-      final nackPacket = utf8.encode(
-        jsonEncode({
-          'type': _pairCommitAckType,
-          'protocol': _protocolVersion,
-          'requestId': requestId,
-          'accepted': false,
-          'reason': 'invalid_commit',
-          'from': _localIdentityMap(deviceId),
-        }),
-      );
-      socket.send(nackPacket, datagram.address, replyPort);
-      _pendingPairRequests.remove(requestId);
-      return;
-    }
-
-    _pendingPairRequests[requestId] = request.copyWith(
-      initiatorCommitAccepted: true,
-      initiatorStaticPubB64: initiatorSpub,
-    );
-
-    // Include our own static public key in the ack so the initiator can pin us.
-    var localStaticPubB64 = (request.receiverStaticPubB64 ?? '').trim();
-    if (localStaticPubB64.isEmpty) {
-      final localStaticPair = await _getOrGenerateStaticKeyPair();
-      final localStaticPub = await localStaticPair.extractPublicKey();
-      localStaticPubB64 = base64.encode(localStaticPub.bytes);
-    }
-
-    final ackPacket = utf8.encode(
-      jsonEncode({
-        'type': _pairCommitAckType,
-        'protocol': _protocolVersion,
-        'requestId': requestId,
-        'accepted': true,
-        'spub': localStaticPubB64,
-        'ok': true,
-        'from': _localIdentityMap(deviceId),
-      }),
-    );
-    socket.send(ackPacket, datagram.address, replyPort);
-  }
-
-  Future<void> _handlePairFinalize(
-    RawDatagramSocket socket,
-    Datagram datagram,
-    Map<String, dynamic> payload,
-    String deviceId,
-  ) async {
-    final requestId = (payload['requestId'] as String?)?.trim() ?? '';
-    if (requestId.isEmpty) {
-      return;
-    }
-
-    final request = _pendingPairRequests[requestId];
-    if (request == null ||
-        !request.receiverAccepted ||
-        !request.initiatorCommitAccepted) {
-      return;
-    }
-
-    final from = payload['from'];
-    if (from is! Map) {
-      return;
-    }
-    final fromMap = Map<String, dynamic>.from(from);
-    final fromId = (fromMap['id'] as String?)?.trim() ?? '';
-    if (fromId.isEmpty || fromId != request.peer.id) {
-      return;
-    }
-    if (datagram.address.address != request.sourceAddress.address) {
-      return;
-    }
-
-    final finalizeOk = payload['ok'] == true;
-    final initiatorSpub = (payload['spub'] as String?)?.trim() ?? '';
-    final expectedInitiatorSpub = (request.initiatorStaticPubB64 ?? '').trim();
-    final replyPort = (payload['replyPort'] as num?)?.toInt() ?? datagram.port;
-
-    if (!finalizeOk ||
-        initiatorSpub.isEmpty ||
-        (expectedInitiatorSpub.isNotEmpty &&
-            initiatorSpub != expectedInitiatorSpub)) {
-      final nackPacket = utf8.encode(
-        jsonEncode({
-          'type': _pairFinalizeAckType,
-          'protocol': _protocolVersion,
-          'requestId': requestId,
-          'accepted': false,
-          'reason': 'invalid_finalize',
-          'from': _localIdentityMap(deviceId),
-        }),
-      );
-      socket.send(nackPacket, datagram.address, replyPort);
-      _pendingPairRequests.remove(requestId);
-      return;
-    }
-
-    final fromName = (fromMap['name'] as String?)?.trim();
-    final fromType = syncDeviceTypeFromWire(
-      fromMap['deviceType'] as String? ?? fromMap['device_type'] as String?,
-    );
-    final trusted = await _upsertTrustedPeer(
-      DiscoveredSyncPeer(
-        id: fromId,
-        name: _normalizeDeviceName(
-          (fromName == null || fromName.isEmpty) ? request.peer.name : fromName,
-          fallbackType: fromType,
-        ),
-        host: datagram.address.address,
-        port: defaultLanPort,
-        deviceType: fromType == SyncDeviceType.unknown
-            ? request.peer.deviceType
-            : fromType,
-      ),
-      fingerprint: initiatorSpub,
-    );
-    _eventController.add(PeerTrustedEvent(trusted));
-
-    var localStaticPubB64 = (request.receiverStaticPubB64 ?? '').trim();
-    if (localStaticPubB64.isEmpty) {
-      final localStaticPair = await _getOrGenerateStaticKeyPair();
-      final localStaticPub = await localStaticPair.extractPublicKey();
-      localStaticPubB64 = base64.encode(localStaticPub.bytes);
-    }
-
-    final ackPacket = utf8.encode(
-      jsonEncode({
-        'type': _pairFinalizeAckType,
-        'protocol': _protocolVersion,
-        'requestId': requestId,
-        'accepted': true,
-        'spub': localStaticPubB64,
-        'ok': true,
-        'from': _localIdentityMap(deviceId),
-      }),
-    );
-    socket.send(ackPacket, datagram.address, replyPort);
-    _pendingPairRequests.remove(requestId);
-  }
-
-  void _handlePairCancel(Map<String, dynamic> payload) {
-    final requestId = (payload['requestId'] as String?)?.trim() ?? '';
-    if (requestId.isEmpty) return;
-    final request = _pendingPairRequests.remove(requestId);
-    if (request != null) {
-      _eventController.add(
-        PairRequestCanceledEvent(
-          PendingPairRequest(
-            requestId: request.requestId,
-            peer: request.peer,
-            requestedAt: request.createdAt,
-          ),
-        ),
-      );
-    }
-  }
-
-  void _handlePairCodeRejected(
-    Datagram datagram,
-    Map<String, dynamic> payload,
-  ) {
-    final requestId = (payload['requestId'] as String?)?.trim() ?? '';
-    if (requestId.isEmpty) {
-      return;
-    }
-
-    final request = _pendingPairRequests[requestId];
-    if (request == null || !request.receiverAccepted) {
-      return;
-    }
-
-    final from = payload['from'];
-    if (from is! Map) {
-      return;
-    }
-    final fromMap = Map<String, dynamic>.from(from);
-    final fromId = (fromMap['id'] as String?)?.trim() ?? '';
-    if (fromId.isEmpty || fromId != request.peer.id) {
-      return;
-    }
-    if (datagram.address.address != request.sourceAddress.address) {
-      return;
-    }
-
-    _eventController.add(
-      PairRequestCodeRejectedEvent(
-        PendingPairRequest(
-          requestId: request.requestId,
-          peer: request.peer,
-          requestedAt: request.createdAt,
-        ),
-        reason: (payload['reason'] as String?)?.trim(),
-      ),
-    );
-  }
-
-  Future<void> _sendPairCancel({
-    required DiscoveredSyncPeer peer,
-    required String requestId,
-    required String localDeviceId,
-  }) async {
-    if (kIsWeb) return;
-    final socket = await RawDatagramSocket.bind(
-      InternetAddress.anyIPv4,
-      0,
-      reuseAddress: true,
-      reusePort: false,
-    );
-    try {
-      final packet = utf8.encode(
-        jsonEncode({
-          'type': _pairCancelType,
-          'protocol': _protocolVersion,
-          'requestId': requestId,
-          'from': _localIdentityMap(localDeviceId),
-        }),
-      );
-      socket.send(packet, InternetAddress(peer.host), peer.port);
-    } finally {
-      socket.close();
-    }
-  }
-
-  Future<void> _sendPairCodeRejected({
-    required DiscoveredSyncPeer peer,
-    required String requestId,
-    required String localDeviceId,
-  }) async {
-    if (kIsWeb) return;
-    final socket = await RawDatagramSocket.bind(
-      InternetAddress.anyIPv4,
-      0,
-      reuseAddress: true,
-      reusePort: false,
-    );
-    try {
-      final packet = utf8.encode(
-        jsonEncode({
-          'type': _pairCodeRejectedType,
-          'protocol': _protocolVersion,
-          'requestId': requestId,
-          'reason': 'code_mismatch',
-          'from': _localIdentityMap(localDeviceId),
-        }),
-      );
-      socket.send(packet, InternetAddress(peer.host), peer.port);
-    } finally {
-      socket.close();
-    }
-  }
-
-  /// Notifies the initiator that a pending pair request expired on our side.
-  /// Sends a decision-rejection packet for requests that were never accepted
-  /// (so the initiator's decision loop can resolve immediately) and a cancel
-  /// packet for requests already accepted (where the initiator is waiting on
-  /// a commit/finalize ack instead).
-  Future<void> _notifyInitiatorOfTimeout(
-    _IncomingPairRequestState request,
-  ) async {
-    if (kIsWeb) return;
-    final localDeviceId = await _ensureDeviceId();
-    final socket = await RawDatagramSocket.bind(
-      InternetAddress.anyIPv4,
-      0,
-      reuseAddress: true,
-      reusePort: false,
-    );
-    try {
-      final Map<String, dynamic> payload;
-      if (request.receiverAccepted) {
-        payload = {
-          'type': _pairCancelType,
-          'protocol': _protocolVersion,
-          'requestId': request.requestId,
-          'reason': 'timeout',
-          'from': _localIdentityMap(localDeviceId),
-        };
-      } else {
-        payload = {
-          'type': _pairReceiverDecisionType,
-          'protocol': _protocolVersion,
-          'requestId': request.requestId,
-          'accepted': false,
-          'reason': 'timeout',
-          'from': _localIdentityMap(localDeviceId),
-        };
-      }
-      socket.send(
-        utf8.encode(jsonEncode(payload)),
-        request.sourceAddress,
-        request.replyPort,
-      );
-    } finally {
-      socket.close();
-    }
-  }
-
-  bool _isTrustedPeer(String peerId) {
-    if (peerId.isEmpty) {
-      return false;
-    }
-    final trusted = decodeTrustedPeers(
-      ref.read(settingsProvider)[SettingsKeys.syncTrustedPeersJson]
-              as String? ??
-          DefaultSettings.syncTrustedPeersJson,
-    );
-    return trusted.any((p) => p.id == peerId);
-  }
+  bool _isTrustedPeer(String peerId) => _trustedPeerById(peerId) != null;
 
   TrustedSyncPeer? _trustedPeerById(String peerId) {
-    if (peerId.isEmpty) {
-      return null;
-    }
-    final trusted = decodeTrustedPeers(
-      ref.read(settingsProvider)[SettingsKeys.syncTrustedPeersJson]
-              as String? ??
-          DefaultSettings.syncTrustedPeersJson,
-    );
-    return trusted.where((p) => p.id == peerId).firstOrNull;
+    _trustedPeers;
+    return _trustedById[peerId];
   }
 
-  Object? _canonicalizeJson(Object? value) {
+  static Object? _canonicalizeJson(Object? value) {
     if (value is Map) {
       final map = <String, Object?>{};
       final keys = value.keys.map((key) => key.toString()).toList()..sort();
@@ -3532,9 +2986,7 @@ class DeviceSyncService {
   }
 
   bool _constantTimeBytesEqual(List<int> a, List<int> b) {
-    if (a.length != b.length) {
-      return false;
-    }
+    if (a.length != b.length) return false;
     var diff = 0;
     for (var i = 0; i < a.length; i++) {
       diff |= a[i] ^ b[i];
@@ -3546,18 +2998,22 @@ class DeviceSyncService {
     required Map<String, dynamic> payload,
     required String remoteStaticPubB64,
   }) async {
+    final shared = await (_controlKeys[remoteStaticPubB64] ??=
+        _deriveControlKey(remoteStaticPubB64));
+    final mac = await Hmac.sha256().calculateMac(
+      utf8.encode(_canonicalPacketForAuth(payload)),
+      secretKey: shared,
+    );
+    return base64.encode(mac.bytes);
+  }
+
+  Future<SecretKey> _deriveControlKey(String remoteStaticPubB64) async {
     final localStaticPair = await _getOrGenerateStaticKeyPair();
     final remoteStaticPub = SyncCrypto.publicKeyFromBase64(remoteStaticPubB64);
-    final shared = await _x25519.sharedSecretKey(
+    return _x25519.sharedSecretKey(
       keyPair: localStaticPair,
       remotePublicKey: remoteStaticPub,
     );
-    final sharedBytes = await shared.extractBytes();
-    final mac = await Hmac.sha256().calculateMac(
-      utf8.encode(_canonicalPacketForAuth(payload)),
-      secretKey: SecretKey(sharedBytes),
-    );
-    return base64.encode(mac.bytes);
   }
 
   Future<Map<String, dynamic>> _attachControlAuthIfTrusted({
@@ -3568,20 +3024,20 @@ class DeviceSyncService {
     return _attachControlAuthForFingerprint(
       payload: payload,
       remoteStaticPubB64: trustedPeer?.fingerprint,
+      pairingId: trustedPeer?.pairingId ?? '',
     );
   }
 
   Future<Map<String, dynamic>> _attachControlAuthForFingerprint({
     required Map<String, dynamic> payload,
     required String? remoteStaticPubB64,
+    String pairingId = '',
   }) async {
     final remoteFingerprint = (remoteStaticPubB64 ?? '').trim();
-    if (remoteFingerprint.isEmpty) {
-      return payload;
-    }
+    if (remoteFingerprint.isEmpty) return payload;
+    if (pairingId.isNotEmpty) payload['pairingId'] = pairingId;
 
-    final localStaticPair = await _getOrGenerateStaticKeyPair();
-    final localStaticPub = await localStaticPair.extractPublicKey();
+    final localStaticPubB64 = await _localStaticPubB64();
     final mac = await _computeControlPacketMac(
       payload: payload,
       remoteStaticPubB64: remoteFingerprint,
@@ -3589,7 +3045,7 @@ class DeviceSyncService {
 
     payload['auth'] = {
       'alg': _controlAuthAlg,
-      'spub': base64.encode(localStaticPub.bytes),
+      'spub': localStaticPubB64,
       'mac': mac,
     };
     return payload;
@@ -3601,14 +3057,28 @@ class DeviceSyncService {
   }) async {
     final trustedPeer = _trustedPeerById(fromPeerId);
     final expectedFingerprint = (trustedPeer?.fingerprint ?? '').trim();
-    if (expectedFingerprint.isEmpty) {
-      return false;
-    }
+    final authentic = await _verifyControlAuthForFingerprint(
+      payload: payload,
+      expectedFingerprint: expectedFingerprint,
+      pairingId: trustedPeer?.pairingId ?? '',
+    );
+    if (!ref.mounted) return false;
+    final current = _trustedPeerById(fromPeerId);
+    return authentic &&
+        current?.fingerprint == trustedPeer?.fingerprint &&
+        current?.pairingId == trustedPeer?.pairingId;
+  }
+
+  Future<bool> _verifyControlAuthForFingerprint({
+    required Map<String, dynamic> payload,
+    required String expectedFingerprint,
+    required String pairingId,
+  }) async {
+    if (expectedFingerprint.isEmpty) return false;
+    if (pairingId.isNotEmpty && payload['pairingId'] != pairingId) return false;
 
     final auth = payload['auth'];
-    if (auth is! Map) {
-      return false;
-    }
+    if (auth is! Map) return false;
 
     final authMap = Map<String, dynamic>.from(auth);
     final alg = (authMap['alg'] as String?)?.trim() ?? '';
@@ -3640,14 +3110,18 @@ class DeviceSyncService {
   Future<TrustedSyncPeer> _upsertTrustedPeer(
     DiscoveredSyncPeer peer, {
     String? fingerprint,
+    String? pairingId,
   }) async {
-    final trusted = decodeTrustedPeers(
-      ref.read(settingsProvider)[SettingsKeys.syncTrustedPeersJson]
-              as String? ??
-          DefaultSettings.syncTrustedPeersJson,
-    );
+    final trusted = _trustedPeers;
     // Preserve an existing fingerprint if no new one is provided.
     final existing = trusted.where((p) => p.id == peer.id).firstOrNull;
+    if (pairingId == null &&
+        (existing == null ||
+            (fingerprint != null && existing.fingerprint != fingerprint))) {
+      throw const DeviceSyncException(
+        'Device pairing changed while updating its address.',
+      );
+    }
     final upsert = TrustedSyncPeer(
       id: peer.id,
       name: peer.name,
@@ -3657,6 +3131,8 @@ class DeviceSyncService {
           ? existing?.deviceType ?? SyncDeviceType.unknown
           : peer.deviceType,
       fingerprint: fingerprint ?? existing?.fingerprint,
+      pairingId: pairingId ?? existing?.pairingId ?? '',
+      transferPort: peer.transferPort ?? existing?.transferPort,
       lastSeenAtIso: DateTime.now().toIso8601String(),
     );
     final next = [...trusted.where((p) => p.id != upsert.id), upsert];
@@ -3665,63 +3141,92 @@ class DeviceSyncService {
       SettingsKeys.syncTrustedPeersJson,
       encodeTrustedPeers(next),
     );
+    final current = _trustedPeerById(peer.id);
+    if (current == null ||
+        current.pairingId != upsert.pairingId ||
+        current.fingerprint != upsert.fingerprint) {
+      return upsert;
+    }
     await _setSetting(SettingsKeys.syncLastTrustedPeerId, upsert.id);
+    if (pairingId != null &&
+        _trustedPeerById(peer.id)?.pairingId == pairingId) {
+      await _setSetting(
+        SettingsKeys.syncRevokedPeersJson,
+        _revocationLedger.removePeer(peer.id).encode(),
+      );
+    }
     return upsert;
   }
 
-  void _evictExpiredPairRequests() {
-    final now = DateTime.now();
-    final expired = _pendingPairRequests.values
-        .where((r) => now.difference(r.createdAt) > _pairRequestLifetime)
-        .toList(growable: false);
+  Future<void> _sendAnnounce(String deviceId) async {
+    if (kIsWeb) return;
+    await _sendOnce(
+      {
+        'type': _announceType,
+        'protocol': _protocolVersion,
+        'from': _localIdentityMap(deviceId),
+        'port': discoveryPort,
+        'transferPort': transferPort,
+      },
+      [(InternetAddress('255.255.255.255'), defaultLanPort)],
+    );
+  }
 
-    for (final request in expired) {
-      _pendingPairRequests.remove(request.requestId);
-      _eventController.add(
-        PairRequestTimedOutEvent(
-          PendingPairRequest(
-            requestId: request.requestId,
-            peer: request.peer,
-            requestedAt: request.createdAt,
-          ),
-        ),
+  Future<void> _sendOffline(String deviceId) async {
+    if (kIsWeb || _responderSocket == null) return;
+    try {
+      await _sendOnce(
+        {
+          'type': _offlineType,
+          'protocol': _protocolVersion,
+          'from': _localIdentityMap(deviceId),
+        },
+        [
+          (InternetAddress('255.255.255.255'), defaultLanPort),
+          for (final peer in _trustedPeers)
+            if (InternetAddress.tryParse(peer.host) case final address?)
+              (address, peer.port),
+        ],
       );
-      unawaited(_notifyInitiatorOfTimeout(request));
+    } catch (_) {
+      // Going offline must still succeed if the network is unavailable.
     }
   }
 
-  Future<void> _sendAnnounce(String deviceId) async {
-    if (kIsWeb) {
-      return;
-    }
+  /// The sender identity a control packet carries, if well formed.
+  static Map<String, dynamic>? _sender(Map<String, dynamic> payload) =>
+      payload['from'] is Map
+      ? Map<String, dynamic>.from(payload['from'] as Map)
+      : null;
 
-    final socket = await RawDatagramSocket.bind(
-      InternetAddress.anyIPv4,
-      0,
-      reuseAddress: true,
-      reusePort: false,
-    );
-    socket.broadcastEnabled = true;
+  /// The trimmed sender id of a control packet; null without a sender and
+  /// empty when the sender carries no id.
+  static String? _senderId(Map<String, dynamic> payload) {
+    final sender = _sender(payload);
+    return sender == null ? null : (sender['id'] as String?)?.trim() ?? '';
+  }
 
-    try {
-      final packet = utf8.encode(
-        jsonEncode({
-          'type': _announceType,
-          'protocol': _protocolVersion,
-          'from': _localIdentityMap(deviceId),
-          'port': defaultLanPort,
-        }),
-      );
-      socket.send(packet, InternetAddress('255.255.255.255'), defaultLanPort);
-    } finally {
-      socket.close();
-    }
+  /// The next datagram on [socket] and its control packet, when [event] is a
+  /// read that carries a packet [_decodePacket] accepts.
+  ({Datagram datagram, Map<String, dynamic> payload})? _receivePacket(
+    RawDatagramSocket socket,
+    RawSocketEvent event,
+  ) {
+    if (event != RawSocketEvent.read) return null;
+    final datagram = socket.receive();
+    if (datagram == null) return null;
+    final payload = _decodePacket(datagram.data);
+    return payload == null ? null : (datagram: datagram, payload: payload);
   }
 
   Map<String, dynamic>? _decodePacket(List<int> data) {
     try {
       final decoded = jsonDecode(utf8.decode(data));
-      if (decoded is Map) {
+      if (decoded is Map &&
+          (decoded['protocol'] == _protocolVersion ||
+              decoded['type'] == _discoverType ||
+              decoded['type'] == _discoverResponseType ||
+              decoded['type'] == _announceType)) {
         return Map<String, dynamic>.from(decoded);
       }
       return null;
@@ -3737,31 +3242,16 @@ class DeviceSyncService {
       return _cachedDeviceName!.trim();
     }
 
-    if (kIsWeb) {
-      return _defaultDeviceName(SyncDeviceType.web);
-    }
+    if (kIsWeb) return _defaultDeviceName(SyncDeviceType.web);
 
     try {
-      if (Platform.isWindows) {
-        final computerName = Platform.environment['COMPUTERNAME'];
-        if (!_isPlaceholderName(computerName)) {
-          return computerName!.trim();
-        }
-      }
-
-      if (Platform.isMacOS || Platform.isLinux) {
-        final hostName = Platform.environment['HOSTNAME'];
-        if (!_isPlaceholderName(hostName)) {
-          return hostName!.trim();
-        }
-      }
-
-      final host = Platform.localHostname.trim();
-      if (!_isPlaceholderName(host)) {
-        return host;
-      }
-
-      return _defaultDeviceName(fallbackType);
+      return _firstRealName([
+            if (Platform.isWindows) Platform.environment['COMPUTERNAME'],
+            if (Platform.isMacOS || Platform.isLinux)
+              Platform.environment['HOSTNAME'],
+          ]) ??
+          _firstRealName([Platform.localHostname]) ??
+          _defaultDeviceName(fallbackType);
     } catch (_) {
       return _defaultDeviceName(fallbackType);
     }
@@ -3769,83 +3259,37 @@ class DeviceSyncService {
 
   /// Refreshes the cached device name using device_info_plus.
   /// Call this during service initialization or when device sync is enabled.
-  Future<void> refreshDeviceName() async {
-    _cachedDeviceName = await _getDetailedDeviceName();
-  }
+  Future<String> refreshDeviceName() async =>
+      _cachedDeviceName = await _getDetailedDeviceName();
 
   /// Asynchronously gets the full device name using device_info_plus.
   /// This method provides more detailed device names including mobile devices.
   Future<String> _getDetailedDeviceName() async {
     final fallbackType = _currentDeviceType();
-    if (kIsWeb) {
-      return _defaultDeviceName(SyncDeviceType.web);
-    }
+    if (kIsWeb) return _defaultDeviceName(SyncDeviceType.web);
 
     try {
       final deviceInfo = DeviceInfoPlugin();
-
+      final List<String?> names;
       if (Platform.isAndroid) {
         final info = await deviceInfo.androidInfo;
-        final model = info.model.trim();
-        if (!_isPlaceholderName(model)) {
-          return model;
-        }
-        final device = info.device.trim();
-        if (!_isPlaceholderName(device)) {
-          return device;
-        }
-        return _defaultDeviceName(fallbackType);
-      }
-
-      if (Platform.isIOS) {
+        // The name set in the phone's settings, then its model.
+        names = [info.name, info.model, info.device];
+      } else if (Platform.isIOS) {
         final info = await deviceInfo.iosInfo;
-        final name = info.name.trim();
-        if (!_isPlaceholderName(name)) {
-          return name;
-        }
-        final model = info.model.trim();
-        if (!_isPlaceholderName(model)) {
-          return model;
-        }
-        return _defaultDeviceName(fallbackType);
-      }
-
-      if (Platform.isWindows) {
+        names = [info.name, info.model];
+      } else if (Platform.isWindows) {
         final info = await deviceInfo.windowsInfo;
-        final computerName = info.computerName.trim();
-        if (!_isPlaceholderName(computerName)) {
-          return computerName;
-        }
-        final envName = Platform.environment['COMPUTERNAME'];
-        if (!_isPlaceholderName(envName)) {
-          return envName!.trim();
-        }
-        return _defaultDeviceName(fallbackType);
+        names = [info.computerName, Platform.environment['COMPUTERNAME']];
+      } else if (Platform.isMacOS) {
+        names = [(await deviceInfo.macOsInfo).computerName];
+      } else if (Platform.isLinux) {
+        // LinuxDeviceInfo.name is the distribution's name.
+        names = [Platform.localHostname];
+      } else {
+        names = const [];
       }
-
-      if (Platform.isMacOS) {
-        final info = await deviceInfo.macOsInfo;
-        final computerName = info.computerName.trim();
-        if (!_isPlaceholderName(computerName)) {
-          return computerName;
-        }
-        return _defaultDeviceName(fallbackType);
-      }
-
-      if (Platform.isLinux) {
-        final info = await deviceInfo.linuxInfo;
-        final name = info.name.trim();
-        if (!_isPlaceholderName(name)) {
-          return name;
-        }
-        final hostname = Platform.environment['HOSTNAME'];
-        if (!_isPlaceholderName(hostname)) {
-          return hostname!.trim();
-        }
-        return _defaultDeviceName(fallbackType);
-      }
-
-      return _defaultDeviceName(fallbackType);
+      return _firstRealName(names) ?? _defaultDeviceName(fallbackType);
     } catch (_) {
       return _defaultDeviceName(fallbackType);
     }
@@ -3856,12 +3300,24 @@ class DeviceSyncService {
   /// Returns the local X25519 static key pair, generating and persisting it on
   /// first use.  The key pair authenticates this device during TCP sync
   /// handshakes and binds encrypted sessions to known peer identities.
-  Future<SimpleKeyPair> _getOrGenerateStaticKeyPair() async {
+  Future<SimpleKeyPair> _getOrGenerateStaticKeyPair() =>
+      _staticKeyFuture ??= _loadStaticKeyPair();
+
+  /// This device's static public key as sent in pairing and control packets.
+  Future<String> _localStaticPubB64() async => base64.encode(
+    (await (await _getOrGenerateStaticKeyPair()).extractPublicKey()).bytes,
+  );
+
+  Future<SimpleKeyPair> _loadStaticKeyPair() async {
     final settings = ref.read(settingsProvider);
-    final storedPriv =
-        (settings[SettingsKeys.syncStaticPrivateKey] as String?)?.trim() ?? '';
-    final storedPub =
-        (settings[SettingsKeys.syncStaticPublicKey] as String?)?.trim() ?? '';
+    final storedPriv = readSetting<String>(
+      settings,
+      SettingsKeys.syncStaticPrivateKey,
+    ).trim();
+    final storedPub = readSetting<String>(
+      settings,
+      SettingsKeys.syncStaticPublicKey,
+    ).trim();
     if (storedPriv.isNotEmpty && storedPub.isNotEmpty) {
       try {
         return await SyncCrypto.importKeyPair(storedPriv, storedPub);
@@ -3890,8 +3346,7 @@ class DeviceSyncService {
   /// Returns the derived [SecretKey] and an active [StreamIterator] positioned
   /// after the server-hello line.  The caller is responsible for cancelling the
   /// iterator when done.
-  Future<({SecretKey sessionKey, StreamIterator<String> lineIter})>
-  _performClientHandshake(
+  Future<SyncChannel> _performClientHandshake(
     Socket socket,
     TrustedSyncPeer targetPeer,
     String localDeviceId,
@@ -3902,78 +3357,82 @@ class DeviceSyncService {
     final localStaticPub = await localStaticPair.extractPublicKey();
 
     // Send client hello.
-    socket.add(
-      utf8.encode(
-        '${jsonEncode({'v': 2, 'peerId': localDeviceId, 'eph': base64.encode(localEphemeralPub.bytes), 'spub': base64.encode(localStaticPub.bytes)})}\n',
-      ),
-    );
-    await socket.flush();
+    final token = _uuid.v4();
+    await _sendJsonLine(socket, {
+      'v': 2,
+      'syncProtocol': _protocolVersion,
+      'peerId': localDeviceId,
+      'token': token,
+      'pairingId': targetPeer.pairingId,
+      'eph': base64.encode(localEphemeralPub.bytes),
+      'spub': base64.encode(localStaticPub.bytes),
+    });
 
-    // Create a single StreamIterator for all subsequent reads from this socket.
-    final lineIter = StreamIterator<String>(
-      utf8.decoder.bind(socket).transform(const LineSplitter()),
-    );
-
-    // Read server hello.
-    bool gotLine;
-    try {
-      gotLine = await lineIter.moveNext().timeout(const Duration(seconds: 10));
-    } on TimeoutException {
-      await lineIter.cancel();
-      throw const DeviceSyncException(
-        'Remote device did not respond to encrypted handshake.',
-      );
+    // One reader serves the hello line and every frame after it.
+    final reader = SyncByteReader(socket);
+    Future<Never> fail(String message) async {
+      await reader.cancel();
+      throw DeviceSyncException(message);
     }
-    if (!gotLine || lineIter.current.trim().isEmpty) {
-      await lineIter.cancel();
-      throw const DeviceSyncException(
-        'Remote device closed connection during handshake.',
-      );
+
+    String? line;
+    try {
+      line = await reader.readLine();
+    } on TimeoutException {
+      return fail('Remote device did not respond to encrypted handshake.');
+    }
+    if (line == null || line.isEmpty) {
+      return fail('Remote device closed connection during handshake.');
     }
 
     Map<String, dynamic> serverHello;
     try {
-      serverHello = jsonDecode(lineIter.current.trim()) as Map<String, dynamic>;
+      serverHello = jsonDecode(line) as Map<String, dynamic>;
     } catch (_) {
-      await lineIter.cancel();
-      throw const DeviceSyncException(
-        'Invalid handshake response from remote device.',
-      );
+      return fail('Invalid handshake response from remote device.');
     }
-    if (serverHello['v'] != 2) {
-      await lineIter.cancel();
+    if (serverHello['v'] != 2 ||
+        serverHello['syncProtocol'] != _protocolVersion) {
+      return fail(_incompatibleSyncMessage);
+    }
+
+    if (serverHello['revoked'] == true &&
+        serverHello['token'] == token &&
+        await _verifyControlAuthForFingerprint(
+          payload: serverHello,
+          expectedFingerprint: targetPeer.fingerprint ?? '',
+          pairingId: targetPeer.pairingId,
+        )) {
+      await reader.cancel();
+      if (_trustedPeerById(targetPeer.id)?.pairingId == targetPeer.pairingId) {
+        await removeTrustedPeer(targetPeer.id, notifyRemote: false);
+        _emitSyncEvent(PeerRemovedEvent(targetPeer.id));
+      }
       throw const DeviceSyncException(
-        'Remote device does not support encrypted sync (v2). '
-        'Please update UniKM on both devices.',
+        'This device was unpaired by the remote device.',
       );
     }
 
     final serverEphB64 = serverHello['eph'] as String? ?? '';
     final serverStaticPubB64 = serverHello['spub'] as String? ?? '';
     if (serverEphB64.isEmpty) {
-      await lineIter.cancel();
-      throw const DeviceSyncException(
-        'Remote device sent an invalid handshake response.',
-      );
+      return fail('Remote device sent an invalid handshake response.');
     }
 
     final expectedFingerprint = (targetPeer.fingerprint ?? '').trim();
     if (expectedFingerprint.isEmpty) {
-      await lineIter.cancel();
-      throw const DeviceSyncException(
+      return fail(
         'Remote identity key is missing for this pairing. '
         'Remove and re-pair before syncing.',
       );
     }
     if (serverStaticPubB64.isEmpty) {
-      await lineIter.cancel();
-      throw const DeviceSyncException(
+      return fail(
         'Remote device did not provide identity key during handshake.',
       );
     }
     if (serverStaticPubB64 != expectedFingerprint) {
-      await lineIter.cancel();
-      throw const DeviceSyncException(
+      return fail(
         'Remote identity verification failed — possible man-in-the-middle attack. '
         'Remove and re-pair with this device to restore trust.',
       );
@@ -3991,7 +3450,7 @@ class DeviceSyncService {
       serverEphemeralPubBytes: serverEphPub.bytes,
     );
 
-    return (sessionKey: sessionKey, lineIter: lineIter);
+    return SyncChannel(socket, reader, sessionKey, client: true);
   }
 
   /// Performs the server-side encrypted handshake.
@@ -4006,12 +3465,54 @@ class DeviceSyncService {
     Socket socket,
     Map<String, dynamic> clientHello,
   ) async {
+    if (clientHello['syncProtocol'] != _protocolVersion) return null;
     final clientPeerId = (clientHello['peerId'] as String?)?.trim() ?? '';
     final clientEphB64 = clientHello['eph'] as String? ?? '';
     final clientStaticPubB64 = clientHello['spub'] as String? ?? '';
 
     if (clientPeerId.isEmpty || clientEphB64.isEmpty) return null;
-    if (!_isTrustedPeer(clientPeerId)) return null;
+    final revokedPairing = _revocationLedger.find(
+      clientPeerId,
+      fingerprint: clientStaticPubB64,
+      pairingId: clientHello['pairingId'] as String? ?? '',
+    );
+    if (!_isTrustedPeer(clientPeerId) ||
+        (revokedPairing != null &&
+            _trustedPeerById(clientPeerId)?.pairingId !=
+                revokedPairing.pairingId)) {
+      if (revokedPairing != null &&
+          _outgoingPairCancellations.containsKey(revokedPairing.pairingId)) {
+        return null;
+      }
+      if (revokedPairing case final revoked?) {
+        final rejection = await _attachControlAuthForFingerprint(
+          payload: {
+            'v': 2,
+            'syncProtocol': _protocolVersion,
+            'revoked': true,
+            'token': clientHello['token'],
+            'from': _localIdentityMap(await _ensureDeviceId()),
+          },
+          remoteStaticPubB64: revoked.fingerprint,
+          pairingId: revoked.pairingId,
+        );
+        await _sendJsonLine(socket, rejection);
+      }
+      return null;
+    }
+    // One identity check: the stored key must exist and match exactly.
+    final currentPeer = _trustedPeerById(clientPeerId)!;
+    final expectedFingerprint = (currentPeer.fingerprint ?? '').trim();
+    if (expectedFingerprint.isEmpty ||
+        clientStaticPubB64 != expectedFingerprint ||
+        (currentPeer.pairingId.isNotEmpty &&
+            clientHello['pairingId'] != currentPeer.pairingId)) {
+      AppLog.w(
+        'Client identity verification failed for $clientPeerId',
+        name: 'Sync',
+      );
+      return null;
+    }
 
     // Get or generate server's static key pair.
     final serverStaticPair = await _getOrGenerateStaticKeyPair();
@@ -4021,39 +3522,14 @@ class DeviceSyncService {
     final serverEphemeral = await SyncCrypto.generateKeyPair();
     final serverEphemeralPub = await serverEphemeral.extractPublicKey();
 
-    // Send server hello.
-    socket.add(
-      utf8.encode(
-        '${jsonEncode({'v': 2, 'eph': base64.encode(serverEphemeralPub.bytes), 'spub': base64.encode(serverStaticPub.bytes)})}\n',
-      ),
-    );
-    await socket.flush();
+    await _sendJsonLine(socket, {
+      'v': 2,
+      'syncProtocol': _protocolVersion,
+      'eph': base64.encode(serverEphemeralPub.bytes),
+      'spub': base64.encode(serverStaticPub.bytes),
+    });
 
     final clientEphPub = SyncCrypto.publicKeyFromBase64(clientEphB64);
-
-    final trusted = decodeTrustedPeers(
-      ref.read(settingsProvider)[SettingsKeys.syncTrustedPeersJson]
-              as String? ??
-          DefaultSettings.syncTrustedPeersJson,
-    );
-    final storedPeer = trusted.where((p) => p.id == clientPeerId).firstOrNull;
-    final expectedFingerprint = (storedPeer?.fingerprint ?? '').trim();
-
-    if (clientStaticPubB64.isEmpty) {
-      debugPrint('Sync: missing client identity key for $clientPeerId');
-      return null;
-    }
-    if (expectedFingerprint.isEmpty) {
-      debugPrint(
-        'Sync: stored fingerprint missing for $clientPeerId; re-pair required.',
-      );
-      return null;
-    }
-    if (clientStaticPubB64 != expectedFingerprint) {
-      debugPrint('Sync: client identity verification failed for $clientPeerId');
-      return null;
-    }
-
     final clientStaticPub = SyncCrypto.publicKeyFromBase64(clientStaticPubB64);
 
     final sessionKey = await SyncCrypto.deriveSessionKey(

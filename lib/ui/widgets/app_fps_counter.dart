@@ -1,16 +1,11 @@
 library;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/scheduler.dart' show Ticker;
 
 import '../../core/theme/app_theme.dart';
 
-class AppFpsCounter extends StatefulWidget {
-  const AppFpsCounter({super.key, required this.theme, this.style});
-
-  final AppThemeData theme;
-  final TextStyle? style;
-
+class const AppFpsCounter({super.key}) extends StatefulWidget {
   @override
   State<AppFpsCounter> createState() => _AppFpsCounterState();
 }
@@ -53,15 +48,14 @@ class _AppFpsCounterState extends State<AppFpsCounter>
 
   @override
   Widget build(BuildContext context) {
+    final theme = context.appTheme;
     return Text(
       '${_fps > 0 ? _fps : '--'} FPS',
-      style:
-          widget.style ??
-          TextStyle(
-            color: widget.theme.textSecondary,
-            fontSize: 11,
-            fontWeight: FontWeight.w500,
-          ),
+      style: TextStyle(
+        color: theme.textSecondary,
+        fontSize: 12,
+        fontWeight: FontWeight.w600,
+      ),
     );
   }
 }

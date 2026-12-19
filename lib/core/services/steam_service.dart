@@ -2,9 +2,9 @@
 /// Provides functionality to search for games, fetch AppIDs, tags, images, and reviews
 library;
 
-import 'dart:developer' as developer;
 import 'dart:io';
 import 'dart:convert';
+
 import 'package:dio/dio.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path_provider/path_provider.dart';
@@ -12,34 +12,45 @@ import 'package:path/path.dart' as p;
 
 import '../constants/app_constants.dart';
 import '../database/database.dart';
+import 'cover_images.dart';
 
 import 'logging.dart';
 import '../utils/title_similarity.dart';
 
-export '../utils/title_similarity.dart' show cleanTitleForSearch, weightedSimilarity;
+export '../utils/title_similarity.dart'
+    show cleanTitleForSearch, weightedSimilarity;
 
 /// Steam API URLs
 class SteamApi {
   static final storeSearch = steamStoreApiUrl('storesearch/');
-  static const communitySearch = 'https://steamcommunity.com/actions/SearchApps/';
+  static const communitySearch =
+      'https://steamcommunity.com/actions/SearchApps/';
   static final appDetails = steamStoreApiUrl('appdetails');
   static const steamSpy = 'https://steamspy.com/api.php';
 
   /// CDN URLs for images
-  static String headerImage(String appId) => steamCdnAppImageUrl(appId, 'header.jpg');
-  static String libraryImage(String appId) => steamCdnAppImageUrl(appId, 'library_600x900.jpg');
-  static String capsuleImage(String appId) => steamCdnAppImageUrl(appId, 'capsule_231x87.jpg');
+  static String headerImage(String appId) =>
+      steamCdnAppImageUrl(appId, 'header.jpg');
+  static String libraryImage(String appId) =>
+      steamCdnAppImageUrl(appId, 'library_600x900.jpg');
   static String appReviews(String appId) => steamStoreUrl('appreviews/$appId');
 }
 
-// cleanTitleForSearch and weightedSimilarity are now in
-// package:unikm/core/utils/title_similarity.dart
-// and re-exported via the import above.
+void _log(String message) => AppLog.i(message, name: 'SteamService');
+
+/// A search none of whose requests Steam answered, as when offline.
+class const SteamUnreachableException() implements Exception {
+  @override
+  String toString() => 'Could not reach Steam';
+}
 
 /// Disk cache helpers
-String _normalizeCacheKey(String title) {
-  return title.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]'), '');
-}
+// Letters and digits of any script stay, so titles such as "ペルソナ5" and
+// "ドラゴンクエスト5" keep their own entries; ASCII titles keep their old keys.
+final _cacheKeyStripPattern = RegExp(r'[^\p{L}\p{N}]', unicode: true);
+
+String _normalizeCacheKey(String title) =>
+    title.toLowerCase().replaceAll(_cacheKeyStripPattern, '');
 
 Future<String> _getCacheFilePath() async {
   // place cache file alongside the database instead of the platform
@@ -48,9 +59,7 @@ Future<String> _getCacheFilePath() async {
   try {
     final dbPath = await AppDatabase.getDatabasePath();
     final dbDir = Directory(p.dirname(dbPath));
-    if (!await dbDir.exists()) {
-      await dbDir.create(recursive: true);
-    }
+    if (!await dbDir.exists()) await dbDir.create(recursive: true);
     return p.join(dbDir.path, 'steam_cache.json');
   } catch (_) {
     // fall back to previous behaviour if something goes wrong
@@ -59,49 +68,49 @@ Future<String> _getCacheFilePath() async {
   }
 }
 
-/// In-memory disk cache (loaded once, write-through updates)
-class _DiskCache {
-  static _DiskCache? _instance;
-  static _DiskCache get instance => _instance ??= _DiskCache._();
+/// The disk cache, read into memory once and written through on updates.
+/// It also serves repeated lookups within a session.
+class _DiskCache._() {
+  static final instance = _DiskCache._();
 
-  _DiskCache._();
+  Map<String, dynamic> _cache = {};
+  Future<void> _writeTail = Future.value();
+  int _requestedRevision = 0;
+  int _savedRevision = 0;
 
-  Map<String, dynamic>? _cache;
-
-  // Single shared Future used by all concurrent callers so we only read the
-  // file once even when multiple async operations call _ensureLoaded at the
-  // same time.  After the load completes, _cache is non-null and the Future
-  // is kept around (the null check below makes it a no-op on re-entry).
+  /// Shared by every caller, so the file is read once. Once it is read,
+  /// callers get a future of their own zone's.
   Future<void>? _loadFuture;
+  bool _loaded = false;
 
-  /// Load cache from disk into memory (call once at app startup or first access)
-  Future<void> _ensureLoaded() {
-    if (_cache != null) return Future.value();
-    // All concurrent callers share the same Future so disk is only read once.
-    return _loadFuture ??= _loadFromDisk();
-  }
+  Future<void> _ensureLoaded() =>
+      _loaded ? Future.value() : _loadFuture ??= _loadFromDisk();
 
   Future<void> _loadFromDisk() async {
     try {
-      final path = await _getCacheFilePath();
-      final file = File(path);
-      if (await file.exists()) {
-        final text = await file.readAsString();
-        _cache = json.decode(text) as Map<String, dynamic>;
-        return;
-      }
-      _cache = {};
+      final file = File(await _getCacheFilePath());
+      _cache = await file.exists()
+          ? json.decode(await file.readAsString()) as Map<String, dynamic>
+          : {};
     } catch (_) {
       _cache = {};
     }
+    _loaded = true;
+  }
+
+  Future<Map<String, dynamic>?> _entry(String title) async {
+    await _ensureLoaded();
+    return _cache[_normalizeCacheKey(title)] as Map<String, dynamic>?;
   }
 
   /// Get cached result (memory-first)
   Future<SteamSearchResult?> getCachedResult(String title) async {
-    await _ensureLoaded();
-    final key = _normalizeCacheKey(title);
-    final entry = _cache?[key] as Map<String, dynamic>?;
+    final entry = await _entry(title);
     if (entry == null) return null;
+    // Enum values whose names are listed under [key].
+    List<T> named<T extends Enum>(List<T> values, String key) => values
+        .where((value) => (entry[key] as List?)?.contains(value.name) ?? false)
+        .toList();
     return SteamSearchResult(
       appId: entry['app_id']?.toString() ?? '',
       name: entry['name']?.toString() ?? title,
@@ -112,19 +121,26 @@ class _DiskCache {
               .toList() ??
           [],
       reviewScore: entry['review_score'] as int?,
-      reviewCount: entry['review_count'] as int?,
+      // Entries cached before the fix hold a count with no score.
+      reviewCount: entry['review_score'] == null
+          ? null
+          : entry['review_count'] as int?,
       isDlc: entry['is_dlc'] as bool? ?? false,
       developer: entry['developer']?.toString(),
+      searchSource: SteamSearchSource.values
+          .where((source) => source.name == entry['search_source'])
+          .firstOrNull,
+      searchSourcesTried: named(
+        SteamSearchSource.values,
+        'search_sources_tried',
+      ),
+      dataSources: named(SteamDataSource.values, 'data_sources'),
     );
   }
 
   /// Get cached timestamp
   Future<DateTime?> getCachedAt(String title) async {
-    await _ensureLoaded();
-    final key = _normalizeCacheKey(title);
-    final entry = _cache?[key] as Map<String, dynamic>?;
-    if (entry == null) return null;
-    final cachedAt = entry['cached_at'];
+    final cachedAt = (await _entry(title))?['cached_at'];
     if (cachedAt == null) return null;
     final ms = (cachedAt is num)
         ? (cachedAt * 1000).toInt()
@@ -144,97 +160,81 @@ class _DiskCache {
       'is_dlc': r.isDlc,
       'image_url': r.imageUrl,
       'developer': r.developer,
+      'search_source': r.searchSource?.name,
+      'search_sources_tried': r.searchSourcesTried.map((s) => s.name).toList(),
+      'data_sources': r.dataSources.map((s) => s.name).toList(),
       'cached_at': DateTime.now().millisecondsSinceEpoch / 1000.0,
     };
 
-    _cache ??= {};
-    _cache![key] = entry;
+    _cache[key] = entry;
+    // Also under the result's own name.
+    _cache[_normalizeCacheKey(r.name)] = entry;
 
-    // Also write under normalized result name key
-    final keyFromName = _normalizeCacheKey(r.name);
-    if (keyFromName != key) _cache![keyFromName] = entry;
-
-    // Persist to disk
-    try {
-      final jsonStr = json.encode(_cache);
-      final path = await _getCacheFilePath();
-      await File(path).writeAsString(jsonStr);
-    } catch (_) {
-      // Ignore cache write failures
-    }
+    await _persist();
   }
 
   Future<Map<String, dynamic>> exportForSync() async {
     await _ensureLoaded();
-    final source = _cache ?? const <String, dynamic>{};
-    final out = <String, dynamic>{};
-    for (final entry in source.entries) {
-      final value = entry.value;
-      if (value is Map) {
-        out[entry.key] = Map<String, dynamic>.from(value);
-      }
-    }
-    return out;
+    return {
+      for (final MapEntry(:key, :value) in _cache.entries)
+        if (value is Map) key: Map<String, dynamic>.from(value),
+    };
   }
 
   Future<void> mergeFromSync(Map<String, dynamic> incoming) async {
     await _ensureLoaded();
-    _cache ??= <String, dynamic>{};
-
     for (final entry in incoming.entries) {
       final key = entry.key;
       final remote = entry.value;
       if (remote is! Map) continue;
 
-      final remoteMap = Map<String, dynamic>.from(remote);
-      final localExisting = _cache![key];
-      final localMap = localExisting is Map
-          ? Map<String, dynamic>.from(localExisting)
-          : <String, dynamic>{};
-
       // Preserve this device's image_url while overwriting other fields.
-      final localImageUrl = localMap['image_url'];
-      final merged = <String, dynamic>{
-        ...remoteMap,
-      };
+      final local = _cache[key];
+      final localImageUrl = local is Map ? local['image_url'] : null;
+      final merged = Map<String, dynamic>.from(remote);
       if (localImageUrl != null) {
         merged['image_url'] = localImageUrl;
       } else {
         merged.remove('image_url');
       }
 
-      _cache![key] = merged;
+      _cache[key] = merged;
     }
 
-    try {
-      final jsonStr = json.encode(_cache);
-      final path = await _getCacheFilePath();
-      await File(path).writeAsString(jsonStr);
-    } catch (_) {
-      // Ignore cache write failures
-    }
+    await _persist();
+  }
+
+  Future<void> _persist() {
+    final requested = ++_requestedRevision;
+    // Serialize writes to the same file. A queued write captures the newest
+    // snapshot, so requests already included in it need no additional I/O.
+    return _writeTail = _writeTail.then((_) async {
+      if (_savedRevision >= requested) return;
+      final snapshotRevision = _requestedRevision;
+      try {
+        final jsonStr = json.encode(_cache);
+        final path = await _getCacheFilePath();
+        await File(path).writeAsString(jsonStr);
+        _savedRevision = snapshotRevision;
+      } catch (_) {
+        // Keep failed revisions pending so a later update can retry them.
+        // Cache failures remain non-fatal, as before.
+      }
+    });
   }
 }
 
-Future<void> _writeCacheEntry(String key, SteamSearchResult r) async {
-  await _DiskCache.instance.writeEntry(key, r);
-}
+Future<DateTime?> getCachedAtForTitle(String title) =>
+    _DiskCache.instance.getCachedAt(title);
 
-Future<DateTime?> getCachedAtForTitle(String title) async {
-  return _DiskCache.instance.getCachedAt(title);
-}
+Future<SteamSearchResult?> getCachedResultForTitle(String title) =>
+    _DiskCache.instance.getCachedResult(title);
 
-Future<SteamSearchResult?> getCachedResultForTitle(String title) async {
-  return _DiskCache.instance.getCachedResult(title);
-}
+Future<Map<String, dynamic>> exportSteamCacheSnapshotForSync() =>
+    _DiskCache.instance.exportForSync();
 
-Future<Map<String, dynamic>> exportSteamCacheSnapshotForSync() async {
-  return _DiskCache.instance.exportForSync();
-}
-
-Future<void> mergeSteamCacheSnapshotFromSync(Map<String, dynamic> incoming) async {
-  await _DiskCache.instance.mergeFromSync(incoming);
-}
+Future<void> mergeSteamCacheSnapshotFromSync(Map<String, dynamic> incoming) =>
+    _DiskCache.instance.mergeFromSync(incoming);
 
 /// Tags to ignore - Steam platform features, not gameplay descriptors
 const _ignoredTags = <String>{
@@ -339,143 +339,105 @@ const Map<String, String> _tagMapping = {
   'hack-and-slash': 'Hack and Slash',
 };
 
-/// Result from a Steam search
-class SteamSearchResult {
-  final String appId;
-  final String name;
-  final String? imageUrl;
-  final List<String> tags;
-  final int? reviewScore;
-  final int? reviewCount;
-  final bool isDlc;
-  final String? developer;
+enum SteamSearchSource(final String label) {
+  store('Steam Store'),
+  community('Steam Community'),
+}
 
-  const SteamSearchResult({
-    required this.appId,
-    required this.name,
-    this.imageUrl,
-    this.tags = const [],
-    this.reviewScore,
-    this.reviewCount,
-    this.isDlc = false,
-    this.developer,
-  });
+enum SteamDataSource(final String label) {
+  steamSpy('SteamSpy'),
+  storeDetails('Steam Store details'),
+  reviews('Steam Reviews'),
+}
 
+/// Result from a Steam search, including the services that supplied it.
+class const SteamSearchResult({
+  required final String appId,
+  required final String name,
+  final String? imageUrl,
+  final List<String> tags = const [],
+  final int? reviewScore,
+  final int? reviewCount,
+  final bool isDlc = false,
+  final String? developer,
+  final SteamSearchSource? searchSource,
+  final List<SteamSearchSource> searchSourcesTried = const [],
+  final List<SteamDataSource> dataSources = const [],
+}) {
   @override
   String toString() => 'SteamSearchResult(appId: $appId, name: $name)';
 }
 
-/// Simple LRU cache implementation with max size limit
-class _LruCache<K, V> {
-  final int maxSize;
-  final _cache = <K, V>{};
-  final _accessOrder = <K>[];
-
-  _LruCache(this.maxSize);
-
-  V? get(K key) {
-    final value = _cache[key];
-    if (value != null) {
-      // Move to end (most recently used)
-      _accessOrder.remove(key);
-      _accessOrder.add(key);
-    }
-    return value;
-  }
-
-  void put(K key, V value) {
-    if (_cache.containsKey(key)) {
-      _accessOrder.remove(key);
-    } else if (_cache.length >= maxSize) {
-      // Evict least recently used
-      final lruKey = _accessOrder.removeAt(0);
-      _cache.remove(lruKey);
-    }
-    _cache[key] = value;
-    _accessOrder.add(key);
-  }
-
-  bool containsKey(K key) => _cache.containsKey(key);
-
-  void clear() {
-    _cache.clear();
-    _accessOrder.clear();
-  }
-
-  int get length => _cache.length;
-}
-
 /// Steam integration service
-class SteamService {
-  final Dio _dio;
+class SteamService({Dio? dio, Directory? imagesDirectory}) {
+  // Matching runs per candidate; compile each pattern once.
+  static final _addonPattern = RegExp(
+    r'\b(dlc|expansion|expansions|season\s*pass|soundtrack|artbook|booster|bonus|pack|skin\s*pack|supporter\s*pack)\b',
+  );
+  static final _trademarkPattern = RegExp(r'[™®©]');
 
-  /// LRU cache with 500 entry limit to prevent unbounded memory growth
-  final _LruCache<String, SteamSearchResult> _cache = _LruCache(500);
+  /// Words keys and Steam use interchangeably for an add-on, matched in a
+  /// cleaned (lowercase, punctuation-free) title.
+  static final _addonWordPattern = RegExp(
+    r'\b(dlc|expansion\s+pack|expansion|add\s*on)\b',
+  );
+  static final _arabicSequelPattern = RegExp(r'\s\d+([: -]|\b)');
+  static final _romanSequelPattern = RegExp(
+    r'\s[ivxlcdm]+([: -]|\b)',
+    caseSensitive: false,
+  );
+
+  final Dio _dio;
   Directory? _imagesDir;
   DateTime? _lastRequestAt;
   final Duration _minRequestInterval = const Duration(milliseconds: 350);
 
-  SteamService() : _dio = Dio() {
+  this : _dio = dio ?? Dio(), _imagesDir = imagesDirectory {
     _dio.options.connectTimeout = const Duration(seconds: 10);
     _dio.options.receiveTimeout = const Duration(seconds: 15);
-    // Use a more permissive User-Agent and Accept headers like the Sonnet implementation
+    // A browser's User-Agent and Accept headers.
     _dio.options.headers['User-Agent'] =
         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36';
     _dio.options.headers['Accept'] = 'application/json,text/html,*/*';
     _dio.options.headers['Accept-Language'] = 'en-US,en;q=0.9';
   }
 
+  /// Release HTTP connections and cancel in-flight requests on disposal.
+  void dispose() => _dio.close(force: true);
+
   /// Initialize the service (get images directory)
   Future<void> init() async {
     try {
-      // images should live next to the database so that a user can move or
-      // back up the entire "data" folder in one go.  We keep the same
-      // "images/steam" sub‑directory for organisation but start from the
-      // database directory instead of the application support directory.
-      final dbPath = await AppDatabase.getDatabasePath();
-      final dbDir = Directory(p.dirname(dbPath));
-      _imagesDir = Directory(p.join(dbDir.path, 'images', 'steam'));
-      if (!_imagesDir!.existsSync()) {
-        await _imagesDir!.create(recursive: true);
-      }
+      _imagesDir = await CoverImages.directory();
     } catch (e) {
-      developer.log('Failed to init Steam image cache: $e', name: 'SteamService');
+      _log('Failed to init Steam image cache: $e');
       _imagesDir = null;
     }
   }
 
   Future<void> _throttle() async {
+    // Reserve the slot before waiting so concurrent callers queue up.
     final now = DateTime.now();
     final last = _lastRequestAt;
-    if (last != null) {
-      final elapsed = now.difference(last);
-      final wait = _minRequestInterval - elapsed;
-      if (wait > Duration.zero) {
-        await Future.delayed(wait);
-      }
-    }
-    _lastRequestAt = DateTime.now();
+    final start = last == null || now.difference(last) >= _minRequestInterval
+        ? now
+        : last.add(_minRequestInterval);
+    _lastRequestAt = start;
+    final wait = start.difference(now);
+    if (wait > Duration.zero) await Future<void>.delayed(wait);
   }
 
-  bool _shouldRetryStatus(int? statusCode) {
-    return statusCode == 429 ||
-        statusCode == 403 ||
-        statusCode == 500 ||
-        statusCode == 502 ||
-        statusCode == 503 ||
-        statusCode == 504;
-  }
+  bool _shouldRetryStatus(int? statusCode) =>
+      const {429, 403, 500, 502, 503, 504}.contains(statusCode);
 
-  bool _shouldRetryError(DioException error) {
-    if (_shouldRetryStatus(error.response?.statusCode)) {
-      return true;
-    }
-
-    return error.type == DioExceptionType.connectionTimeout ||
-        error.type == DioExceptionType.sendTimeout ||
-        error.type == DioExceptionType.receiveTimeout ||
-        error.type == DioExceptionType.connectionError;
-  }
+  bool _shouldRetryError(DioException error) =>
+      _shouldRetryStatus(error.response?.statusCode) ||
+      const {
+        DioExceptionType.connectionTimeout,
+        DioExceptionType.sendTimeout,
+        DioExceptionType.receiveTimeout,
+        DioExceptionType.connectionError,
+      }.contains(error.type);
 
   Future<void> _backoff(int attempt) async {
     final ms = 400 * (1 << attempt);
@@ -504,9 +466,7 @@ class SteamService {
         }
         return response;
       } on DioException catch (error) {
-        if (!_shouldRetryError(error) || attempt >= retries) {
-          rethrow;
-        }
+        if (!_shouldRetryError(error) || attempt >= retries) rethrow;
         await _backoff(attempt);
         attempt++;
       }
@@ -518,68 +478,63 @@ class SteamService {
   Future<SteamSearchResult?> searchGame(
     String title, {
     bool forceRefresh = false,
-    bool fetchTags = true,
-    bool fetchReviews = true,
   }) async {
     if (title.trim().isEmpty) return null;
 
-    // Check in-memory cache first unless we're forcing a refresh
-    final normalizedTitle = _normalizeTitle(title);
+    // Results from earlier in this session or from previous ones are reused
+    // without another network round trip.
     if (!forceRefresh) {
-      final cached = _cache.get(normalizedTitle);
+      final cached = await getCachedResultForTitle(title);
       if (cached != null) return cached;
-
-      // Fall back to the persistent disk cache so that results from previous
-      // sessions (or earlier in the same batch) are reused without another
-      // network round-trip.
-      final diskCached = await getCachedResultForTitle(title);
-      if (diskCached != null) {
-        // Warm the LRU cache so subsequent calls for the same title are
-        // instant without touching the disk again.
-        _cache.put(normalizedTitle, diskCached);
-        return diskCached;
-      }
     }
 
     // Generate search variants
     final variants = _generateSearchVariants(title);
+    final searchSourcesTried = <SteamSearchSource>{};
+    // Whether Steam answered any search, so failing to reach it is not
+    // reported as "no match".
+    var answered = false;
 
     for (final variant in variants) {
-      // Try store API first
-      final storeResults = await _searchStoreApi(variant);
-      final storeResult = await _fetchBestMatchResult(
-        title,
-        storeResults,
-        fetchTags: fetchTags,
-        fetchReviews: fetchReviews,
-      );
-      if (storeResult != null) {
-        await _cacheResultSafely(normalizedTitle, storeResult);
-        return storeResult;
-      }
-
-      // Try community API as fallback
-      final communityResults = await _searchCommunityApi(variant);
-      final communityResult = await _fetchBestMatchResult(
-        title,
-        communityResults,
-        fetchTags: fetchTags,
-        fetchReviews: fetchReviews,
-      );
-      if (communityResult != null) {
-        await _cacheResultSafely(normalizedTitle, communityResult);
-        return communityResult;
+      // Preserve Store-first search and Community fallback for each variant.
+      for (final source in const [
+        SteamSearchSource.store,
+        SteamSearchSource.community,
+      ]) {
+        searchSourcesTried.add(source);
+        final List<Map<String, dynamic>> items;
+        try {
+          items = await switch (source) {
+            SteamSearchSource.store => _searchStoreApi(variant),
+            SteamSearchSource.community => _searchCommunityApi(variant),
+          };
+          answered = true;
+        } on DioException catch (e) {
+          _log('${source.name} search failed for "$variant": $e');
+          continue;
+        }
+        final result = await _fetchBestMatchResult(
+          title,
+          items,
+          searchSource: source,
+          searchSourcesTried: List.unmodifiable(searchSourcesTried),
+        );
+        if (result != null) {
+          await _cacheResultSafely(_normalizeCacheKey(title), result);
+          return result;
+        }
       }
     }
 
+    if (!answered) throw const SteamUnreachableException();
     return null;
   }
 
   Future<SteamSearchResult?> _fetchBestMatchResult(
     String title,
     List<Map<String, dynamic>> items, {
-    required bool fetchTags,
-    required bool fetchReviews,
+    required SteamSearchSource searchSource,
+    required List<SteamSearchSource> searchSourcesTried,
   }) async {
     if (items.isEmpty) return null;
 
@@ -589,152 +544,158 @@ class SteamService {
     final primaryResult = await _fetchGameDetails(
       match['id'].toString(),
       match['name'] as String,
-      fetchTags: fetchTags,
-      fetchReviews: fetchReviews,
+      searchSource: searchSource,
+      searchSourcesTried: searchSourcesTried,
     );
-    if (primaryResult == null || !primaryResult.isDlc) {
-      return primaryResult;
-    }
+    if (primaryResult == null || !primaryResult.isDlc) return primaryResult;
 
     // If the query itself doesn't look like DLC content, attempt a non-DLC
     // fallback from the remaining candidates before accepting the DLC result.
-    if (_searchLooksLikeDlc(title)) {
-      return primaryResult;
-    }
+    if (_looksLikeAddonTitle(title.toLowerCase())) return primaryResult;
 
     final alternatives = items
         .where((item) => item['id'].toString() != primaryResult.appId)
         .toList();
-    if (alternatives.isEmpty) {
-      return primaryResult;
-    }
+    if (alternatives.isEmpty) return primaryResult;
 
     final cleanSearch = cleanTitleForSearch(title).toLowerCase();
-    alternatives.sort(
-      (a, b) => _scoreCandidate(cleanSearch, b).compareTo(
-        _scoreCandidate(cleanSearch, a),
-      ),
-    );
+    // Similarity includes edit-distance scoring: compute it once per candidate
+    // rather than on both sides of every comparison during sorting.
+    final ranked = [
+      for (final item in alternatives)
+        (item, _scoreCandidate(cleanSearch, item)),
+    ]..sort((a, b) => b.$2.compareTo(a.$2));
 
-    for (final candidate in alternatives.take(8)) {
+    for (final (candidate, _) in ranked.take(8)) {
       final altResult = await _fetchGameDetails(
         candidate['id'].toString(),
         candidate['name'] as String?,
-        fetchTags: fetchTags,
-        fetchReviews: fetchReviews,
+        searchSource: searchSource,
+        searchSourcesTried: searchSourcesTried,
       );
-      if (altResult != null && !altResult.isDlc) {
-        return altResult;
-      }
+      if (altResult != null && !altResult.isDlc) return altResult;
     }
 
     return primaryResult;
   }
 
-  bool _searchLooksLikeDlc(String title) {
-    return _looksLikeAddonTitle(title.toLowerCase());
-  }
-
-  bool _looksLikeAddonTitle(String titleLower) {
-    final addonPattern = RegExp(
-      r'\b(dlc|expansion|expansions|season\s*pass|soundtrack|artbook|booster|bonus|pack|skin\s*pack|supporter\s*pack)\b',
-    );
-    return addonPattern.hasMatch(titleLower);
-  }
+  bool _looksLikeAddonTitle(String titleLower) =>
+      _addonPattern.hasMatch(titleLower);
 
   double _scoreCandidate(String cleanSearch, Map<String, dynamic> item) {
     final name = item['name'] as String? ?? '';
     final itemLower = name.toLowerCase().trim();
-    final itemClean = _cleanTitleForSearch(name).toLowerCase();
+    final itemClean = cleanTitleForSearch(name).toLowerCase();
 
     var score = weightedSimilarity(cleanSearch, itemClean);
-    if (itemLower == cleanSearch || itemClean == cleanSearch) {
-      score += 0.4;
-    }
-    if (_looksLikeAddonTitle(itemLower)) {
-      score -= 0.2;
-    }
+    if (itemLower == cleanSearch || itemClean == cleanSearch) score += 0.4;
+    if (_looksLikeAddonTitle(itemLower)) score -= 0.2;
     return score;
   }
 
+  /// Caches [result] under [key] and its own name. A result without data
+  /// is the fallback for failed requests, so it is left out and a later
+  /// lookup tries again.
   Future<void> _cacheResultSafely(String key, SteamSearchResult result) async {
+    if (result.dataSources.isEmpty) return;
     try {
-      _cache.put(key, result);
-      await _writeCacheEntry(key, result);
+      await _DiskCache.instance.writeEntry(key, result);
     } catch (e) {
       AppLog.d('Failed to cache search result: $e');
     }
   }
 
-  /// Download and save game image, returns local path
+  /// Downloads [appId]'s artwork and returns its local path. With a [title]
+  /// it is saved as that title's cover, and a cover already saved under the
+  /// same title, from any platform, is reused. Without one it is a preview,
+  /// kept in a temporary folder until a titled save reuses it.
+  ///
+  /// With [replace], for a game matched to a different app, this app's
+  /// artwork is used even when a cover is saved under the title: an
+  /// identical one is reused, a different one is saved beside it (see
+  /// [CoverImages.store]), so games still using the old cover keep it.
   Future<String?> downloadImage(
     String appId, {
-    bool useLibraryImage = false,
+    String? title,
+    String? imageUrl,
+    bool replace = false,
   }) async {
     if (_imagesDir == null) await init();
     if (_imagesDir == null) return null;
 
-    final localPath = p.join(_imagesDir!.path, '$appId.jpg');
+    final preview = p.join(
+      Directory.systemTemp.path,
+      'unikm-steam-previews',
+      '$appId.jpg',
+    );
+    final name = CoverImages.stem(title ?? '');
+    final localPath = title == null
+        ? preview
+        : p.join(_imagesDir!.path, '${name.isEmpty ? appId : name}.jpg');
 
-    // Check if already downloaded
-    if (File(localPath).existsSync()) {
-      return localPath;
+    final replacing = replace && title != null;
+    if (!replacing && File(localPath).existsSync()) return localPath;
+    if (title != null && File(preview).existsSync()) {
+      return replacing
+          ? _storeCover(title, await File(preview).readAsBytes())
+          : (await File(preview).copy(localPath)).path;
     }
+    if (title == null) await File(preview).parent.create(recursive: true);
 
+    // Resolve current artwork even for old cached results: newer apps use
+    // hashed store_item_assets paths rather than the legacy CDN layout. A
+    // caller-supplied non-legacy URL already is that artwork.
+    final urls = <String>{};
+    final legacyHeader = SteamApi.headerImage(appId);
+    final hasCurrentUrl =
+        imageUrl != null && imageUrl.isNotEmpty && imageUrl != legacyHeader;
     try {
-      final url = useLibraryImage
-          ? SteamApi.libraryImage(appId)
-          : SteamApi.headerImage(appId);
-
-      final response = await _getWithRetry<List<int>>(
-        url,
-        retries: 1,
-        options: Options(
-          responseType: ResponseType.bytes,
-          receiveTimeout: const Duration(seconds: 8),
-          validateStatus: (status) => status != null && status < 500,
-        ),
-      );
-
-      if (response.statusCode == 200 && response.data != null) {
-        await File(localPath).writeAsBytes(response.data!);
-        return localPath;
+      if (!hasCurrentUrl) {
+        final response = await _getWithRetry(
+          SteamApi.appDetails,
+          queryParameters: {'appids': appId},
+        );
+        final header = response.data?[appId]?['data']?['header_image'];
+        if (header is String && header.isNotEmpty) urls.add(header);
       }
-
-      if (!useLibraryImage) {
-        return downloadImage(appId, useLibraryImage: true);
-      }
-    } catch (e) {
-      developer.log(
-        'Image download failed for AppID $appId: $e',
-        name: 'SteamService',
-      );
-      // Try fallback image
-      if (!useLibraryImage) {
-        return downloadImage(appId, useLibraryImage: true);
+    } catch (_) {
+      // Cached artwork and legacy URLs remain usable when metadata is offline.
+    }
+    if (imageUrl != null && imageUrl.isNotEmpty) urls.add(imageUrl);
+    urls.add(legacyHeader);
+    urls.add(SteamApi.libraryImage(appId));
+    for (final url in urls) {
+      try {
+        final response = await _getWithRetry<List<int>>(
+          url,
+          retries: 1,
+          options: Options(
+            responseType: ResponseType.bytes,
+            receiveTimeout: const Duration(seconds: 8),
+            validateStatus: (status) => status != null && status < 500,
+          ),
+        );
+        final bytes = response.data;
+        if (response.statusCode == 200 && bytes != null && bytes.isNotEmpty) {
+          if (replacing) return await _storeCover(title, bytes);
+          await File(localPath).writeAsBytes(bytes);
+          return localPath;
+        }
+      } catch (e) {
+        _log('Image download failed for AppID $appId: $e');
       }
     }
 
     return null;
   }
 
-  /// Get local image path if it exists
-  String? getLocalImagePath(String appId) {
-    if (_imagesDir == null) return null;
-    final path = p.join(_imagesDir!.path, '$appId.jpg');
-    return File(path).existsSync() ? path : null;
-  }
-
-  // Private methods
-
-  String _normalizeTitle(String title) {
-    return title.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]'), '');
-  }
+  Future<String> _storeCover(String title, List<int> bytes) async =>
+      (await CoverImages.store(_imagesDir!, title, '.jpg', bytes)).file.path;
 
   /// Normalize and map Steam tag names. Returns null if tag should be ignored.
   String? _normalizeTag(String tag) {
-    if (tag.trim().isEmpty) return null;
     final trimmed = tag.trim();
+    if (trimmed.isEmpty) return null;
     final t = trimmed.toLowerCase();
     if (_ignoredTags.contains(t)) return null;
     if (_tagMapping.containsKey(t)) return _tagMapping[t];
@@ -748,57 +709,55 @@ class SteamService {
         .join(' ');
   }
 
+  /// Separators left at the end once an edition suffix is removed, as in
+  /// "Endzone - A World Apart | Complete Edition".
+  static final _trailingSeparatorPattern = RegExp(r'[\s|:\-–—]+$');
+
+  /// Searches to try in order. The full title comes first, so games whose
+  /// real name includes an edition ("… Complete Edition") are found as
+  /// named. Steam's store search finds nothing for some punctuation (" - ",
+  /// "|"), so each form is also tried without it.
   List<String> _generateSearchVariants(String title) {
-    final variants = <String>[];
+    final variants = <String>{};
+    void add(String variant) {
+      final trimmed = variant.trim();
+      if (trimmed.isNotEmpty) variants.add(trimmed);
+    }
+
     final original = title.trim();
-
-    // 1. Original title
-    variants.add(original);
-
-    // 2. Clean special characters
     final cleaned = original
-        .replaceAll(RegExp(r'[™®©]'), '')
-        .replaceAll(RegExp(r'\s+'), ' ')
+        .replaceAll(_trademarkPattern, '')
+        .replaceAll(whitespacePattern, ' ')
         .trim();
-    if (cleaned != original) variants.add(cleaned);
+    String withoutPunctuation(String text) => text
+        .replaceAll(RegExp(r'[^\p{L}\p{N}\s]', unicode: true), ' ')
+        .replaceAll(whitespacePattern, ' ');
 
-    // 3. Remove edition names
-    final editionPattern = RegExp(
-      r"\s*(GOTY|Game of the Year|Deluxe|Premium|Gold|Complete|Enhanced|Remastered?|Definitive|Ultimate|Special|Collectors?|Anniversary)\s*Edition\s*",
-      caseSensitive: false,
-    );
-    final noEdition = cleaned.replaceAll(editionPattern, '').trim();
-    if (noEdition.isNotEmpty && noEdition != cleaned) variants.add(noEdition);
-
-    // 4. Remove parenthetical content
-    final noParens = cleaned.replaceAll(RegExp(r'\s*\([^)]*\)\s*'), ' ').trim();
-    if (noParens.isNotEmpty &&
-        noParens != cleaned &&
-        !variants.contains(noParens)) {
-      variants.add(noParens);
+    add(original);
+    add(cleaned);
+    add(withoutPunctuation(cleaned));
+    // Without the edition, and without what separated it from the name.
+    final noEdition = cleaned
+        .replaceAll(editionSuffixPattern, '')
+        .replaceAll(_trailingSeparatorPattern, '');
+    add(noEdition);
+    add(withoutPunctuation(noEdition));
+    // Keys say "Expansion" where Steam often says "DLC"; the add-on's own
+    // name finds it either way.
+    final lowerNoEdition = noEdition.toLowerCase();
+    if (_looksLikeAddonTitle(lowerNoEdition)) {
+      add(
+        withoutPunctuation(lowerNoEdition.replaceAll(_addonWordPattern, ' ')),
+      );
     }
-
-    // 5. Base title before colon
-    if (original.contains(':')) {
-      final base = original.split(':').first.trim();
-      if (base.isNotEmpty &&
-          base.split(' ').length >= 2 &&
-          !variants.contains(base)) {
-        variants.add(base);
-      }
+    add(cleaned.replaceAll(parentheticalPattern, ' '));
+    // The base title before a separator, when it has at least two words.
+    for (final separator in const [' | ', ':', ' - ', ' – ', ' — ']) {
+      if (!noEdition.contains(separator)) continue;
+      final base = noEdition.split(separator).first.trim();
+      if (base.split(' ').length >= 2) add(base);
     }
-
-    // 6. Base title before dash
-    if (original.contains(' - ')) {
-      final base = original.split(' - ').first.trim();
-      if (base.isNotEmpty &&
-          base.split(' ').length >= 2 &&
-          !variants.contains(base)) {
-        variants.add(base);
-      }
-    }
-
-    return variants;
+    return variants.toList();
   }
 
   Future<List<Map<String, dynamic>>> _searchStoreApi(String term) async {
@@ -813,11 +772,10 @@ class SteamService {
         final items = data['items'] as List<dynamic>?;
         return items?.cast<Map<String, dynamic>>() ?? [];
       }
+    } on DioException {
+      rethrow;
     } catch (e) {
-      developer.log(
-        'Store API search failed for "$term": $e',
-        name: 'SteamService',
-      );
+      _log('Store API search failed for "$term": $e');
     }
     return [];
   }
@@ -833,151 +791,119 @@ class SteamService {
         return items.map((item) {
           final map = item as Map<String, dynamic>;
           // Normalize appid to id
-          if (map.containsKey('appid')) {
-            map['id'] = map['appid'];
-          }
+          if (map.containsKey('appid')) map['id'] = map['appid'];
           return map;
         }).toList();
       }
+    } on DioException {
+      rethrow;
     } catch (e) {
-      developer.log(
-        'Community API search failed for "$term": $e',
-        name: 'SteamService',
-      );
+      _log('Community API search failed for "$term": $e');
     }
     return [];
   }
 
   Map<String, dynamic>? _findBestMatch(
     String originalTitle,
-    List<Map<String, dynamic>> items, [
-    String? searchVariant,
-  ]) {
+    List<Map<String, dynamic>> items,
+  ) {
     if (items.isEmpty) return null;
 
     final searchTitle = originalTitle.toLowerCase().trim();
     final cleanSearch = cleanTitleForSearch(originalTitle).toLowerCase();
-    final variantLower = (searchVariant ?? originalTitle).toLowerCase().trim();
-
-    // 1. Exact match first (case-insensitive)
-    for (final item in items) {
-      final itemName = (item['name'] as String? ?? '').toLowerCase();
-      if (itemName == searchTitle) return item;
-    }
-
-    // 2. Exact match with cleaned title
-    for (final item in items) {
-      final itemName = item['name'] as String? ?? '';
-      final itemClean = _cleanTitleForSearch(itemName).toLowerCase();
-      if (itemClean == cleanSearch) return item;
-    }
-
-    // 3. If we used a search variant, check cleaned equality against that
-    if (searchVariant != null) {
-      for (final item in items) {
-        final itemClean = _cleanTitleForSearch(
-          item['name'] as String? ?? '',
-        ).toLowerCase();
-        if (itemClean == variantLower) return item;
+    final names = [for (final item in items) item['name'] as String? ?? ''];
+    final lower = [for (final name in names) name.toLowerCase()];
+    final cleaned = [
+      for (final name in names) cleanTitleForSearch(name).toLowerCase(),
+    ];
+    bool overlaps(String a, String b) => a.contains(b) || b.contains(a);
+    String withoutAddonWords(String clean) => clean
+        .replaceAll(_addonWordPattern, ' ')
+        .replaceAll(whitespacePattern, ' ')
+        .trim();
+    // An add-on search ("… Expansion") also matches Steam's other wording
+    // ("… DLC") before a base game whose name it merely contains.
+    final searchIsAddon = _looksLikeAddonTitle(searchTitle);
+    final addonSearch = searchIsAddon ? withoutAddonWords(cleanSearch) : '';
+    // A name containing the search is only accepted as an add-on (a
+    // soundtrack, DLC, pack) when the search names one too.
+    bool eligible(int i) => searchIsAddon || !_looksLikeAddonTitle(lower[i]);
+    // Exact, then exact once cleaned, then the same add-on in other words,
+    // then either containing the other (original, then cleaned) without
+    // being a different sequel.
+    final stages = <bool Function(int i)>[
+      (i) => lower[i] == searchTitle,
+      (i) => cleaned[i] == cleanSearch,
+      (i) =>
+          addonSearch.isNotEmpty &&
+          _looksLikeAddonTitle(lower[i]) &&
+          withoutAddonWords(cleaned[i]) == addonSearch,
+      (i) =>
+          eligible(i) &&
+          overlaps(lower[i], searchTitle) &&
+          !_isSequelMismatch(originalTitle, names[i]),
+      (i) =>
+          eligible(i) &&
+          overlaps(cleaned[i], cleanSearch) &&
+          !_isSequelMismatch(originalTitle, names[i]),
+    ];
+    for (final stage in stages) {
+      for (var i = 0; i < items.length; i++) {
+        if (stage(i)) return items[i];
       }
     }
 
-    // 4. Contains match (original in item OR item in original) - avoid sequels
-    for (final item in items) {
-      final itemName = item['name'] as String? ?? '';
-      final itemLower = itemName.toLowerCase();
-      if (itemLower.contains(searchTitle) || searchTitle.contains(itemLower)) {
-        if (!_isSequelMismatch(originalTitle, itemName)) return item;
-      }
-    }
-
-    // 5. Contains match with cleaned versions - avoid sequels
-    for (final item in items) {
-      final itemName = item['name'] as String? ?? '';
-      final itemClean = _cleanTitleForSearch(itemName).toLowerCase();
-      if (cleanSearch.contains(itemClean) || itemClean.contains(cleanSearch)) {
-        if (!_isSequelMismatch(originalTitle, itemName)) return item;
-      }
-    }
-
-    // 6. Second pass: allow contains matches even if it's less strict (but still reject clear sequel mismatches)
-    for (final item in items) {
-      final itemName = item['name'] as String? ?? '';
-      final itemLower = itemName.toLowerCase();
-      final itemClean = _cleanTitleForSearch(itemName).toLowerCase();
-      if ((itemLower.contains(searchTitle) ||
-          searchTitle.contains(itemLower) ||
-          itemClean.contains(cleanSearch) ||
-          cleanSearch.contains(itemClean))) {
-        if (!_isSequelMismatch(originalTitle, itemName)) return item;
-      }
-    }
-
-    // 7. Fallback: return first result ONLY if it's not a sequel mismatch AND has reasonable similarity
+    // Fallback: the first result, only when it is not a sequel mismatch and
+    // is reasonably similar.
     final firstItem = items[0];
-    final firstName = firstItem['name'] as String? ?? '';
+    final firstName = names.first;
     if (!_isSequelMismatch(originalTitle, firstName)) {
-      final firstClean = cleanTitleForSearch(firstName).toLowerCase();
-      final ratio = weightedSimilarity(cleanSearch, firstClean);
+      final ratio = weightedSimilarity(cleanSearch, cleaned.first);
       // If ratio is decent, accept it. We use a slightly stricter threshold now that
       // the token-weighted scorer gives more accurate results for numbered titles.
       if (ratio > 0.50) return firstItem;
 
-      developer.log(
+      _log(
         "Rejected fallback '$firstName' due to low similarity (${ratio.toStringAsFixed(2)}) with '$cleanSearch'",
-        name: 'SteamService',
       );
     }
 
     return null;
   }
 
-  String _cleanTitleForSearch(String title) {
-    // Delegate to shared helper to keep logic consistent and testable
-    return cleanTitleForSearch(title);
-  }
+  bool _hasSequelNumber(String titleLower) =>
+      _arabicSequelPattern.hasMatch(titleLower) ||
+      _romanSequelPattern.hasMatch(titleLower);
 
   bool _isSequelMismatch(String searchTitle, String resultName) {
-    final s = searchTitle.toLowerCase();
     // If search explicitly contains a number or roman numeral, don't treat as mismatch
-    if (RegExp(r'\s\d+([: -]|\b)').hasMatch(s) ||
-        RegExp(r'\s[ivxlcdm]+([: -]|\b)', caseSensitive: false).hasMatch(s)) {
-      return false;
-    }
-
-    final item = resultName.toLowerCase();
+    if (_hasSequelNumber(searchTitle.toLowerCase())) return false;
     // If result contains an Arabic number suffix (e.g., ' 2') or roman numerals, it's likely a sequel
-    if (RegExp(r'\s\d+([: -]|\b)').hasMatch(item) ||
-        RegExp(
-          r'\s[ivxlcdm]+([: -]|\b)',
-          caseSensitive: false,
-        ).hasMatch(item)) {
-      return true;
-    }
-    return false;
+    return _hasSequelNumber(resultName.toLowerCase());
   }
 
   Future<SteamSearchResult?> _fetchGameDetails(
     String appId,
     String? name, {
-    bool fetchTags = true,
-    bool fetchReviews = true,
+    required SteamSearchSource searchSource,
+    required List<SteamSearchSource> searchSourcesTried,
   }) async {
+    SteamSearchResult result;
     try {
       // Collect tags (SteamSpy first, then app details genres/categories)
-      final tags = <String>[];
-      final seen = <String>{};
+      // Insertion-ordered: SteamSpy tags by votes, then genres and
+      // categories, up to [_maxTags].
+      final tags = <String>{};
+      final dataSources = <SteamDataSource>[];
+      String? headerImage;
 
-      if (fetchTags) {
-        final steamspyTags = await _fetchSteamSpyTags(appId);
+      // One SteamSpy response serves both tags and the review fallback.
+      final spy = await _fetchSteamSpy(appId);
+      if (spy != null) {
+        final steamspyTags = _steamSpyTags(spy);
         if (steamspyTags.isNotEmpty) {
-          for (final t in steamspyTags) {
-            if (!seen.contains(t)) {
-              tags.add(t);
-              seen.add(t);
-              if (tags.length >= 30) break;
-            }
-          }
+          dataSources.add(SteamDataSource.steamSpy);
+          _addTags(tags, steamspyTags);
         }
       }
 
@@ -999,6 +925,8 @@ class SteamService {
 
         if (appData != null && appData['success'] == true) {
           final details = appData['data'] as Map<String, dynamic>;
+          dataSources.add(SteamDataSource.storeDetails);
+          headerImage = details['header_image'] as String?;
           gameName = details['name'] as String? ?? gameName;
           isDlc = (details['type'] == 'dlc');
           final developers = (details['developers'] as List<dynamic>?)
@@ -1009,179 +937,144 @@ class SteamService {
               ? developers.join(', ')
               : null;
 
-          reviewCount = (details['recommendations'] != null)
-              ? (details['recommendations']['total'] as int?)
-              : null;
-
-          if (fetchTags) {
-            // Add genres and categories as tags
-            final List<dynamic> genres =
-                details['genres'] as List<dynamic>? ?? [];
-            final List<dynamic> categories =
-                details['categories'] as List<dynamic>? ?? [];
-            for (final item in [...genres, ...categories]) {
-              final desc = item['description'] as String? ?? '';
-              final normalized = _normalizeTag(desc);
-              if (normalized != null && !seen.contains(normalized)) {
-                tags.add(normalized);
-                seen.add(normalized);
-                if (tags.length >= 30) break;
-              }
-            }
-          }
+          // Add genres and categories as tags
+          _addTags(
+            tags,
+            [
+              ...details['genres'] as List<dynamic>? ?? [],
+              ...details['categories'] as List<dynamic>? ?? [],
+            ].map(
+              (item) => _normalizeTag(item['description'] as String? ?? ''),
+            ),
+          );
         }
       }
 
-      if (fetchReviews) {
-        // Attempt to fetch review summary from the Steam "appreviews" endpoint
-        try {
-          final reviewsResp = await _getWithRetry(
-            SteamApi.appReviews(appId),
-            queryParameters: {
-              'json': '1',
-              'language': 'all',
-              'filter': 'all',
-              'num_per_page': '0',
-            },
-          );
+      // Attempt to fetch review summary from the Steam "appreviews" endpoint
+      try {
+        final reviewsResp = await _getWithRetry(
+          SteamApi.appReviews(appId),
+          queryParameters: {
+            'json': '1',
+            'language': 'all',
+            'filter': 'all',
+            'num_per_page': '0',
+          },
+        );
 
-          if (reviewsResp.statusCode == 200 && reviewsResp.data != null) {
-            final summary =
-                (reviewsResp.data as Map<String, dynamic>)['query_summary']
-                    as Map<String, dynamic>?;
-            if (summary != null) {
-              final totalPositive = (summary['total_positive'] as int?) ?? 0;
-              final totalNegative = (summary['total_negative'] as int?) ?? 0;
-              final total = totalPositive + totalNegative;
-              if (total > 0) {
-                reviewCount = total;
-                reviewScore = ((totalPositive / total) * 100).round();
-              }
+        if (reviewsResp.statusCode == 200 && reviewsResp.data != null) {
+          final summary =
+              (reviewsResp.data as Map<String, dynamic>)['query_summary']
+                  as Map<String, dynamic>?;
+          if (summary != null) {
+            final totalPositive = (summary['total_positive'] as int?) ?? 0;
+            final totalNegative = (summary['total_negative'] as int?) ?? 0;
+            final total = totalPositive + totalNegative;
+            if (total > 0) {
+              dataSources.add(SteamDataSource.reviews);
+              reviewCount = total;
+              reviewScore = ((totalPositive / total) * 100).round();
             }
           }
-        } catch (e) {
-          // Ignore review fetch errors - reviews are optional
         }
+      } catch (e) {
+        // Ignore review fetch errors - reviews are optional
+      }
+      // The store's summary can be unavailable (it may answer with a
+      // redirect instead of JSON); SteamSpy carries the same counts.
+      final spyReviews = spy == null ? null : _steamSpyReviews(spy);
+      if (reviewScore == null && spyReviews != null) {
+        dataSources.add(SteamDataSource.reviews);
+        reviewCount = spyReviews.count;
+        reviewScore = spyReviews.score;
       }
 
       // Return result even if tags are empty (image/review data are useful on their own)
-      final result = SteamSearchResult(
+      result = SteamSearchResult(
         appId: appId,
         name: gameName,
-        imageUrl: SteamApi.headerImage(appId),
-        tags: tags,
+        imageUrl: headerImage ?? SteamApi.headerImage(appId),
+        tags: tags.toList(),
         reviewScore: reviewScore,
         reviewCount: reviewCount,
         isDlc: isDlc,
         developer: developer,
+        searchSource: searchSource,
+        searchSourcesTried: searchSourcesTried,
+        dataSources: List.unmodifiable(dataSources),
       );
-      final key = _normalizeTitle(result.name);
-      await _cacheResultSafely(key, result);
-      return result;
     } catch (e) {
-      // Return basic result without details
-      developer.log(
-        'Failed to fetch details for AppID $appId: $e',
-        name: 'SteamService',
-      );
-      final result = SteamSearchResult(
+      // A basic result without details, which is not cached.
+      _log('Failed to fetch details for AppID $appId: $e');
+      return SteamSearchResult(
         appId: appId,
         name: name ?? 'Unknown',
         imageUrl: SteamApi.headerImage(appId),
+        searchSource: searchSource,
+        searchSourcesTried: searchSourcesTried,
       );
-      final key = _normalizeTitle(result.name);
-      await _cacheResultSafely(key, result);
-      return result;
+    }
+    await _cacheResultSafely(_normalizeCacheKey(result.name), result);
+    return result;
+  }
+
+  /// Most tags kept per game. SteamSpy gives at most 20 user tags and the
+  /// store adds a few genres and up to about 20 categories, so 50 keeps all
+  /// of them in practice while still bounding what is stored per game.
+  static const _maxTags = 50;
+
+  /// Adds [candidates] to [tags] until it holds [_maxTags].
+  static void _addTags(Set<String> tags, Iterable<String?> candidates) {
+    for (final tag in candidates) {
+      if (tags.length >= _maxTags) break;
+      if (tag != null) tags.add(tag);
     }
   }
 
-  Future<List<String>> _fetchSteamSpyTags(String appId) async {
+  Future<Map<String, dynamic>?> _fetchSteamSpy(String appId) async {
     try {
       final response = await _getWithRetry(
         SteamApi.steamSpy,
         queryParameters: {'request': 'appdetails', 'appid': appId},
       );
-
-      if (response.statusCode == 200 && response.data != null) {
-        final data = response.data as Map<String, dynamic>;
-        final tagEntries = _parseSteamSpyTags(data['tags']);
-
-        if (tagEntries.isNotEmpty) {
-          tagEntries.sort((a, b) => b.score.compareTo(a.score));
-
-          final tags = <String>[];
-          for (final entry in tagEntries) {
-            final normalized = _normalizeTag(entry.tag);
-            if (normalized != null && !tags.contains(normalized)) {
-              tags.add(normalized);
-              if (tags.length >= 30) break;
-            }
-          }
-          return tags;
-        }
+      final data = response.data;
+      if (response.statusCode == 200 && data is Map<String, dynamic>) {
+        return data;
       }
     } catch (e) {
-      developer.log(
-        'SteamSpy tags fetch failed for AppID $appId: $e',
-        name: 'SteamService',
-      );
+      _log('SteamSpy fetch failed for AppID $appId: $e');
     }
-    return [];
+    return null;
   }
 
-  List<({String tag, int score})> _parseSteamSpyTags(dynamic rawTags) {
-    final entries = <({String tag, int score})>[];
-
-    if (rawTags is Map) {
-      rawTags.forEach((key, value) {
-        final tag = key.toString().trim();
-        if (tag.isEmpty) return;
-        entries.add((tag: tag, score: _coerceTagScore(value)));
-      });
-      return entries;
-    }
-
-    if (rawTags is List) {
-      for (final item in rawTags) {
-        if (item is String) {
-          final tag = item.trim();
-          if (tag.isNotEmpty) {
-            entries.add((tag: tag, score: 0));
-          }
-          continue;
-        }
-
-        if (item is Map) {
-          final dynamic rawTag =
-              item['tag'] ?? item['name'] ?? item['label'] ?? item['id'];
-          final tag = rawTag?.toString().trim() ?? '';
-          if (tag.isEmpty) continue;
-          final score = _coerceTagScore(
-            item['score'] ?? item['votes'] ?? item['count'] ?? item['weight'],
-          );
-          entries.add((tag: tag, score: score));
-        }
-      }
-    }
-
-    return entries;
+  /// SteamSpy's user tags, the most voted first. They come as a map of
+  /// tag to votes, or an empty list when an app has none.
+  List<String> _steamSpyTags(Map<String, dynamic> data) {
+    final votes = data['tags'];
+    if (votes is! Map) return const [];
+    final ranked = votes.entries.toList()
+      ..sort((a, b) => _votes(b.value).compareTo(_votes(a.value)));
+    final tags = <String>{};
+    _addTags(tags, ranked.map((entry) => _normalizeTag(entry.key.toString())));
+    return tags.toList();
   }
 
-  int _coerceTagScore(dynamic value) {
-    if (value is int) return value;
-    if (value is num) return value.toInt();
-    return int.tryParse(value?.toString() ?? '') ?? 0;
+  ({int score, int count})? _steamSpyReviews(Map<String, dynamic> data) {
+    final positive = (data['positive'] as num?)?.toInt() ?? 0;
+    final negative = (data['negative'] as num?)?.toInt() ?? 0;
+    final total = positive + negative;
+    if (total <= 0) return null;
+    return (score: (positive / total * 100).round(), count: total);
   }
 
-  /// Clear the in-memory cache
-  void clearCache() {
-    _cache.clear();
-  }
+  static int _votes(Object? value) =>
+      value is num ? value.toInt() : int.tryParse('$value') ?? 0;
 }
 
 /// Provider for SteamService
 final steamServiceProvider = Provider<SteamService>((ref) {
   final service = SteamService();
+  ref.onDispose(service.dispose);
   // Initialize asynchronously
   service.init();
   return service;

@@ -5,631 +5,918 @@ library;
 
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 
-import 'package:drift/drift.dart' show InsertMode, Value;
+import 'package:drift/drift.dart' show Value;
 import 'package:flutter/foundation.dart';
-import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as p;
 
-import '../../providers/app_providers.dart';
 import '../database/database.dart';
 import '../models/device_sync_models.dart';
+import 'cover_images.dart';
 import 'sync_entry_fingerprint.dart';
+import 'sync_frames.dart';
 import 'steam_service.dart';
 
-class SyncPayloadCodec {
-  SyncPayloadCodec({required this.ref});
+class SyncPayloadCodec({
+  required final AppDatabase? Function() getDatabase,
+  final Future<Map<String, dynamic>> Function() exportSteamCache =
+      exportSteamCacheSnapshotForSync,
 
-  final Ref ref;
-
+  /// Folder holding the cover images. Defaults to the `images` folder beside
+  /// the default database.
+  final Future<Directory> Function()? imagesRoot,
+}) {
   static final RegExp _windowsPathPattern = RegExp(r'^[a-zA-Z]:[\\/]');
 
-  // -------------------------------------------------------------------------
-  // Build
-  // -------------------------------------------------------------------------
+  /// Digest state is shared by every codec bound to the same open database,
+  /// so the background poll, manual syncs and incoming transfers reuse one
+  /// computation instead of each rehashing the library.
+  static final Expando<_DigestState> _digestStates = Expando();
 
+  /// Below this many changed records hashing stays on the calling isolate;
+  /// spawning a worker would cost more than it saves.
+  static const int _isolateHashThreshold = 256;
+
+  /// Hashes only journalled changes after the initial snapshot. Health checks
+  /// reuse the completed digest while the database revision is unchanged.
+  Future<String> getDatasetDigest() async {
+    final db = getDatabase();
+    if (db == null) return '';
+    return _getDatasetDigest(db);
+  }
+
+  /// Record hashes folded into [count] buckets that peers compare to find
+  /// the few records that differ, instead of exchanging every record's hash.
+  /// Also returns the revision the hashes describe: records changed after it
+  /// must be sent whatever their bucket.
+  Future<({List<String> digests, int revision})> getBucketDigests(
+    int count,
+  ) async {
+    final db = getDatabase();
+    if (db == null) return (digests: List.filled(count, ''), revision: 0);
+    await _getDatasetDigest(db);
+    final state = _digestStates[db]!;
+    return (
+      digests: bucketDigests(state.hashes, count),
+      revision: state.revision ?? 0,
+    );
+  }
+
+  /// Number of live and deleted records the digests currently cover.
+  int get hashedRecordCount {
+    final db = getDatabase();
+    return db == null ? 0 : _digestStates[db]?.hashes.length ?? 0;
+  }
+
+  /// About 32 records per bucket keeps both the digests and the records sent
+  /// around one edit small.
+  static int bucketCountFor(int records) {
+    var count = 16;
+    while (count < 2048 && count * 32 < records) {
+      count *= 2;
+    }
+    return count;
+  }
+
+  /// Stable across devices and platforms: FNV-1a of the sync ID.
+  static int bucketOf(String syncId, int count) {
+    var hash = 0x811c9dc5;
+    for (final unit in syncId.codeUnits) {
+      hash = ((hash ^ unit) * 0x01000193) & 0xffffffff;
+    }
+    return hash % count;
+  }
+
+  /// XOR of each bucket's 60-bit record-hash prefixes: order-independent,
+  /// and record hashes include the sync ID, so duplicates cannot cancel out.
+  static List<String> bucketDigests(Map<String, String> hashes, int count) {
+    final buckets = List<int?>.filled(count, null);
+    hashes.forEach((syncId, hash) {
+      final bucket = bucketOf(syncId, count);
+      final value = int.parse(hash.substring(0, 15), radix: 16);
+      buckets[bucket] = (buckets[bucket] ?? 0) ^ value;
+    });
+    return [for (final value in buckets) value?.toRadixString(16) ?? ''];
+  }
+
+  /// Buckets whose digests differ; a missing remote digest always differs.
+  static Set<int> differingBuckets(List<Object?> local, List<Object?> remote) =>
+      {
+        for (var i = 0; i < local.length; i++)
+          if (i >= remote.length || local[i] != remote[i]) i,
+      };
+
+  /// `sha256:<hex>` digests of the covers stored in the images folder, so a
+  /// peer can skip sending any cover listed here.
+  Future<List<String>> getLocalCoverDigests() async =>
+      (await _localCoverFiles()).keys.toList();
+
+  /// Digests are cached per file size and modification time, so only new or
+  /// changed covers are read.
+  Future<Map<String, String>> _localCoverFiles() async {
+    final dir = await _imagesDirectory();
+    final files = <String, String>{};
+    await for (final entity in dir.list(followLinks: false)) {
+      if (entity is! File) continue;
+      final digest = SyncEntryFingerprint.coverIdentity(entity.path);
+      if (digest.isNotEmpty) files[digest] = entity.path;
+    }
+    return files;
+  }
+
+  /// Long record loops pause this often so the UI can draw frames; awaiting
+  /// only completed futures never returns control to the event loop.
+  static const int _yieldEvery = 250;
+
+  static Future<void> _yieldToUi() => Future<void>.delayed(Duration.zero);
+
+  /// Must not be awaited from inside a database transaction: the refresh reads
+  /// in its own transaction and would wait on the caller's forever.
+  Future<String> _getDatasetDigest(AppDatabase db) {
+    final state = _digestStates[db] ??= _DigestState();
+    return state.inFlight ??= _refreshDigest(
+      db,
+      state,
+    ).whenComplete(() => state.inFlight = null);
+  }
+
+  Future<String> _refreshDigest(AppDatabase db, _DigestState state) async {
+    final snapshot = await db.transaction(() async {
+      final revision = await db.getLocalSyncRevision();
+      final origin = await db.getSyncDatabaseOrigin();
+      if (state.origin == origin &&
+          state.revision == revision &&
+          state.digest != null) {
+        return null;
+      }
+      final reset =
+          state.origin != origin ||
+          state.revision == null ||
+          revision < state.revision!;
+      final records = await db.getSyncRecords(
+        sinceRevision: reset ? 0 : state.revision!,
+      );
+      final games = await db.getGamesByIds([
+        for (final record in records)
+          if (record['deletedAt'] == 0 && record['id'] is int)
+            record['id'] as int,
+      ]);
+      return (
+        revision: revision,
+        origin: origin,
+        reset: reset,
+        records: records,
+        games: games,
+        tags: await db.getTagsForGames(games.map((game) => game.id).toList()),
+        tagVersions: await db.getSyncTagVersions(),
+        // Identity adoption can remove the prior sync record without changing
+        // any game fields. Prune metadata-only removals without rehashing the
+        // unchanged rows in the library.
+        currentIds: reset ? null : await db.getSyncRecordIds(),
+      );
+    });
+    if (snapshot == null) return state.digest!;
+
+    final records = snapshot.records;
+    final games = snapshot.games;
+    final tags = snapshot.tags;
+    final tagVersions = snapshot.tagVersions;
+    final ({Map<String, String?> hashes, Map<String, CoverStamp> covers})
+    hashed;
+    if (records.length < _isolateHashThreshold) {
+      hashed = _hashRecords(records, games, tags, tagVersions, null);
+    } else {
+      hashed = await _hashRecordsInBackground(
+        records,
+        games,
+        tags,
+        tagVersions,
+        Map.of(SyncEntryFingerprint.coverCache),
+      );
+      SyncEntryFingerprint.coverCache.addAll(hashed.covers);
+    }
+
+    if (snapshot.reset) state.hashes.clear();
+    hashed.hashes.forEach((syncId, hash) {
+      if (hash == null) {
+        state.hashes.remove(syncId);
+      } else {
+        state.hashes[syncId] = hash;
+      }
+    });
+    final currentIds = snapshot.currentIds;
+    if (currentIds != null) {
+      state.hashes.removeWhere((id, _) => !currentIds.contains(id));
+    }
+    final entries = [
+      for (final entry in state.hashes.entries) '${entry.key}:${entry.value}',
+    ]..sort();
+    state
+      ..revision = snapshot.revision
+      ..origin = snapshot.origin
+      ..digest = SyncEntryFingerprint.hashBytes(
+        utf8.encode(entries.join('\n')),
+      );
+    return state.digest!;
+  }
+
+  /// Kept static so the worker closure captures only these arguments.
+  static Future<({Map<String, String?> hashes, Map<String, CoverStamp> covers})>
+  _hashRecordsInBackground(
+    List<Map<String, dynamic>> records,
+    List<GameEntry> games,
+    Map<int, List<TagEntry>> tags,
+    Map<int, Map<String, dynamic>> tagVersions,
+    Map<String, CoverStamp> coverCache,
+  ) => Isolate.run(
+    () => _hashRecords(records, games, tags, tagVersions, coverCache),
+  );
+
+  /// Pure function so it can run on a worker isolate. A `null` hash marks a
+  /// record whose game row disappeared without a tombstone.
+  static ({Map<String, String?> hashes, Map<String, CoverStamp> covers})
+  _hashRecords(
+    List<Map<String, dynamic>> records,
+    List<GameEntry> games,
+    Map<int, List<TagEntry>> tags,
+    Map<int, Map<String, dynamic>> tagVersions,
+    Map<String, CoverStamp>? coverCache,
+  ) {
+    if (coverCache != null) SyncEntryFingerprint.coverCache.addAll(coverCache);
+    final byId = {for (final game in games) game.id: game};
+    final hashes = <String, String?>{};
+    for (final record in records) {
+      final syncId = record['syncId'] as String;
+      final game = byId[record['id']];
+      final deleted = (record['deletedAt'] as int) > 0;
+      if (!deleted && game == null) {
+        hashes[syncId] = null;
+        continue;
+      }
+      final gameTags = deleted
+          ? const <TagEntry>[]
+          : tags[game!.id] ?? const <TagEntry>[];
+      final tagSignatures =
+          gameTags
+              .map(
+                (tag) => jsonEncode([
+                  tag.name,
+                  tagVersions[tag.id]?['changeClock'],
+                  tagVersions[tag.id]?['changeOrigin'],
+                ]),
+              )
+              .toList()
+            ..sort();
+      final content = deleted
+          ? 'deleted'
+          : SyncEntryFingerprint.fromGameEntry(game!, gameTags);
+      final signature = jsonEncode([
+        syncId,
+        record['changeClock'],
+        record['changeOrigin'],
+        content,
+        tagSignatures,
+      ]);
+      // 128 bits is ample to detect a changed record; the full digest below
+      // still covers the whole manifest.
+      hashes[syncId] = SyncEntryFingerprint.hashBytes(utf8.encode(signature))
+          .substring(0, 32);
+    }
+    return (hashes: hashes, covers: SyncEntryFingerprint.coverCache);
+  }
+
+  /// Builds the records to send to a peer: everything changed after
+  /// [sinceRevision], or with [onlyBuckets] just the records in buckets whose
+  /// digests differ from the peer's (plus any changed after those digests
+  /// were taken). Covers the peer lists in [peerCovers] are not sent again.
   Future<Map<String, dynamic>> buildDeltaPayload({
     required String syncRevisionId,
-    required int baseRevision,
-    required int baseSyncAtMillis,
-    required int localRevision,
     String? deviceName,
-    bool includeAllGames = false,
+    bool includeSteamCache = true,
+    int sinceRevision = 0,
+    ({int count, Set<int> buckets, int hashedRevision})? onlyBuckets,
+    Set<String> peerCovers = const {},
   }) async {
-    final isFullDataset = includeAllGames || baseSyncAtMillis <= 0;
-    final db = ref.read(databaseProvider);
+    final db = getDatabase();
     if (db == null) {
       return {
-        'mode': 'delta',
-        'fullDataset': isFullDataset,
+        'syncProtocol': supportedDeviceSyncProtocol,
         'syncRevisionId': syncRevisionId,
-        'localRevision': localRevision,
+        'localRevision': 0,
         'dbTimestampMillis': 0,
-        'baseRevision': baseRevision,
-        'baseSyncAt': baseSyncAtMillis,
         'games': const <Map<String, dynamic>>[],
         'tombstones': const <Map<String, dynamic>>[],
       };
     }
-
-    final allGames = await db.getAllGames();
-    final since = DateTime.fromMillisecondsSinceEpoch(baseSyncAtMillis);
-    final changedGames = isFullDataset
-        ? allGames
-        : allGames.where((g) => g.updatedAt.isAfter(since)).toList(growable: false);
-    final gameIds = changedGames.map((g) => g.id).toList(growable: false);
-    final tagsMap = gameIds.isEmpty
-        ? <int, List<TagEntry>>{}
-        : await db.getTagsForGames(gameIds);
-    final tombstones = await db.getGameTombstonesSinceRevision(
-      isFullDataset ? 0 : baseRevision,
-    );
-
-    final gamesJson = <Map<String, dynamic>>[];
-    for (final game in changedGames) {
-      final gameTags = tagsMap[game.id] ?? const <TagEntry>[];
-      final coverPayload = await _serializeCoverImageForTransfer(
-        rawCoverImagePath: game.coverImage,
-        gameKey: game.gameKey,
+    // Hash outside the transaction below (see [_getDatasetDigest]).
+    final contentDigest = await _getDatasetDigest(db);
+    // The cursor and records describe the same snapshot. A later edit must
+    // never fall behind a checkpoint for an earlier payload.
+    final snapshot = await db.transaction(() async {
+      final snapshotRevision = await db.getLocalSyncRevision();
+      var records = await db.getSyncRecords(
+        sinceRevision: onlyBuckets == null ? sinceRevision : 0,
       );
-      final entrySyncId = await SyncEntryFingerprint.fromGameEntry(game, gameTags);
+      if (onlyBuckets case (
+        :final count,
+        :final buckets,
+        :final hashedRevision,
+      )) {
+        records = records
+            .where(
+              (record) =>
+                  (record['localRevision'] as int) > hashedRevision ||
+                  buckets.contains(bucketOf(record['syncId'] as String, count)),
+            )
+            .toList(growable: false);
+      }
+      final liveById = <int, Map<String, dynamic>>{
+        for (final record in records)
+          if (record['deletedAt'] == 0 && record['id'] is int)
+            record['id'] as int: record,
+      };
+      final changed = await db.getGamesByIds(liveById.keys);
+      return (
+        revision: snapshotRevision,
+        records: records,
+        liveById: liveById,
+        changed: changed,
+        tags: await db.getTagsForGames(changed.map((g) => g.id).toList()),
+        tagVersions: await db.getSyncTagVersions(),
+        dbTimestampMillis: await db.getSyncDbTimestampMillis(),
+      );
+    });
 
-      gamesJson.add({
+    final serialized = <Map<String, dynamic>>[];
+    final coverFiles = <String, String>{};
+    var processed = 0;
+    for (final game in snapshot.changed) {
+      if (++processed % _yieldEvery == 0) await _yieldToUi();
+      final record = snapshot.liveById[game.id]!;
+      final gameTags = snapshot.tags[game.id] ?? const <TagEntry>[];
+      final coverDigest = SyncEntryFingerprint.coverIdentity(game.coverImage);
+      if (coverDigest.startsWith('sha256:') &&
+          !peerCovers.contains(coverDigest)) {
+        coverFiles.putIfAbsent(coverDigest, game.coverImage.trim);
+      }
+      serialized.add({
         'id': game.id,
+        'syncId': record['syncId'],
+        'changeClock': record['changeClock'],
+        'changeOrigin': record['changeOrigin'],
         'title': game.title,
         'gameKey': game.gameKey,
         'platform': game.platform,
-        'dateAdded': game.dateAdded.toIso8601String(),
-        'updatedAt': game.updatedAt.toIso8601String(),
+        'dateAdded': game.dateAdded.toUtc().toIso8601String(),
+        'updatedAt': game.updatedAt.toUtc().toIso8601String(),
         'notes': game.notes,
         'isUsed': game.isUsed,
         'coverImage': game.coverImage,
         'hasCoverImage': game.coverImage.trim().isNotEmpty,
-        'coverImageFile': coverPayload,
+        'coverDigest': coverDigest,
         'hasDeadline': game.hasDeadline,
-        'deadlineDate': game.deadlineDate?.toIso8601String(),
+        'deadlineDate': game.deadlineDate?.toUtc().toIso8601String(),
         'isDlc': game.isDlc,
         'steamAppId': game.steamAppId,
         'developer': game.developer,
         'reviewScore': game.reviewScore,
         'reviewCount': game.reviewCount,
-        'entrySyncId': entrySyncId,
         'tags': gameTags
             .map(
-              (t) => {
-                'name': t.name,
-                'colorHex': t.color,
-                'isSteamTag': t.isSteamTag,
+              (tag) => {
+                'name': tag.name,
+                'colorHex': tag.color,
+                'isSteamTag': tag.isSteamTag,
+                ...?snapshot.tagVersions[tag.id],
               },
             )
             .toList(growable: false),
       });
     }
-
-    final steamCache = await exportSteamCacheSnapshotForSync();
     return {
-      'mode': 'delta',
-      'fullDataset': isFullDataset,
+      'syncProtocol': supportedDeviceSyncProtocol,
       'syncRevisionId': syncRevisionId,
-      'localRevision': localRevision,
-      'dbTimestampMillis': await db.getSyncDbTimestampMillis(),
-      'baseRevision': baseRevision,
-      'baseSyncAt': baseSyncAtMillis,
+      'localRevision': snapshot.revision,
+      'dbTimestampMillis': snapshot.dbTimestampMillis,
+      'contentDigest': contentDigest,
       if (deviceName != null && deviceName.isNotEmpty) 'deviceName': deviceName,
-      'steamCache': steamCache,
-      'games': gamesJson,
-      'tombstones': tombstones,
+      if (includeSteamCache) 'steamCache': await exportSteamCache(),
+      'games': serialized,
+      'covers': await _readCoversForTransfer(coverFiles),
+      'tombstones': snapshot.records
+          .where((record) => (record['deletedAt'] as int) > 0)
+          .toList(growable: false),
     };
   }
 
-  // -------------------------------------------------------------------------
-  // Apply
-  // -------------------------------------------------------------------------
-
-  /// Apply an incoming list of game records to the local database using a
-  /// last-write-wins strategy with conflict detection.
-  ///
-  /// A *conflict* occurs when both sides modified the same game after
-  /// [lastSyncAt].  Conflicting games are kept as-is locally rather than being
-  /// silently overwritten.
-  ///
-  /// Uses a two-pass batch approach:
-  /// 1. Classify — parse all incoming games and compare against local state.
-  /// 2. Execute — batch-insert, batch-update, and batch-set tags in bulk.
-  Future<SyncImportResult> applyPayload(
-    List<Map<String, dynamic>> gamesJson, {
-    DateTime? lastSyncAt,
-  }) async {
-    final db = ref.read(databaseProvider);
-    if (db == null) {
-      return const SyncImportResult(inserted: 0, updated: 0, conflicts: 0);
-    }
-
-    // ── Phase 1: Pre-cache existing state (3 queries total) ──────────────
-    final allExisting = await db.getAllGames();
-    final existingById = <int, GameEntry>{
-      for (final g in allExisting) g.id: g,
-    };
-    final existingTagsMap = allExisting.isEmpty
-        ? <int, List<TagEntry>>{}
-        : await db.getTagsForGames(
-            allExisting.map((g) => g.id).toList(growable: false),
+  /// Reads covers on a worker isolate. A cover whose bytes no longer match
+  /// its cached digest is dropped; the receiver keeps its own copy.
+  static Future<List<SyncCover>> _readCoversForTransfer(
+    Map<String, String> pathsByDigest,
+  ) async {
+    if (pathsByDigest.isEmpty) return const [];
+    return Isolate.run(() {
+      final covers = <SyncCover>[];
+      pathsByDigest.forEach((digest, raw) {
+        try {
+          final file = SyncEntryFingerprint.coverFile(raw);
+          final bytes = file.readAsBytesSync();
+          if (bytes.isEmpty ||
+              SyncEntryFingerprint.coverDigest(bytes) != digest) {
+            return;
+          }
+          covers.add(
+            SyncCover(
+              digest: digest,
+              fileName: p.basename(file.path),
+              bytes: bytes,
+            ),
           );
-
-    // ── Phase 2: Parse & classify every incoming game ────────────────────
-    // Intermediate structs for the classify pass (no DB I/O).
-    final inserts = <_IncomingGame>[];
-    final updates = <_IncomingGame>[];
-    var conflicts = 0;
-
-    // Collect all unique tag specs from ALL games first, so we can
-    // resolve them in a single batch later.
-    final allTagSpecs = <({String name, String color, bool isSteamTag})>[];
-
-    for (final data in gamesJson) {
-      final incomingId = (data['id'] as num?)?.toInt();
-      final gameKey = (data['gameKey'] as String?)?.trim() ?? '';
-      if (incomingId == null && gameKey.isEmpty) continue;
-
-      final title = (data['title'] as String?) ?? '';
-      final platform = (data['platform'] as String?) ?? 'Steam';
-      final dateAdded = DateTime.tryParse(data['dateAdded'] as String? ?? '') ??
-          DateTime.now();
-      final updatedAt = DateTime.tryParse(data['updatedAt'] as String? ?? '') ??
-          dateAdded;
-      final notes = (data['notes'] as String?) ?? '';
-      final isUsed = (data['isUsed'] as bool?) ?? false;
-      final hasCoverImage = (data['hasCoverImage'] as bool?) ?? false;
-      final hasDeadline = (data['hasDeadline'] as bool?) ?? false;
-      final deadlineDate =
-          DateTime.tryParse(data['deadlineDate'] as String? ?? '');
-      final isDlc = (data['isDlc'] as bool?) ?? false;
-      final steamAppId = (data['steamAppId'] as String?) ?? '';
-      final developer = (data['developer'] as String?) ?? '';
-      final reviewScore = (data['reviewScore'] as int?) ?? 0;
-      final reviewCount = (data['reviewCount'] as int?) ?? 0;
-      final tagsRaw = (data['tags'] as List<dynamic>?) ?? const [];
-
-      // Collect tag specs for batch resolution.
-      for (final tagRaw in tagsRaw) {
-        if (tagRaw is! Map) continue;
-        final tagMap = Map<String, dynamic>.from(tagRaw);
-        final tagName = (tagMap['name'] as String?)?.trim() ?? '';
-        if (tagName.isEmpty) continue;
-        allTagSpecs.add((
-          name: tagName,
-          color: (tagMap['colorHex'] as String?) ?? '#0078d4',
-          isSteamTag: (tagMap['isSteamTag'] as bool?) ?? false,
-        ));
-      }
-
-      // Resolve cover image (file I/O — must stay per-entry).
-      String? syncedCoverImagePath;
-      final coverImageFile = data['coverImageFile'];
-      if (coverImageFile is Map) {
-        syncedCoverImagePath = await _persistIncomingCoverImage(
-          gameKey: gameKey,
-          payload: Map<String, dynamic>.from(coverImageFile),
-        );
-      }
-      final incomingLegacyCoverPath = (data['coverImage'] as String?) ?? '';
-
-      final resolvedCoverImage = await _resolveTranslatedCoverImagePath(
-        gameKey: gameKey,
-        hasCoverImage: hasCoverImage,
-        syncedCoverImagePath: syncedCoverImagePath,
-        incomingLegacyCoverPath: incomingLegacyCoverPath,
-        existingCoverImagePath:
-            incomingId != null ? existingById[incomingId]?.coverImage ?? '' : '',
-      );
-
-      final game = _IncomingGame(
-        incomingId: incomingId,
-        gameKey: gameKey,
-        title: title,
-        platform: platform,
-        dateAdded: dateAdded,
-        updatedAt: updatedAt,
-        notes: notes,
-        isUsed: isUsed,
-        resolvedCoverImage: resolvedCoverImage,
-        hasDeadline: hasDeadline,
-        deadlineDate: deadlineDate,
-        isDlc: isDlc,
-        steamAppId: steamAppId,
-        developer: developer,
-        reviewScore: reviewScore,
-        reviewCount: reviewCount,
-        tagsRaw: tagsRaw,
-      );
-
-      final existing =
-          incomingId != null ? existingById[incomingId] : null;
-
-      if (existing == null) {
-        inserts.add(game);
-      } else if (_isIdentical(game, existing, existingTagsMap)) {
-        // Identical content — skip DB writes.
-      } else if (updatedAt.isAfter(existing.updatedAt)) {
-        final localEditedSinceLastSync =
-            lastSyncAt != null && existing.updatedAt.isAfter(lastSyncAt);
-        if (localEditedSinceLastSync) {
-          conflicts++;
-        } else {
-          updates.add(game);
+        } on FileSystemException {
+          // Missing covers are simply not sent.
         }
-      } else {
-        // Local is equal or newer — keep it.
-      }
-    }
-
-    // ── Phase 3: Batch-resolve all tags (2 queries total) ────────────────
-    final uniqueTagSpecs = allTagSpecs
-        .fold<Map<String, ({String name, String color, bool isSteamTag})>>(
-          {},
-          (map, spec) => map..putIfAbsent(spec.name.toLowerCase(), () => spec),
-        )
-        .values
-        .toList(growable: false);
-    final tagEntries = await db.batchGetOrCreateTags(uniqueTagSpecs);
-
-    // ── Phase 4: Batch-insert new games ──────────────────────────────────
-    int inserted = 0;
-    final insertGameTagMap = <int, List<int>>{};
-    final insertsWithId = <GamesCompanion>[];
-    final insertsWithoutId = <GamesCompanion>[];
-
-    for (final game in inserts) {
-      final tagIds = _resolveTagIds(game.tagsRaw, tagEntries);
-      final companion = GamesCompanion(
-        id: game.incomingId != null ? Value(game.incomingId!) : const Value.absent(),
-        title: Value(game.title),
-        gameKey: Value(game.gameKey),
-        platform: Value(game.platform),
-        dateAdded: Value(game.dateAdded),
-        updatedAt: Value(game.updatedAt),
-        notes: Value(game.notes),
-        isUsed: Value(game.isUsed),
-        coverImage: Value(game.resolvedCoverImage),
-        hasDeadline: Value(game.hasDeadline),
-        deadlineDate: Value(game.deadlineDate),
-        isDlc: Value(game.isDlc),
-        steamAppId: Value(game.steamAppId),
-        developer: Value(game.developer),
-        reviewScore: Value(game.reviewScore),
-        reviewCount: Value(game.reviewCount),
-      );
-
-      if (game.incomingId != null) {
-        insertsWithId.add(companion);
-      } else {
-        insertsWithoutId.add(companion);
-      }
-
-      // Tag IDs will be set after we know the generated IDs.
-      // For ID-bearing inserts we know the ID already.
-      if (game.incomingId != null) {
-        insertGameTagMap[game.incomingId!] = tagIds;
-        inserted++;
-      }
-    }
-
-    // Batch insert games with known IDs (insertOrReplace).
-    if (insertsWithId.isNotEmpty) {
-      await db.batch((b) {
-        b.insertAll(db.games, insertsWithId, mode: InsertMode.insertOrReplace);
       });
-    }
+      return covers;
+    });
+  }
 
-    // Insert games without IDs one-by-one (need generated ID for tag map).
-    for (var i = 0; i < insertsWithoutId.length; i++) {
-      final gameId = await db.insertGame(insertsWithoutId[i]);
-      final tagIds = _resolveTagIds(inserts[insertsWithId.length + i].tagsRaw, tagEntries);
-      insertGameTagMap[gameId] = tagIds;
-      inserted++;
-    }
+  static bool _modern(Map<String, dynamic> data) =>
+      (data['syncId'] as String? ?? '').isNotEmpty &&
+      (data['changeClock'] as num? ?? 0) > 0 &&
+      (data['changeOrigin'] as String? ?? '').isNotEmpty;
 
-    // Batch set tags for all inserts.
-    if (insertGameTagMap.isNotEmpty) {
-      await db.batchSetTagsForGames(insertGameTagMap);
-    }
-
-    // ── Phase 5: Batch-update existing games ─────────────────────────────
-    int updated = 0;
-    final updateEntries = <GameEntry>[];
-    final updateGameTagMap = <int, List<int>>{};
-
-    for (final game in updates) {
-      final existing = existingById[game.incomingId!]!;
-      updateEntries.add(GameEntry(
-        id: existing.id,
-        title: game.title,
-        gameKey: game.gameKey,
-        platform: game.platform,
-        dateAdded: game.dateAdded,
-        updatedAt: game.updatedAt,
-        notes: game.notes,
-        isUsed: game.isUsed,
-        coverImage: game.resolvedCoverImage,
-        hasDeadline: game.hasDeadline,
-        deadlineDate: game.deadlineDate,
-        isDlc: game.isDlc,
-        steamAppId: game.steamAppId,
-        developer: game.developer,
-        reviewScore: game.reviewScore,
-        reviewCount: game.reviewCount,
-      ));
-      updateGameTagMap[existing.id] = _resolveTagIds(game.tagsRaw, tagEntries);
-      updated++;
-    }
-
-    // Batch update games.
-    if (updateEntries.isNotEmpty) {
-      await db.batchUpdateGames(updateEntries);
-    }
-
-    // Batch set tags for all updates.
-    if (updateGameTagMap.isNotEmpty) {
-      await db.batchSetTagsForGames(updateGameTagMap);
-    }
-
-    // ── Phase 6: Trigger provider refresh and return ─────────────────────
-    final currentDb = ref.read(databaseProvider);
-    if (currentDb != null) {
-      ref.read(databaseNotifierProvider.notifier).setDatabase(currentDb);
-    }
-
-    return SyncImportResult(
-      inserted: inserted,
-      updated: updated,
-      conflicts: conflicts,
+  static int _compareVersions(Map<String, dynamic> a, Map<String, dynamic> b) {
+    final clock = (a['changeClock'] as num).toInt().compareTo(
+      (b['changeClock'] as num).toInt(),
     );
+    return clock != 0
+        ? clock
+        : (a['changeOrigin'] as String).compareTo(b['changeOrigin'] as String);
   }
 
-  /// Check if an incoming game is identical to an existing local game,
-  /// avoiding expensive SHA-256 fingerprinting when possible.
-  static bool _isIdentical(
-    _IncomingGame incoming,
-    GameEntry existing,
-    Map<int, List<TagEntry>> existingTagsMap,
-  ) {
-    if (incoming.title != existing.title) return false;
-    if (incoming.gameKey != existing.gameKey) return false;
-    if (incoming.platform != existing.platform) return false;
-    if (incoming.notes != existing.notes) return false;
-    if (incoming.isUsed != existing.isUsed) return false;
-    if (incoming.resolvedCoverImage != existing.coverImage) return false;
-    if (incoming.hasDeadline != existing.hasDeadline) return false;
-    if (incoming.isDlc != existing.isDlc) return false;
-    if (incoming.steamAppId != existing.steamAppId) return false;
-    if (incoming.developer != existing.developer) return false;
-    if (incoming.reviewScore != existing.reviewScore) return false;
-    if (incoming.reviewCount != existing.reviewCount) return false;
+  /// Breaks version ties between tag specs deterministically.
+  static String _tagSignature(Map<String, dynamic> spec) =>
+      jsonEncode([spec['name'], spec['colorHex'], spec['isSteamTag']]);
 
-    // Compare deadlines.
-    if (incoming.deadlineDate != existing.deadlineDate) return false;
-
-    // Compare tags as sorted name lists.
-    final incomingTagNames = incoming.tagsRaw
-        .whereType<Map>()
-        .map((t) => (t['name'] as String?)?.trim() ?? '')
-        .where((n) => n.isNotEmpty)
-        .toList()
-      ..sort();
-    final localTags = existingTagsMap[existing.id] ?? const <TagEntry>[];
-    final localTagNames = localTags.map((t) => t.name).toList()..sort();
-    if (incomingTagNames.length != localTagNames.length) return false;
-    for (var i = 0; i < incomingTagNames.length; i++) {
-      if (incomingTagNames[i] != localTagNames[i]) return false;
+  Future<Map<String, TagEntry>> _mergeIncomingTags(
+    AppDatabase db,
+    List<Map<String, dynamic>> games,
+  ) async {
+    final candidates = <String, Map<String, dynamic>>{};
+    for (final game in games) {
+      for (final raw
+          in (game['tags'] as List<dynamic>? ?? []).whereType<Map>()) {
+        final name = (raw['name'] as String? ?? '').trim();
+        if (name.isEmpty) continue;
+        final spec = <String, dynamic>{
+          'name': name,
+          'colorHex': raw['colorHex'] as String? ?? '#0078d4',
+          'isSteamTag': raw['isSteamTag'] as bool? ?? false,
+          'changeClock': raw['changeClock'] ?? game['changeClock'] ?? 1,
+          'changeOrigin':
+              raw['changeOrigin'] ?? game['changeOrigin'] ?? 'legacy',
+        };
+        final previous = candidates[name.toLowerCase()];
+        final compared = previous == null
+            ? 1
+            : _compareVersions(spec, previous);
+        if (compared > 0 ||
+            compared == 0 &&
+                _tagSignature(spec).compareTo(_tagSignature(previous!)) > 0) {
+          candidates[name.toLowerCase()] = spec;
+        }
+      }
     }
-
-    return true;
-  }
-
-  /// Resolve tag names from raw JSON to tag IDs using pre-resolved map.
-  static List<int> _resolveTagIds(
-    List<dynamic> tagsRaw,
-    Map<String, TagEntry> tagEntries,
-  ) {
-    final ids = <int>[];
-    for (final tagRaw in tagsRaw) {
-      if (tagRaw is! Map) continue;
-      final tagMap = Map<String, dynamic>.from(tagRaw);
-      final name = (tagMap['name'] as String?)?.trim() ?? '';
-      if (name.isEmpty) continue;
-      final entry = tagEntries[name.toLowerCase()];
-      if (entry != null) ids.add(entry.id);
+    if (candidates.isEmpty) return {};
+    final existing = {
+      for (final tag in await db.getAllTags()) tag.name.toLowerCase(): tag,
+    };
+    final versions = await db.getSyncTagVersions();
+    final gameVersions = await db.getSyncRecords(
+      attachedTagIds: [
+        for (final name in candidates.keys)
+          if (existing[name] != null) existing[name]!.id,
+      ],
+    );
+    final resolved = await db.batchGetOrCreateTags(
+      candidates.values
+          .map(
+            (spec) => (
+              name: spec['name'] as String,
+              color: spec['colorHex'] as String,
+              isSteamTag: spec['isSteamTag'] as bool,
+            ),
+          )
+          .toList(),
+    );
+    var touched = false;
+    for (final entry in candidates.entries) {
+      final local = existing[entry.key];
+      final candidate = entry.value;
+      final version = local == null ? null : versions[local.id];
+      if (version != null) {
+        final compared = _compareVersions(candidate, version);
+        if (compared < 0) continue;
+        if (compared == 0 &&
+            _tagSignature(candidate).compareTo(
+                  jsonEncode([local!.name, local.color, local.isSteamTag]),
+                ) <=
+                0) {
+          continue;
+        }
+      }
+      var tag = resolved[entry.key]!;
+      final updated = tag.copyWith(
+        name: candidate['name'] as String,
+        color: candidate['colorHex'] as String,
+        isSteamTag: candidate['isSteamTag'] as bool,
+      );
+      if (updated != tag) {
+        await db.updateTag(updated);
+        tag = updated;
+      }
+      await db.acceptRemoteTagVersion(
+        tag.id,
+        (candidate['changeClock'] as num).toInt(),
+        candidate['changeOrigin'] as String,
+      );
+      resolved[entry.key] = tag;
+      touched = true;
     }
-    return ids;
+    if (touched) await db.restoreSyncRecordVersions(gameVersions);
+    return resolved;
   }
 
+  /// Records converge by stable identity and deterministic logical versions.
+  /// Received changes retain their version when relayed to a third device.
+  /// Records without that identity (pre-v4 peers, which the protocol check
+  /// already refuses) are ignored.
+  ///
+  /// [covers] is the payload's deduplicated `digest → file` map. A record
+  /// whose cover is not in it reuses the copy this device already stores.
   Future<SyncImportResult> applyDeltaPayload(
     List<Map<String, dynamic>> gamesJson, {
     List<Map<String, dynamic>> tombstones = const [],
-    DateTime? lastSyncAt,
+    Map<String, SyncCover> covers = const {},
   }) async {
-    final db = ref.read(databaseProvider);
+    final db = getDatabase();
     if (db == null) {
       return const SyncImportResult(inserted: 0, updated: 0, conflicts: 0);
     }
+    // Listed only when a record needs a cover, so cover-free payloads never
+    // touch the image folder.
+    Map<String, String>? localCovers;
+    Future<String?> coverForDigest(String digest, String title) async {
+      final storedCovers = localCovers ??= await _localCoverFiles();
+      final stored = storedCovers[digest];
+      if (stored != null) return stored;
+      final cover = covers[digest];
+      if (cover == null) return null;
+      final path = await _persistIncomingCoverImage(cover, title);
+      if (path != null) storedCovers[digest] = path;
+      return path;
+    }
 
-    int deleted = 0;
-    int conflicts = 0;
-
-    // ── Phase 1: Classify tombstones ────────────────────────────────────
-    if (tombstones.isNotEmpty) {
-      final allExisting = await db.getAllGames();
-      final existingById = <int, GameEntry>{
-        for (final g in allExisting) g.id: g,
+    gamesJson = gamesJson.where(_modern).toList();
+    tombstones = tombstones.where(_modern).toList();
+    return db.transaction(() async {
+      final tagEntries = await _mergeIncomingTags(db, gamesJson);
+      final records = await db.getSyncRecords();
+      final recordsBySync = {
+        for (final record in records) record['syncId'] as String: record,
       };
-
-      final deletableIds = <int>[];
+      final targetIds = <int>{
+        for (final record in [...gamesJson, ...tombstones])
+          if (record['id'] is num) (record['id'] as num).toInt(),
+        for (final record in [...gamesJson, ...tombstones])
+          if (recordsBySync[record['syncId']]?['id'] is int)
+            recordsBySync[record['syncId']]!['id'] as int,
+      };
+      final games = await db.getGamesByIds(targetIds);
+      final gamesById = {for (final game in games) game.id: game};
+      final tagsById = await db.getTagsForGames(
+        games.map((game) => game.id).toList(),
+      );
+      var deleted = 0;
+      var inserted = 0;
+      var updated = 0;
+      var conflicts = 0;
+      var nextLocalId = await db.getNextGameIdForSync();
+      final inserts = <GamesCompanion>[];
+      final updates = <GameEntry>[];
+      final tagsToSet = <int, List<int>>{};
+      final remoteRecords = <Map<String, dynamic>>[];
 
       for (final tombstone in tombstones) {
-        final tombstoneId = (tombstone['id'] as num?)?.toInt();
-        if (tombstoneId == null || tombstoneId <= 0) continue;
-
-        final deletedAtMillis =
-            (tombstone['deletedAt'] as num?)?.toInt() ?? 0;
-        final deletedAt = deletedAtMillis <= 0
-            ? DateTime.fromMillisecondsSinceEpoch(0)
-            : DateTime.fromMillisecondsSinceEpoch(deletedAtMillis);
-        final existing = existingById[tombstoneId];
-        if (existing == null) {
-          // Already gone locally — count as deleted.
-          deletableIds.add(tombstoneId);
+        final incomingId = (tombstone['id'] as num?)?.toInt();
+        final syncId = tombstone['syncId'] as String;
+        final localRecord = recordsBySync[syncId];
+        var localId = localRecord?['deletedAt'] == 0
+            ? (localRecord?['id'] as int?)
+            : null;
+        final key = tombstone['gameKey'] as String? ?? '';
+        // Version-8 tombstones have no creation date with which to recover
+        // their bootstrap identity. Restrict fallback matching to those.
+        if (localId == null && syncId.startsWith('legacy-delete:')) {
+          final candidate = gamesById[incomingId];
+          final candidateRecords = records.where(
+            (record) => record['id'] == incomingId && record['deletedAt'] == 0,
+          );
+          if (candidate != null &&
+              candidate.gameKey == key &&
+              candidateRecords.isNotEmpty &&
+              (candidateRecords.first['syncId'] as String).startsWith(
+                'legacy:',
+              ) &&
+              _compareVersions(tombstone, candidateRecords.first) >= 0) {
+            localId = candidate.id;
+          }
+        }
+        final local = gamesById[localId];
+        final deletedAt = (tombstone['deletedAt'] as num?)?.toInt() ?? 0;
+        if (localRecord != null) {
+          final compared = _compareVersions(tombstone, localRecord);
+          if (compared < 0 || compared == 0 && localRecord['deletedAt'] != 0) {
+            continue;
+          }
+        }
+        if (local != null) {
+          await db.batchDeleteGameTags([local.id]);
+          await (db.delete(
+            db.games,
+          )..where((game) => game.id.equals(local.id))).go();
+          gamesById.remove(local.id);
           deleted++;
+        }
+        final record = {
+          ...tombstone,
+          'id': localId,
+          'deletedAt': deletedAt > 0 ? deletedAt : 1,
+        };
+        await db.acceptRemoteSyncRecords([
+          {
+            ...record,
+            'syncId': syncId,
+            'gameKey': key,
+            'changeClock': (tombstone['changeClock'] as num).toInt(),
+            'changeOrigin': tombstone['changeOrigin'] as String,
+          },
+        ]);
+        recordsBySync[syncId] = record;
+      }
+
+      // Highest version wins within a packet too, regardless of record order.
+      final incomingByIdentity = <String, Map<String, dynamic>>{};
+      for (final data in gamesJson) {
+        final identity = data['syncId'] as String;
+        final previous = incomingByIdentity[identity];
+        if (previous == null ||
+            _compareVersions(data, previous) > 0 ||
+            _compareVersions(data, previous) == 0 &&
+                SyncEntryFingerprint.fromPayload(data)
+                        .compareTo(SyncEntryFingerprint.fromPayload(previous)) >
+                    0) {
+          incomingByIdentity[identity] = data;
+        }
+      }
+      var processed = 0;
+      for (final rawData in incomingByIdentity.values) {
+        if (++processed % _yieldEvery == 0) await _yieldToUi();
+        // A tag is shared by several games. Use its independently resolved
+        // metadata when comparing records, so an older colour cannot force
+        // repeated repair of an otherwise identical game.
+        final resolvedTags = <TagEntry>[
+          for (final tag
+              in (rawData['tags'] as List<dynamic>? ?? []).whereType<Map>())
+            if (tagEntries[(tag['name'] as String? ?? '').trim().toLowerCase()]
+                case final TagEntry localTag)
+              localTag,
+        ];
+        final data = {
+          ...rawData,
+          'tags': [
+            for (final tag in resolvedTags)
+              {
+                'name': tag.name,
+                'colorHex': tag.color,
+                'isSteamTag': tag.isSteamTag,
+              },
+          ],
+        };
+        final incomingId = (data['id'] as num?)?.toInt();
+        final key = (data['gameKey'] as String? ?? '').trim();
+        if (key.isEmpty) continue;
+        final syncId = data['syncId'] as String;
+        var localRecord = recordsBySync[syncId];
+        GameEntry? existing;
+        if (localRecord != null && localRecord['deletedAt'] == 0) {
+          existing = gamesById[localRecord['id']];
+        }
+        if (localRecord == null && syncId.startsWith('legacy:')) {
+          final candidate = gamesById[incomingId];
+          final created = DateTime.tryParse(data['dateAdded'] as String? ?? '');
+          if (candidate != null &&
+              candidate.gameKey == key &&
+              created != null &&
+              candidate.dateAdded.millisecondsSinceEpoch ~/ 1000 ==
+                  created.millisecondsSinceEpoch ~/ 1000) {
+            existing = candidate;
+            localRecord = records.firstWhere(
+              (record) =>
+                  record['id'] == candidate.id && record['deletedAt'] == 0,
+            );
+          }
+        }
+        if (localRecord != null && _compareVersions(data, localRecord) < 0) {
           continue;
         }
-
-        if (existing.updatedAt.isAfter(deletedAt)) {
-          // Local copy is newer — conflict, keep local.
+        final dateAdded =
+            DateTime.tryParse(data['dateAdded'] as String? ?? '') ??
+            DateTime.fromMillisecondsSinceEpoch(0);
+        final changedAt =
+            DateTime.tryParse(data['updatedAt'] as String? ?? '') ?? dateAdded;
+        final incomingHash = SyncEntryFingerprint.fromPayload(data);
+        final localHash = existing == null
+            ? null
+            : SyncEntryFingerprint.fromGameEntry(
+                existing,
+                tagsById[existing.id] ?? [],
+              );
+        final sameContent = incomingHash == localHash;
+        if (localRecord != null && _compareVersions(data, localRecord) == 0) {
+          if (sameContent ||
+              localHash != null && incomingHash.compareTo(localHash) <= 0) {
+            continue;
+          }
+          if (localRecord['deletedAt'] != 0) continue;
+        }
+        if (existing != null &&
+            !sameContent &&
+            localRecord != null &&
+            data['changeClock'] == localRecord['changeClock'] &&
+            data['changeOrigin'] != localRecord['changeOrigin']) {
           conflicts++;
-          continue;
         }
-
-        deletableIds.add(tombstoneId);
-        deleted++;
+        var localId = existing?.id;
+        if (!sameContent) {
+          if (localId == null) {
+            localId =
+                incomingId != null &&
+                    incomingId > 0 &&
+                    !gamesById.containsKey(incomingId)
+                ? incomingId
+                : nextLocalId;
+            if (localId >= nextLocalId) nextLocalId = localId + 1;
+          }
+          final title = data['title'] as String? ?? '';
+          final coverDigest = data['coverDigest'] as String? ?? '';
+          final persistedCover = coverDigest.startsWith('sha256:')
+              ? await coverForDigest(coverDigest, title)
+              : null;
+          final cover = await _resolveTranslatedCoverImagePath(
+            title: title,
+            hasCoverImage:
+                data['hasCoverImage'] as bool? ??
+                (data['coverImage'] as String? ?? '').isNotEmpty,
+            syncedCoverImagePath: persistedCover,
+            incomingCoverPath: data['coverImage'] as String? ?? '',
+            existingCoverImagePath: existing?.coverImage ?? '',
+          );
+          final companion = GamesCompanion(
+            id: Value(localId),
+            title: Value(title),
+            gameKey: Value(key),
+            platform: Value(data['platform'] as String? ?? 'Steam'),
+            dateAdded: Value(dateAdded),
+            updatedAt: Value(changedAt),
+            notes: Value(data['notes'] as String? ?? ''),
+            isUsed: Value(data['isUsed'] as bool? ?? false),
+            coverImage: Value(cover),
+            hasDeadline: Value(data['hasDeadline'] as bool? ?? false),
+            deadlineDate: Value(
+              DateTime.tryParse(data['deadlineDate'] as String? ?? ''),
+            ),
+            isDlc: Value(data['isDlc'] as bool? ?? false),
+            steamAppId: Value(data['steamAppId'] as String? ?? ''),
+            developer: Value(data['developer'] as String? ?? ''),
+            reviewScore: Value((data['reviewScore'] as num?)?.toInt() ?? 0),
+            reviewCount: Value((data['reviewCount'] as num?)?.toInt() ?? 0),
+          );
+          if (existing == null) {
+            inserts.add(companion);
+            inserted++;
+          } else {
+            updates.add(_entryFromCompanion(companion));
+            updated++;
+          }
+          tagsToSet[localId] = resolvedTags
+              .map((tag) => tag.id)
+              .toSet()
+              .toList();
+          gamesById[localId] = _entryFromCompanion(companion);
+          tagsById[localId] = resolvedTags;
+        }
+        if (localId != null) {
+          remoteRecords.add({...data, 'id': localId, 'deletedAt': 0});
+          recordsBySync[syncId] = {...data, 'id': localId, 'deletedAt': 0};
+        }
       }
-
-      // ── Phase 2: Batch-delete tombstoned games ──────────────────────
-      if (deletableIds.isNotEmpty) {
-        await db.transaction(() async {
-          await db.batchDeleteGameTags(deletableIds);
-          await (db.delete(db.games)
-                ..where((g) => g.id.isIn(deletableIds)))
-              .go();
-        });
+      if (inserts.isNotEmpty) {
+        await db.batch((batch) => batch.insertAll(db.games, inserts));
       }
-    }
-
-    // ── Phase 3: Batch-apply upserts ──────────────────────────────────
-    final upsertResult = await applyPayload(gamesJson, lastSyncAt: lastSyncAt);
-
-    // When this device receives only upserts (no tombstones), the local
-    // revision must still advance so other trusted peers can detect that this
-    // database changed and pull the propagated updates.
-    if (tombstones.isEmpty &&
-        (upsertResult.inserted > 0 || upsertResult.updated > 0)) {
-      await db.markLocalDataChanged();
-    }
-
-    return SyncImportResult(
-      inserted: upsertResult.inserted + deleted,
-      updated: upsertResult.updated,
-      conflicts: upsertResult.conflicts + conflicts,
-    );
+      await db.batchUpdateGames(updates);
+      await db.batchSetTagsForGames(tagsToSet);
+      await db.acceptRemoteSyncRecords(remoteRecords);
+      return SyncImportResult(
+        inserted: inserted,
+        deleted: deleted,
+        updated: updated,
+        conflicts: conflicts,
+      );
+    });
   }
+
+  static GameEntry _entryFromCompanion(GamesCompanion game) => GameEntry(
+    id: game.id.value,
+    title: game.title.value,
+    gameKey: game.gameKey.value,
+    platform: game.platform.value,
+    dateAdded: game.dateAdded.value,
+    updatedAt: game.updatedAt.value,
+    notes: game.notes.value,
+    isUsed: game.isUsed.value,
+    coverImage: game.coverImage.value,
+    hasDeadline: game.hasDeadline.value,
+    deadlineDate: game.deadlineDate.value,
+    isDlc: game.isDlc.value,
+    steamAppId: game.steamAppId.value,
+    developer: game.developer.value,
+    reviewScore: game.reviewScore.value,
+    reviewCount: game.reviewCount.value,
+  );
 
   // -------------------------------------------------------------------------
   // Cover image serialisation helpers
   // -------------------------------------------------------------------------
 
-  Future<Map<String, dynamic>?> _serializeCoverImageForTransfer({
-    required String rawCoverImagePath,
-    required String gameKey,
-  }) async {
-    final raw = rawCoverImagePath.trim();
-    if (raw.isEmpty) return null;
-    if (raw.startsWith('http://') || raw.startsWith('https://')) return null;
-    if (raw.startsWith('assets/')) return null;
-
-    File sourceFile;
-    final uri = Uri.tryParse(raw);
-    if (uri != null && uri.scheme.toLowerCase() == 'file') {
-      sourceFile = File.fromUri(uri);
-    } else {
-      sourceFile = File(raw);
-    }
-
-    if (!await sourceFile.exists()) return null;
-    final bytes = await sourceFile.readAsBytes();
-    if (bytes.isEmpty) return null;
-
-    final sourceName = p.basename(sourceFile.path).trim();
-    final ext = p.extension(sourceFile.path).toLowerCase();
-    final safeKey = gameKey.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_');
-    final fileName = sourceName.isNotEmpty
-        ? sourceName
-        : '${safeKey.isEmpty ? 'cover' : safeKey}${ext.isEmpty ? '.img' : ext}';
-    return {
-      'fileName': fileName,
-      'bytesBase64': base64Encode(bytes),
-    };
-  }
-
-  Future<String?> _persistIncomingCoverImage({
-    required String gameKey,
-    required Map<String, dynamic> payload,
-  }) async {
-    final bytesBase64 = (payload['bytesBase64'] as String?)?.trim() ?? '';
-    if (bytesBase64.isEmpty) return null;
-
-    List<int> bytes;
-    try {
-      bytes = base64Decode(bytesBase64);
-    } catch (_) {
+  /// Stores a received cover under [title]'s name. Bytes that do not match
+  /// the digest they were sent under are discarded.
+  Future<String?> _persistIncomingCoverImage(
+    SyncCover cover,
+    String title,
+  ) async {
+    final bytes = cover.bytes;
+    if (bytes.isEmpty ||
+        SyncEntryFingerprint.coverDigest(bytes) != cover.digest) {
       return null;
     }
-    if (bytes.isEmpty) return null;
-
-    final imagesDir = await _resolveManagedImagesDirectory();
-    final incomingName = (payload['fileName'] as String?)?.trim() ?? '';
-    final fallbackName =
-        '${gameKey.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_')}_${DateTime.now().millisecondsSinceEpoch}.img';
-    final safeName =
-        p.basename(incomingName.isEmpty ? fallbackName : incomingName);
-    final target = File(p.join(imagesDir.path, safeName));
-    await target.writeAsBytes(bytes, flush: true);
-    return target.path;
+    final stored = await CoverImages.store(
+      await _imagesDirectory(),
+      title,
+      p.extension(p.basename(cover.fileName.trim())),
+      bytes,
+    );
+    return stored.file.path;
   }
 
   Future<String> _resolveTranslatedCoverImagePath({
-    required String gameKey,
+    required String title,
     required bool hasCoverImage,
     required String? syncedCoverImagePath,
-    required String incomingLegacyCoverPath,
+    required String incomingCoverPath,
     required String existingCoverImagePath,
   }) async {
     if (!hasCoverImage) return '';
-
-    if (syncedCoverImagePath != null && syncedCoverImagePath.trim().isNotEmpty) {
-      return syncedCoverImagePath.trim();
-    }
-
-    final fromIncoming = await _translateCoverImagePathForCurrentDevice(
-      rawPath: incomingLegacyCoverPath,
-      gameKey: gameKey,
+    final synced = syncedCoverImagePath?.trim() ?? '';
+    if (synced.isNotEmpty) return synced;
+    // A peer's path is never opened here: it could name any local file (or,
+    // on Windows, a network share), which would then be synced back as a
+    // cover. Its bytes travel by digest; only a URL or a cover of the same
+    // name already in this device's images folder is reused.
+    final incoming = incomingCoverPath.trim();
+    if (SyncEntryFingerprint.isAddressedCover(incoming)) return incoming;
+    final managed = await _findManagedImageByName(incoming);
+    if (managed != null) return managed.path;
+    return _translateCoverImagePathForCurrentDevice(
+      existingCoverImagePath,
+      title,
     );
-    if (fromIncoming.isNotEmpty) return fromIncoming;
-
-    final fromExisting = await _translateCoverImagePathForCurrentDevice(
-      rawPath: existingCoverImagePath,
-      gameKey: gameKey,
-    );
-    if (fromExisting.isNotEmpty) return fromExisting;
-
-    return '';
   }
 
-  Future<String> _translateCoverImagePathForCurrentDevice({
-    required String rawPath,
-    required String gameKey,
-  }) async {
+  /// Returns '' when the cover cannot be found on this device.
+  Future<String> _translateCoverImagePathForCurrentDevice(
+    String rawPath,
+    String title,
+  ) async {
     final raw = rawPath.trim();
     if (raw.isEmpty) return '';
-    if (raw.startsWith('assets/')) return raw;
-    if (raw.startsWith('http://') || raw.startsWith('https://')) return '';
-
+    if (SyncEntryFingerprint.isAddressedCover(raw)) return raw;
     final sourceFile = _fileFromRawPath(raw);
     if (sourceFile != null && await sourceFile.exists()) {
-      return _copyCoverImageToManagedPath(sourceFile, gameKey: gameKey);
+      return _copyCoverImageToManagedPath(sourceFile, title);
     }
-
-    final maybeByName = await _findManagedImageByName(raw);
-    if (maybeByName != null) return maybeByName.path;
-
-    return '';
+    return (await _findManagedImageByName(raw))?.path ?? '';
   }
 
   File? _fileFromRawPath(String raw) {
@@ -637,117 +924,78 @@ class SyncPayloadCodec {
     if (uri != null && uri.scheme.toLowerCase() == 'file') {
       return File.fromUri(uri);
     }
-    if (_looksLikePathForCurrentPlatform(raw)) return File(raw);
     // Legacy support for cross-platform paths (basename extraction only).
-    if (_windowsPathPattern.hasMatch(raw) || raw.startsWith('/')) return File(raw);
-    return null;
-  }
-
-  bool _looksLikePathForCurrentPlatform(String raw) {
-    if (kIsWeb) return false;
-    if (Platform.isWindows) {
-      return _windowsPathPattern.hasMatch(raw) || raw.startsWith('\\\\');
+    if (_windowsPathPattern.hasMatch(raw) ||
+        raw.startsWith('/') ||
+        !kIsWeb && Platform.isWindows && raw.startsWith('\\\\')) {
+      return File(raw);
     }
-    return raw.startsWith('/');
+    return null;
   }
 
   Future<File?> _findManagedImageByName(String rawPath) async {
     final uri = Uri.tryParse(rawPath);
-    final sourcePath =
-        (uri != null && uri.scheme.toLowerCase() == 'file') ? uri.path : rawPath;
-    final fileName = p.basename(sourcePath);
+    final sourcePath = (uri != null && uri.scheme.toLowerCase() == 'file')
+        ? uri.path
+        : rawPath;
+    // Covers synced from another OS keep that OS's path separators.
+    final fileName = _windowsPathPattern.hasMatch(sourcePath)
+        ? p.windows.basename(sourcePath)
+        : p.basename(sourcePath);
     if (fileName.trim().isEmpty) return null;
 
-    final syncDir = await _resolveManagedImagesDirectory();
-    final directSync = File(p.join(syncDir.path, fileName));
-    if (await directSync.exists()) return directSync;
-
-    final steamDir = await _resolveSteamImagesDirectory();
-    final directSteam = File(p.join(steamDir.path, fileName));
-    if (await directSteam.exists()) return directSteam;
-
-    return null;
+    final file = File(p.join((await _imagesDirectory()).path, fileName));
+    return await file.exists() ? file : null;
   }
 
   Future<String> _copyCoverImageToManagedPath(
-    File sourceFile, {
-    required String gameKey,
-  }) async {
-    final sourceCanonical = p.normalize(sourceFile.absolute.path);
-    final syncDir = await _resolveManagedImagesDirectory();
-    final steamDir = await _resolveSteamImagesDirectory();
-
-    if (sourceCanonical.startsWith(p.normalize(syncDir.path)) ||
-        sourceCanonical.startsWith(p.normalize(steamDir.path))) {
+    File sourceFile,
+    String title,
+  ) async {
+    final imagesDir = await _imagesDirectory();
+    if (p.isWithin(imagesDir.path, sourceFile.absolute.path)) {
       return sourceFile.path;
     }
-
-    final ext = p.extension(sourceFile.path);
-    final safeKey = gameKey.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_');
-    final fallback =
-        'cover_${DateTime.now().millisecondsSinceEpoch}${ext.isEmpty ? '.img' : ext}';
-    final fileName = safeKey.isEmpty
-        ? fallback
-        : '$safeKey${ext.isEmpty ? '.img' : ext}';
-
-    final target = File(p.join(syncDir.path, fileName));
-    await sourceFile.copy(target.path);
-    return target.path;
+    final stored = await CoverImages.store(
+      imagesDir,
+      title,
+      p.extension(sourceFile.path),
+      await sourceFile.readAsBytes(),
+    );
+    return stored.file.path;
   }
 
-  Future<Directory> _resolveManagedImagesDirectory() async {
-    final dbPath = await AppDatabase.getDatabasePath();
-    final imagesDir = Directory(p.join(p.dirname(dbPath), 'images', 'sync'));
-    if (!await imagesDir.exists()) await imagesDir.create(recursive: true);
-    return imagesDir;
-  }
+  // Resolved once: the default lookup goes through a platform channel and
+  // codecs are created per sync, so it is shared. An injected root is cached
+  // per codec instead, keeping separate devices in one process apart.
+  static Future<Directory>? _defaultImagesDirectory;
+  Future<Directory>? _injectedImagesDirectory;
 
-  Future<Directory> _resolveSteamImagesDirectory() async {
-    final dbPath = await AppDatabase.getDatabasePath();
-    final imagesDir = Directory(p.join(p.dirname(dbPath), 'images', 'steam'));
-    if (!await imagesDir.exists()) await imagesDir.create(recursive: true);
-    return imagesDir;
+  Future<Directory> _imagesDirectory() {
+    final root = imagesRoot;
+    if (root == null) {
+      return _defaultImagesDirectory ??= CoverImages.directory().catchError((
+        Object error,
+      ) {
+        // Retry on the next call instead of caching the failure.
+        _defaultImagesDirectory = null;
+        throw error;
+      });
+    }
+    return _injectedImagesDirectory ??= () async {
+      final dir = await root();
+      if (!await dir.exists()) await dir.create(recursive: true);
+      return dir;
+    }();
   }
 }
 
-/// Intermediate struct for an incoming game during the classify pass.
-/// Avoids repeated JSON field extraction inside loops.
-class _IncomingGame {
-  const _IncomingGame({
-    required this.incomingId,
-    required this.gameKey,
-    required this.title,
-    required this.platform,
-    required this.dateAdded,
-    required this.updatedAt,
-    required this.notes,
-    required this.isUsed,
-    required this.resolvedCoverImage,
-    required this.hasDeadline,
-    required this.deadlineDate,
-    required this.isDlc,
-    required this.steamAppId,
-    required this.developer,
-    required this.reviewScore,
-    required this.reviewCount,
-    required this.tagsRaw,
-  });
+class _DigestState {
+  int? revision;
+  String? origin;
+  String? digest;
 
-  final int? incomingId;
-  final String gameKey;
-  final String title;
-  final String platform;
-  final DateTime dateAdded;
-  final DateTime updatedAt;
-  final String notes;
-  final bool isUsed;
-  final String resolvedCoverImage;
-  final bool hasDeadline;
-  final DateTime? deadlineDate;
-  final bool isDlc;
-  final String steamAppId;
-  final String developer;
-  final int reviewScore;
-  final int reviewCount;
-  final List<dynamic> tagsRaw;
+  /// `syncId → record hash`, the manifest peers compare.
+  final Map<String, String> hashes = {};
+  Future<String>? inFlight;
 }

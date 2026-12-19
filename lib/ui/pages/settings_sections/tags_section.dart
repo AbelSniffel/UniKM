@@ -1,45 +1,35 @@
 /// Tags management settings section.
 library;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 
 import '../../../core/constants/legacy_default_tag_names.dart';
 import '../../../core/settings/settings_model.dart';
 import '../../../core/theme/app_theme.dart';
-import '../../../core/utils/color_utils.dart';
+import '../../../models/game.dart';
+import '../../dialogs/custom_tag_dialogs.dart';
 import '../../../providers/app_providers.dart';
-import '../../widgets/app_search_field.dart';
-import '../../widgets/tag_list.dart';
+import '../../widgets/add_tag_field.dart';
+import '../../widgets/tag_group_box.dart';
 import '../../widgets/dialog_helpers.dart';
 import '../../widgets/notification_system.dart';
 import '../../widgets/section_groupbox.dart';
-import '../../../core/constants/app_constants.dart';
 import 'settings_common.dart';
 
 /// Tags management section
-class TagsSection extends ConsumerStatefulWidget {
-  const TagsSection({
-    super.key,
-    required this.theme,
-    this.searchQuery = '',
-    required this.matchesSearch,
-    this.attachesToAbove = false,
-  });
-
-  final AppThemeData theme;
-  final String searchQuery;
-  final bool Function(String) matchesSearch;
-  final bool attachesToAbove;
-
+class const TagsSection({
+  super.key,
+  final String searchQuery = '',
+  final bool attachesToAbove = false,
+}) extends ConsumerStatefulWidget {
   static const SettingTextSpec customTagsInputSpec = SettingTextSpec(
     label: 'Enter tag name...',
   );
   static const SettingTextSpec steamTagsInfoSpec = SettingTextSpec(
     label: 'No Steam tags imported yet',
-    description:
-        'Steam tags are added automatically when you look up games via the Steam API.',
+    description: 'Steam tags are added automatically when you look up games via the Steam API.',
   );
   static const SettingTextSpec maintenanceInfoSpec = SettingTextSpec(
     label: 'Old default tags found in this database.',
@@ -48,11 +38,7 @@ class TagsSection extends ConsumerStatefulWidget {
   static const SettingsSearchGroup customTagsSearchGroup = SettingsSearchGroup(
     title: 'Custom Tags',
     settings: [customTagsInputSpec],
-    extraTexts: [
-      'Create',
-      'Delete All Custom Tags',
-      'No custom tags created yet',
-    ],
+    extraTexts: ['Add', 'Delete All Custom Tags', 'No custom tags created yet'],
   );
 
   static const SettingsSearchGroup steamTagsSearchGroup = SettingsSearchGroup(
@@ -67,109 +53,76 @@ class TagsSection extends ConsumerStatefulWidget {
     extraTexts: ['Remove old default tags (one-time)', 'One-time Cleanup'],
   );
 
-  static List<String> get sectionSearchTexts => [
-    'Tag Management',
-    ...customTagsSearchGroup.indexTexts,
-    ...steamTagsSearchGroup.indexTexts,
-    ...maintenanceSearchGroup.indexTexts,
-  ];
+  static bool isMaintenanceAvailable({
+    required bool cleanupDone,
+    required Iterable<String> customTagNames,
+  }) => !cleanupDone && customTagNames.any(kLegacyDefaultTagNames.contains);
 
   @override
   ConsumerState<TagsSection> createState() => _TagsSectionState();
 }
 
 class _TagsSectionState extends ConsumerState<TagsSection> {
-  final _newTagController = TextEditingController();
-
-  @override
-  void dispose() {
-    _newTagController.dispose();
-    super.dispose();
-  }
-
-  Future<void> _createTag() async {
-    final name = _newTagController.text.trim();
-    if (name.isEmpty) {
-      NotificationManager.instance.warning('Please enter a tag name');
-      return;
-    }
-
-    try {
-      final db = ref.read(requireDatabaseProvider);
-      final colorHex = colorToHex(widget.theme.secondary);
-      await db.getOrCreateTag(name, color: colorHex);
-      await ref.read(tagsProvider.notifier).refresh();
-      // Clear field and show notification immediately — don't wait for
-      // encryption, which can be slow and would delay visible UI feedback.
-      _newTagController.clear();
-      NotificationManager.instance.success('Tag "$name" created');
-      await persistEncryptedDbIfNeeded(ref);
-    } catch (e) {
-      NotificationManager.instance.error('Failed to create tag: $e');
-    }
-  }
-
   Future<void> _deleteTag(int tagId, String tagName) async {
-    final confirmed = await showConfirmDialog(
-      context: context,
-      theme: widget.theme,
-      title: 'Delete Tag',
-      message:
-          'Are you sure you want to delete "$tagName"?\n\nThis will remove the tag from all games.',
-      confirmLabel: 'Delete',
-      confirmIcon: Icons.delete,
-      destructive: true,
-    );
-
-    if (confirmed) {
-      try {
-        final db = ref.read(requireDatabaseProvider);
-        await db.deleteTag(tagId);
-        await ref.read(tagsProvider.notifier).refresh();
-        await ref.read(gamesProvider.notifier).refresh();
-        await persistEncryptedDbIfNeeded(ref);
+    try {
+      final deleted = await deleteTagWithConfirmation(
+        context: context,
+        theme: context.appTheme,
+        tagId: tagId,
+        tagName: tagName,
+      );
+      if (deleted != null) {
         NotificationManager.instance.success('Tag "$tagName" deleted');
-      } catch (e) {
-        NotificationManager.instance.error('Failed to delete tag: $e');
       }
+    } catch (e) {
+      NotificationManager.instance.error('Failed to delete tag: $e');
     }
   }
 
   Future<void> _deleteAllCustomTags() async {
-    final tags = ref.read(tagsProvider);
-    final customTags = tags.where((t) => !t.isSteamTag).toList();
-
-    if (customTags.isEmpty) {
-      NotificationManager.instance.info('No custom tags to delete');
-      return;
+    try {
+      final deleted = await deleteAllCustomTagsWithConfirmation(
+        context: context,
+        theme: context.appTheme,
+      );
+      if (deleted != null) {
+        NotificationManager.instance.success('Deleted $deleted custom tags');
+      }
+    } catch (e) {
+      NotificationManager.instance.error('Failed to delete tags: $e');
     }
+  }
 
+  // Confirms a destructive tag cleanup, then reports how many tags went.
+  Future<void> _confirmCleanup({
+    required String title,
+    required String message,
+    required String confirmLabel,
+    required Future<int> Function() delete,
+    required String Function(int count) removed,
+    required String nothingRemoved,
+    required String failed,
+  }) async {
     final confirmed = await showConfirmDialog(
       context: context,
-      theme: widget.theme,
-      title: 'Delete All Custom Tags',
-      message:
-          'Are you sure you want to delete ${customTags.length} custom tags?\n\nThis will remove them from all games. Steam tags will not be affected.',
-      confirmLabel: 'Delete All',
-      confirmIcon: Icons.delete_sweep,
+      theme: context.appTheme,
+      title: title,
+      titleIcon: Icons.delete_forever,
+      message: message,
+      confirmLabel: confirmLabel,
       destructive: true,
     );
+    if (!confirmed) return;
 
-    if (confirmed) {
-      try {
-        final db = ref.read(requireDatabaseProvider);
-        for (final tag in customTags) {
-          await db.deleteTag(tag.id);
-        }
-        await ref.read(tagsProvider.notifier).refresh();
-        await ref.read(gamesProvider.notifier).refresh();
-        await persistEncryptedDbIfNeeded(ref);
-        NotificationManager.instance.success(
-          'Deleted ${customTags.length} custom tags',
-        );
-      } catch (e) {
-        NotificationManager.instance.error('Failed to delete tags: $e');
+    try {
+      final deletedCount = await delete();
+      if (deletedCount > 0) {
+        NotificationManager.instance.success(removed(deletedCount));
+      } else {
+        NotificationManager.instance.info(nothingRemoved);
       }
+    } catch (e) {
+      NotificationManager.instance.error('$failed: $e');
     }
   }
 
@@ -178,246 +131,145 @@ class _TagsSectionState extends ConsumerState<TagsSection> {
       NotificationManager.instance.info('No legacy default tags found');
       return;
     }
-
-    final confirmed = await showConfirmDialog(
-      context: context,
-      theme: widget.theme,
+    await _confirmCleanup(
       title: 'One-time Cleanup',
       message:
           'Remove $legacyCustomCount old default tags (non-Steam)?\n\nThey will also be removed from any games.\nThis button disappears after running once.',
       confirmLabel: 'Remove',
-      confirmIcon: Icons.delete_forever,
-      destructive: true,
+      delete: () async {
+        final deletedCount = await ref
+            .read(tagsProvider.notifier)
+            .deleteLegacyDefaultCustomTags();
+        await ref.read(gamesProvider.notifier).refresh();
+        await ref
+            .read(settingsProvider.notifier)
+            .set(SettingsKeys.legacyDefaultTagsCleanupDone, true);
+        return deletedCount;
+      },
+      removed: (count) => 'Removed $count legacy default tags',
+      nothingRemoved: 'Nothing to remove',
+      failed: 'Cleanup failed',
     );
-
-    if (!confirmed) return;
-
-    try {
-      final deletedCount = await ref
-          .read(tagsProvider.notifier)
-          .deleteLegacyDefaultCustomTags();
-      await ref.read(gamesProvider.notifier).refresh();
-      await ref
-          .read(settingsProvider.notifier)
-          .set(SettingsKeys.legacyDefaultTagsCleanupDone, true);
-
-      if (deletedCount > 0) {
-        NotificationManager.instance.success(
-          'Removed $deletedCount legacy default tags',
-        );
-      } else {
-        NotificationManager.instance.info('Nothing to remove');
-      }
-    } catch (e) {
-      NotificationManager.instance.error('Cleanup failed: $e');
-    }
   }
 
-  Future<void> _clearUnusedNonUserTags() async {
-    final confirmed = await showConfirmDialog(
-      context: context,
-      theme: widget.theme,
-      title: 'Clear Unused Tags',
-      message:
-          'Delete unused Steam tags?\n\nUnused custom (user-made) tags will be kept.',
-      confirmLabel: 'Clear',
-      confirmIcon: Icons.delete_sweep,
-      destructive: true,
-    );
+  Future<void> _clearUnusedNonUserTags() => _confirmCleanup(
+    title: 'Clear Unused Tags',
+    message: 'Delete Steam and old default tags not used by any game? Other custom tags stay.',
+    confirmLabel: 'Delete',
+    delete: ref.read(tagsProvider.notifier).deleteUnusedNonUserTags,
+    removed: (count) => 'Deleted $count unused tags',
+    nothingRemoved: 'No unused tags to delete',
+    failed: 'Failed to clear unused tags',
+  );
 
-    if (!confirmed) return;
-
-    try {
-      final deletedCount = await ref
-          .read(tagsProvider.notifier)
-          .deleteUnusedNonUserTags();
-      if (deletedCount > 0) {
-        NotificationManager.instance.success(
-          'Deleted $deletedCount unused tags',
-        );
-      } else {
-        NotificationManager.instance.info('No unused tags to delete');
-      }
-    } catch (e) {
-      NotificationManager.instance.error('Failed to clear unused tags: $e');
-    }
-  }
+  IconButton _iconButton(
+    String tooltip,
+    IconData icon,
+    Color color,
+    VoidCallback onPressed,
+  ) => IconButton(
+    tooltip: tooltip,
+    onPressed: onPressed,
+    icon: Icon(icon, size: 26),
+    color: color,
+  );
 
   @override
   Widget build(BuildContext context) {
+    final theme = context.appTheme;
     final tags = ref.watch(tagsProvider);
     final customTags = tags.where((t) => !t.isSteamTag).toList();
     final steamTags = tags.where((t) => t.isSteamTag).toList();
-    final isSearching = widget.searchQuery.trim().isNotEmpty;
-
     final legacyCleanupDone = ref.watch(legacyDefaultTagsCleanupDoneProvider);
-
     final legacyCustomCount = customTags
         .where((t) => kLegacyDefaultTagNames.contains(t.name))
         .length;
+    bool matches(SettingsSearchGroup group) =>
+        matchesSettingsSearchGroup(widget.searchQuery, group);
 
-    final showCustomTags = matchesSettingsSearchGroup(
-      query: widget.searchQuery,
-      matchesSearch: widget.matchesSearch,
-      group: TagsSection.customTagsSearchGroup,
+    // A counted tag list, or a hint while there are none.
+    SectionGroupEntry tagGroup(
+      SettingsSearchGroup group,
+      IconData icon,
+      List<Tag> groupTags, {
+      required Widget? trailing,
+      required String emptyText,
+      ValueChanged<int>? onTagToggled,
+    }) => SectionGroupEntry(
+      visible: matches(group),
+      builder: (position, isAlternate) => TagGroupBox(
+        title: group.title,
+        icon: icon,
+        tags: groupTags,
+        emptyText: emptyText,
+        trailing: trailing,
+        deleteOnTap: onTagToggled != null,
+        onTagToggled: onTagToggled,
+        maxHeight: 200,
+        searchQuery: widget.searchQuery,
+        groupPosition: position,
+        alternateBackground: isAlternate,
+      ),
     );
-
-    final showSteamTags = matchesSettingsSearchGroup(
-      query: widget.searchQuery,
-      matchesSearch: widget.matchesSearch,
-      group: TagsSection.steamTagsSearchGroup,
-    );
-
-    final showTagMaintenance =
-        !legacyCleanupDone &&
-        legacyCustomCount > 0 &&
-        matchesSettingsSearchGroup(
-          query: widget.searchQuery,
-          matchesSearch: widget.matchesSearch,
-          group: TagsSection.maintenanceSearchGroup,
-        );
-
-    if (isSearching &&
-        !showCustomTags &&
-        !showSteamTags &&
-        !showTagMaintenance) {
-      return const SizedBox.shrink();
-    }
 
     return SettingsSectionGroups(
       attachesToAbove: widget.attachesToAbove,
       entries: [
-        // Custom tags section
+        // Its own box, above the custom tags it adds to.
         SectionGroupEntry(
-          visible: showCustomTags,
+          visible: matches(TagsSection.customTagsSearchGroup),
           builder: (position, isAlternate) => SectionGroupBox(
-            title:
-                '${TagsSection.customTagsSearchGroup.title} (${customTags.length})',
-            theme: widget.theme,
-            titleIcon: Icons.label,
-            searchQuery: widget.searchQuery,
-            isSearchMatch: isSearching,
+            title: 'Add Tag',
+            showTitle: false,
             groupPosition: position,
             alternateBackground: isAlternate,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Row(
-                  children: [
-                    Expanded(
-                      child: AppSearchField(
-                        theme: widget.theme,
-                        controller: _newTagController,
-                        hintText: TagsSection.customTagsInputSpec.label,
-                        prefixIcon: Icons.label_outline,
-                        onChanged: (_) {},
-                        onSubmitted: (_) => _createTag(),
-                      ),
-                    ),
-                    const SizedBox(width: kElementHSpacing),
-                    ElevatedButton.icon(
-                      onPressed: _createTag,
-                      icon: const Icon(Icons.add),
-                      label: const Text('Create'),
-                    ),
-                  ],
+            child: AddTagField(),
+          ),
+        ),
+        tagGroup(
+          TagsSection.customTagsSearchGroup,
+          Icons.label,
+          customTags,
+          trailing: customTags.isEmpty
+              ? null
+              : _iconButton(
+                  'Delete All Custom Tags',
+                  Icons.delete,
+                  theme.error,
+                  _deleteAllCustomTags,
                 ),
-                const SizedBox(height: 16),
-                if (customTags.isEmpty)
-                  Padding(
-                    padding: const EdgeInsets.all(12),
-                    child: Text(
-                      'No custom tags created yet',
-                      style: TextStyle(color: widget.theme.textHint),
-                      textAlign: TextAlign.center,
-                    ),
-                  )
-                else ...[
-                  TagList(
-                    tags: customTags,
-                    theme: widget.theme,
-                    allSelected: true,
-                    onTagDeleted: (tagId) {
-                      final tag = customTags.firstWhere((t) => t.id == tagId);
-                      _deleteTag(tag.id, tag.name);
-                    },
-                    maxHeight: 300,
-                  ),
-                  const SizedBox(height: 16),
-                  Row(
-                    children: [
-                      const Spacer(),
-                      TextButton.icon(
-                        onPressed: _deleteAllCustomTags,
-                        style: TextButton.styleFrom(
-                          foregroundColor: Colors.red,
-                        ),
-                        icon: const Icon(Icons.delete_sweep, size: 18),
-                        label: const Text('Delete All Custom Tags'),
-                      ),
-                    ],
-                  ),
-                ],
-              ],
-            ),
-          ),
+          emptyText: 'No custom tags created yet',
+          onTagToggled: (tagId) {
+            final tag = customTags.firstWhere((t) => t.id == tagId);
+            _deleteTag(tag.id, tag.name);
+          },
         ),
-        // Steam tags section
-        SectionGroupEntry(
-          visible: showSteamTags,
-          builder: (position, isAlternate) => SectionGroupBox(
-            title:
-                '${TagsSection.steamTagsSearchGroup.title} (${steamTags.length})',
-            theme: widget.theme,
-            titleIcon: FontAwesomeIcons.steam.data,
-            searchQuery: widget.searchQuery,
-            isSearchMatch: isSearching,
-            groupPosition: position,
-            alternateBackground: isAlternate,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                if (steamTags.isEmpty)
-                  Padding(
-                    padding: const EdgeInsets.all(12),
-                    child: Text(
-                      '${TagsSection.steamTagsInfoSpec.label}\n\n${TagsSection.steamTagsInfoSpec.description}',
-                      style: TextStyle(color: widget.theme.textHint),
-                      textAlign: TextAlign.center,
-                    ),
-                  )
-                else ...[
-                  TagList(
-                    tags: steamTags,
-                    theme: widget.theme,
-                    allSelected: true,
-                    maxHeight: 200,
-                  ),
-                  const SizedBox(height: 16),
-                  Row(
-                    children: [
-                      const Spacer(),
-                      TextButton.icon(
-                        onPressed: _clearUnusedNonUserTags,
-                        style: TextButton.styleFrom(foregroundColor: Colors.red),
-                        icon: const Icon(Icons.delete_sweep, size: 18),
-                        label: const Text('Clear unused Steam tags'),
-                      ),
-                    ],
-                  ),
-                ],
-              ],
-            ),
-          ),
+        tagGroup(
+          TagsSection.steamTagsSearchGroup,
+          FontAwesomeIcons.steam.data,
+          steamTags,
+          trailing: steamTags.isEmpty
+              ? null
+              : _iconButton(
+                  'Clear unused Steam tags',
+                  Icons.delete,
+                  theme.error,
+                  _clearUnusedNonUserTags,
+                ),
+          emptyText:
+              '${TagsSection.steamTagsInfoSpec.label}\n\n${TagsSection.steamTagsInfoSpec.description}',
         ),
         SectionGroupEntry(
-          visible: showTagMaintenance,
+          visible:
+              TagsSection.isMaintenanceAvailable(
+                cleanupDone: legacyCleanupDone,
+                customTagNames: customTags.map((tag) => tag.name),
+              ) &&
+              matches(TagsSection.maintenanceSearchGroup),
           builder: (position, isAlternate) => SectionGroupBox(
             title: TagsSection.maintenanceSearchGroup.title,
             titleIcon: Icons.cleaning_services,
-            theme: widget.theme,
             searchQuery: widget.searchQuery,
-            isSearchMatch: isSearching,
             groupPosition: position,
             alternateBackground: isAlternate,
             child: Column(
@@ -425,18 +277,15 @@ class _TagsSectionState extends ConsumerState<TagsSection> {
               children: [
                 Text(
                   TagsSection.maintenanceInfoSpec.label,
-                  style: TextStyle(
-                    color: widget.theme.textSecondary,
-                    fontSize: 12,
-                  ),
+                  style: TextStyle(color: theme.textSecondary, fontSize: 12),
                 ),
                 const SizedBox(height: 10),
                 ElevatedButton.icon(
                   onPressed: () =>
                       _cleanupLegacyDefaultTagsOnce(legacyCustomCount),
                   style: ElevatedButton.styleFrom(
-                    backgroundColor: Colors.red,
-                    foregroundColor: Colors.white,
+                    backgroundColor: theme.secondary,
+                    foregroundColor: theme.onSecondaryText,
                     padding: const EdgeInsets.symmetric(
                       horizontal: 20,
                       vertical: 12,

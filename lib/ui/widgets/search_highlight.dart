@@ -1,0 +1,88 @@
+import 'package:material_ui/material_ui.dart';
+
+final _spaces = RegExp(r'\s+');
+
+/// The lowercase words of a settings search.
+List<String> searchWords(String query) => query
+    .toLowerCase()
+    .split(_spaces)
+    .where((word) => word.isNotEmpty)
+    .toList(growable: false);
+
+/// Whether [text] contains every word of [query], in any order.
+bool settingsSearchMatches(String query, String text) {
+  final lower = text.toLowerCase();
+  return searchWords(query).every(lower.contains);
+}
+
+/// [text] in [style], with every word of [query] marked in [highlight].
+TextSpan searchHighlightSpan(
+  String text,
+  String query,
+  TextStyle style,
+  TextStyle highlight,
+) {
+  final lower = text.toLowerCase();
+  final words = searchWords(query);
+  // Case folding that changes the length would misplace the marks.
+  if (words.isEmpty || lower.length != text.length) {
+    return TextSpan(text: text, style: style);
+  }
+  final marked = List.filled(text.length, false);
+  for (final word in words) {
+    for (var i = lower.indexOf(word); i >= 0; i = lower.indexOf(word, i + 1)) {
+      marked.fillRange(i, i + word.length, true);
+    }
+  }
+  final spans = <TextSpan>[];
+  var start = 0;
+  for (var i = 1; i <= text.length; i++) {
+    if (i < text.length && marked[i] == marked[start]) continue;
+    spans.add(
+      TextSpan(
+        text: text.substring(start, i),
+        style: marked[start] ? highlight : null,
+      ),
+    );
+    start = i;
+  }
+  return TextSpan(style: style, children: spans);
+}
+
+/// Marks a searched word: a strong [accent] tint behind the text.
+TextStyle searchMarkStyle(Color accent) =>
+    TextStyle(backgroundColor: accent.withValues(alpha: 0.35));
+
+/// The settings search, for the settings cards below it to mark a match.
+class const SettingsSearchScope({
+  super.key,
+  required final String query,
+  required super.child,
+}) extends InheritedWidget {
+  /// The search, or empty outside the settings page.
+  static String queryOf(BuildContext context) =>
+      context
+          .dependOnInheritedWidgetOfExactType<SettingsSearchScope>()
+          ?.query ??
+      '';
+
+  @override
+  bool updateShouldNotify(SettingsSearchScope oldWidget) =>
+      query != oldWidget.query;
+}
+
+/// Fades a settings search match in, holds it while it matches, and fades
+/// it out without unmounting it.
+class const SearchHighlight({
+  super.key,
+  required final String query,
+  required final Widget Function(BuildContext context, double value) builder,
+}) extends StatelessWidget {
+  @override
+  Widget build(BuildContext context) => TweenAnimationBuilder<double>(
+    tween: Tween(end: query.trim().isEmpty ? 0 : 1),
+    duration: const Duration(milliseconds: 200),
+    curve: Curves.easeOutCubic,
+    builder: (context, value, _) => builder(context, value),
+  );
+}

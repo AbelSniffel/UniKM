@@ -1,270 +1,244 @@
 /// Toast notification system
-/// Matches the original Python notification system with 7 types and 6 positions
 library;
 
 import 'dart:async';
-import 'dart:collection';
 import 'dart:math' as math;
 
-import 'package:flutter/material.dart';
+import 'package:clock/clock.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:flutter/rendering.dart';
 import 'package:uuid/uuid.dart';
-import 'package:flutter_animate/flutter_animate.dart';
 
 import '../../core/theme/app_theme.dart';
 import '../../core/constants/app_constants.dart';
+import 'tinted_card.dart';
 
-/// Notification types
-enum NotificationType { success, error, warning, info, update, download, steam }
+/// Notification types: the [label] a toast titles itself with when it has
+/// no title, its [icon], and how long it stays ([dismissAfter]; zero keeps
+/// update and progress/task notifications).
+enum NotificationType(
+  final String label,
+  final IconData icon,
+  final Duration dismissAfter,
+) {
+  success('Done', Icons.check_circle_outline, Duration(seconds: 5)),
+  error('Error', Icons.error_outline, Duration(seconds: 7)),
+  warning('Warning', Icons.warning_amber_outlined, Duration(seconds: 6)),
+  info('Info', Icons.info_outline, Duration(seconds: 5)),
+  update('Update', Icons.update, Duration.zero),
+  download('Download', Icons.download, Duration.zero),
+  steam('Steam', Icons.cloud_download_outlined, Duration.zero),
+}
 
-/// Notification positions
-enum NotificationPosition {
-  topLeft,
-  topCenter,
-  topRight,
-  bottomLeft,
-  bottomCenter,
-  bottomRight,
+/// How a notification's main action is drawn. [text] sits beside the
+/// progress or under the message; the others fill the toast's width.
+enum NotificationActionStyle() {
+  text,
+  outlined,
+  elevated,
 }
 
 /// Notification data
-class AppNotification {
-  AppNotification({
-    String? id,
-    required this.message,
-    required this.type,
-    this.title,
-    this.progress,
-    this.onTap,
-    this.actionLabel,
-    this.onAction,
-    this.secondaryActionLabel,
-    this.onSecondaryAction,
-    this.isDismissing = false,
-  }) : id = id ?? const Uuid().v4();
+class AppNotification({
+  String? id,
+  required final String message,
+  required final NotificationType type,
+  final String? title,
+  final double? progress,
+
+  /// The large figure beside [progress], such as a count while fetching;
+  /// without it the toast shows the percentage. Cleared with the progress.
+  final String? progressLabel,
+  final VoidCallback? onTap,
+  final String? actionLabel,
+  final VoidCallback? onAction,
+  final NotificationActionStyle actionStyle = NotificationActionStyle.text,
+
+  /// Draws a text action as this icon, with [actionLabel] as its
+  /// accessibility label.
+  final IconData? actionIcon,
+  final String? secondaryActionLabel,
+  final VoidCallback? onSecondaryAction,
+  final bool isDismissing = false,
+
+  /// When false the user cannot close the notification; it stays until the
+  /// task that owns it completes or dismisses it.
+  final bool dismissible = true,
+
+  /// When the scheduled auto-dismiss started and how long it lasts, for the
+  /// toast's countdown line; null while the notification stays.
+  final ({DateTime start, Duration length})? autoDismiss,
+}) {
+  this : id = id ?? const Uuid().v4();
 
   final String id;
-  final String message;
-  final NotificationType type;
-  final String? title;
-  final double? progress;
-  final VoidCallback? onTap;
-  final String? actionLabel;
-  final VoidCallback? onAction;
-  final String? secondaryActionLabel;
-  final VoidCallback? onSecondaryAction;
-  final bool isDismissing;
-
   AppNotification copyWith({
     String? message,
     NotificationType? type,
     String? title,
     double? progress,
-    VoidCallback? onTap,
+    String? progressLabel,
     String? actionLabel,
     VoidCallback? onAction,
-    String? secondaryActionLabel,
-    VoidCallback? onSecondaryAction,
+    NotificationActionStyle? actionStyle,
     bool clearProgress = false,
-    bool clearOnTap = false,
     bool clearAction = false,
     bool clearSecondaryAction = false,
     bool? isDismissing,
-  }) {
-    return AppNotification(
-      id: id,
-      message: message ?? this.message,
-      type: type ?? this.type,
-      title: title ?? this.title,
-      progress: clearProgress ? null : (progress ?? this.progress),
-      onTap: clearOnTap ? null : (onTap ?? this.onTap),
-      actionLabel: clearAction ? null : (actionLabel ?? this.actionLabel),
-      onAction: clearAction ? null : (onAction ?? this.onAction),
-      secondaryActionLabel: clearSecondaryAction
-          ? null
-          : (secondaryActionLabel ?? this.secondaryActionLabel),
-      onSecondaryAction: clearSecondaryAction
-          ? null
-          : (onSecondaryAction ?? this.onSecondaryAction),
-      isDismissing: isDismissing ?? this.isDismissing,
-    );
-  }
+    bool? dismissible,
+    ({DateTime start, Duration length})? autoDismiss,
+    bool clearAutoDismiss = false,
+  }) => AppNotification(
+    id: id,
+    message: message ?? this.message,
+    type: type ?? this.type,
+    title: title ?? this.title,
+    progress: clearProgress ? null : (progress ?? this.progress),
+    progressLabel: clearProgress ? null : (progressLabel ?? this.progressLabel),
+    onTap: onTap,
+    actionLabel: clearAction ? null : (actionLabel ?? this.actionLabel),
+    onAction: clearAction ? null : (onAction ?? this.onAction),
+    actionStyle: clearAction
+        ? NotificationActionStyle.text
+        : (actionStyle ?? this.actionStyle),
+    actionIcon: clearAction ? null : actionIcon,
+    secondaryActionLabel: clearSecondaryAction ? null : secondaryActionLabel,
+    onSecondaryAction: clearSecondaryAction ? null : onSecondaryAction,
+    isDismissing: isDismissing ?? this.isDismissing,
+    dismissible: dismissible ?? this.dismissible,
+    autoDismiss: clearAutoDismiss ? null : (autoDismiss ?? this.autoDismiss),
+  );
 }
 
 /// Handle for a notification that can be updated/dismissed.
-class NotificationHandle {
-  NotificationHandle(this._manager, this.id);
-
-  final NotificationManager _manager;
-  final String id;
-
+class NotificationHandle(final NotificationManager _manager, final String id) {
   void update({
     String? message,
     NotificationType? type,
     String? title,
     double? progress,
+    String? progressLabel,
     String? actionLabel,
     VoidCallback? onAction,
-    String? secondaryActionLabel,
-    VoidCallback? onSecondaryAction,
+    NotificationActionStyle? actionStyle,
     bool clearProgress = false,
     bool clearAction = false,
     bool clearSecondaryAction = false,
     Duration? autoDismissAfter,
-  }) {
-    _manager.update(
-      id,
+    bool? dismissible,
+  }) => _manager._update(
+    id,
+    (notification) => notification.copyWith(
       message: message,
       type: type,
       title: title,
       progress: progress,
+      progressLabel: progressLabel,
       actionLabel: actionLabel,
       onAction: onAction,
-      secondaryActionLabel: secondaryActionLabel,
-      onSecondaryAction: onSecondaryAction,
+      actionStyle: actionStyle,
       clearProgress: clearProgress,
       clearAction: clearAction,
       clearSecondaryAction: clearSecondaryAction,
-      autoDismissAfter: autoDismissAfter,
-    );
-  }
+      dismissible: dismissible,
+    ),
+    autoDismissAfter: autoDismissAfter,
+  );
 
-  void setProgress(double progress) {
-    update(progress: progress);
-  }
+  void setProgress(double progress) => update(progress: progress);
 
-  void completeSuccess(String message, {String? title}) {
-    _manager.update(
-      id,
+  void completeSuccess(String message, {String? title}) =>
+      _complete(message, NotificationType.success, title: title);
+
+  void completeError(String message, {String? title}) =>
+      _complete(message, NotificationType.error, title: title);
+
+  void _complete(String message, NotificationType type, {String? title}) {
+    update(
       message: message,
-      type: NotificationType.success,
+      type: type,
       title: title,
       clearProgress: true,
       clearAction: true,
       clearSecondaryAction: true,
-      autoDismissAfter: NotificationManager.defaultDuration(
-        NotificationType.success,
-      ),
+      autoDismissAfter: type.dismissAfter,
+      dismissible: true,
     );
   }
 
-  void completeError(String message, {String? title}) {
-    _manager.update(
-      id,
-      message: message,
-      type: NotificationType.error,
-      title: title,
-      clearProgress: true,
-      clearAction: true,
-      clearSecondaryAction: true,
-      autoDismissAfter: NotificationManager.defaultDuration(
-        NotificationType.error,
-      ),
-    );
-  }
-
-  void dismiss() {
-    _manager.dismiss(id);
-  }
+  void dismiss() => _manager.dismiss(id);
 }
 
 /// Notification manager singleton
-class NotificationManager {
-  NotificationManager._();
-
+class NotificationManager._() {
   static final NotificationManager instance = NotificationManager._();
 
   static const Duration dismissAnimationDuration = Duration(milliseconds: 200);
 
-  final _notifications = Queue<AppNotification>();
+  final _notifications = <AppNotification>[];
   final Map<String, Timer> _dismissTimers = <String, Timer>{};
   final Map<String, Timer> _removeTimers = <String, Timer>{};
+
+  /// How far each paused auto-dismiss had run when it was paused.
+  final Map<String, Duration> _pausedElapsed = <String, Duration>{};
   final _controller = StreamController<List<AppNotification>>.broadcast();
-
-  bool _enabled = true;
-  bool get enabled => _enabled;
-
-  void setEnabled(bool enabled) {
-    _enabled = enabled;
-    if (!enabled) {
-      dismissAll();
-    }
-  }
 
   Stream<List<AppNotification>> get notifications => _controller.stream;
   List<AppNotification> get currentNotifications => _notifications.toList();
-
-  NotificationPosition _position = NotificationPosition.topRight;
-  NotificationPosition get position => _position;
-
-  void setPosition(NotificationPosition position) {
-    _position = position;
-  }
-
-  static Duration defaultDuration(NotificationType type) {
-    // Match UniKM-Sonnet defaults.
-    switch (type) {
-      case NotificationType.success:
-        return const Duration(milliseconds: 5000);
-      case NotificationType.error:
-        return const Duration(milliseconds: 7000);
-      case NotificationType.warning:
-        return const Duration(milliseconds: 6000);
-      case NotificationType.info:
-        return const Duration(milliseconds: 5000);
-      case NotificationType.update:
-        return Duration.zero; // No auto-hide
-      case NotificationType.download:
-        return Duration.zero; // Progress/task
-      case NotificationType.steam:
-        return Duration.zero; // Progress/task
-    }
-  }
 
   NotificationHandle showHandle({
     required String message,
     NotificationType type = NotificationType.info,
     String? title,
     double? progress,
+    String? progressLabel,
     VoidCallback? onTap,
     String? actionLabel,
     VoidCallback? onAction,
+    NotificationActionStyle? actionStyle,
+    IconData? actionIcon,
     String? secondaryActionLabel,
     VoidCallback? onSecondaryAction,
     bool persistent = false,
     bool dedupe = true,
+    bool dismissible = true,
     Duration? autoDismissAfter,
   }) {
-    if (!_enabled) {
-      return NotificationHandle(this, 'disabled');
-    }
+    final existing = dedupe
+        ? _notifications
+              .where((n) => n.message == message && n.type == type)
+              .firstOrNull
+        : null;
+    if (existing != null) return NotificationHandle(this, existing.id);
 
-    if (dedupe &&
-        _notifications.any((n) => n.message == message && n.type == type)) {
-      final existing = _notifications.firstWhere(
-        (n) => n.message == message && n.type == type,
-      );
-      return NotificationHandle(this, existing.id);
-    }
-
+    final dismissAfter = autoDismissAfter ?? type.dismissAfter;
+    final autoDismisses =
+        !persistent && progress == null && dismissAfter != Duration.zero;
     final notification = AppNotification(
       message: message,
       type: type,
       title: title,
       progress: progress,
+      progressLabel: progressLabel,
       onTap: onTap,
       actionLabel: actionLabel,
       onAction: onAction,
+      actionStyle: actionStyle ?? NotificationActionStyle.text,
+      actionIcon: actionIcon,
       secondaryActionLabel: secondaryActionLabel,
       onSecondaryAction: onSecondaryAction,
-      isDismissing: false,
+      dismissible: dismissible,
+      autoDismiss: autoDismisses
+          ? (start: clock.now(), length: dismissAfter)
+          : null,
     );
 
     _notifications.add(notification);
     _controller.add(_notifications.toList());
 
-    final shouldAutoDismiss = !persistent && progress == null;
-    final dismissAfter = autoDismissAfter ?? defaultDuration(type);
-    if (shouldAutoDismiss && dismissAfter != Duration.zero) {
+    if (autoDismisses) {
       _dismissTimers[notification.id]?.cancel();
       _dismissTimers[notification.id] = Timer(
         dismissAfter,
@@ -275,115 +249,87 @@ class NotificationManager {
     return NotificationHandle(this, notification.id);
   }
 
-  void show({
-    required String message,
-    NotificationType type = NotificationType.info,
-    String? title,
-    double? progress,
-    VoidCallback? onTap,
-  }) {
-    showHandle(
-      message: message,
-      type: type,
-      title: title,
-      progress: progress,
-      onTap: onTap,
-    );
-  }
-
-  /// Start a sticky "task" notification that stays until completed.
-  NotificationHandle beginTask(
-    String message, {
-    NotificationType type = NotificationType.info,
-    String? title,
-    double? progress,
-    String? actionLabel,
-    VoidCallback? onAction,
-  }) {
-    return showHandle(
-      message: message,
-      type: type,
-      title: title,
-      progress: progress,
-      actionLabel: actionLabel,
-      onAction: onAction,
-      persistent: true,
-      dedupe: false,
-    );
-  }
-
-  void update(
-    String id, {
-    String? message,
-    NotificationType? type,
-    String? title,
-    double? progress,
-    String? actionLabel,
-    VoidCallback? onAction,
-    String? secondaryActionLabel,
-    VoidCallback? onSecondaryAction,
-    bool clearProgress = false,
-    bool clearAction = false,
-    bool clearSecondaryAction = false,
+  /// Applies [change] to a shown notification. A new [autoDismissAfter]
+  /// restarts its countdown once it no longer shows progress.
+  void _update(
+    String id,
+    AppNotification Function(AppNotification) change, {
     Duration? autoDismissAfter,
   }) {
-    final list = _notifications.toList(growable: false);
-    final index = list.indexWhere((n) => n.id == id);
+    final index = _notifications.indexWhere((n) => n.id == id);
     if (index == -1) return;
 
-    final old = list[index];
-    final updated = AppNotification(
-      id: id,
-      message: message ?? old.message,
-      type: type ?? old.type,
-      title: title ?? old.title,
-      progress: clearProgress ? null : (progress ?? old.progress),
-      onTap: old.onTap,
-      actionLabel: clearAction ? null : (actionLabel ?? old.actionLabel),
-      onAction: clearAction ? null : (onAction ?? old.onAction),
-        secondaryActionLabel: clearSecondaryAction
-          ? null
-          : (secondaryActionLabel ?? old.secondaryActionLabel),
-        onSecondaryAction: clearSecondaryAction
-          ? null
-          : (onSecondaryAction ?? old.onSecondaryAction),
-      isDismissing: old.isDismissing,
-    );
-
-    _notifications
-      ..clear()
-      ..addAll(list.take(index))
-      ..add(updated)
-      ..addAll(list.skip(index + 1));
-
+    final changed = change(_notifications[index]);
+    final reschedules =
+        autoDismissAfter != null &&
+        autoDismissAfter != Duration.zero &&
+        changed.progress == null;
+    _notifications[index] = autoDismissAfter == null
+        ? changed
+        : changed.copyWith(
+            autoDismiss: reschedules
+                ? (start: clock.now(), length: autoDismissAfter)
+                : null,
+            clearAutoDismiss: !reschedules,
+          );
     _controller.add(_notifications.toList());
 
     // Reschedule auto-dismiss if requested and it's no longer a task.
     if (autoDismissAfter != null) {
       _dismissTimers[id]?.cancel();
-      if (autoDismissAfter != Duration.zero && updated.progress == null) {
+      if (reschedules && _pausedElapsed.containsKey(id)) {
+        // Still hovered: the new countdown starts when the pointer leaves.
+        _pausedElapsed[id] = Duration.zero;
+      } else if (reschedules) {
         _dismissTimers[id] = Timer(autoDismissAfter, () => dismiss(id));
       }
     }
   }
 
+  /// Holds a notification's auto-dismiss, for example while it is hovered.
+  void pauseAutoDismiss(String id) {
+    final notification = _notifications.where((n) => n.id == id).firstOrNull;
+    final schedule = notification?.autoDismiss;
+    if (schedule == null ||
+        notification!.isDismissing ||
+        _pausedElapsed.containsKey(id)) {
+      return;
+    }
+    _dismissTimers.remove(id)?.cancel();
+    _pausedElapsed[id] = clock.now().difference(schedule.start);
+  }
+
+  /// Carries on a paused auto-dismiss for the time it had left.
+  void resumeAutoDismiss(String id) {
+    final elapsed = _pausedElapsed.remove(id);
+    final index = _notifications.indexWhere((n) => n.id == id);
+    if (elapsed == null || index == -1) return;
+    final schedule = _notifications[index].autoDismiss;
+    if (schedule == null) return;
+    // Moving the start keeps the countdown line where it stopped.
+    _notifications[index] = _notifications[index].copyWith(
+      autoDismiss: (
+        start: clock.now().subtract(elapsed),
+        length: schedule.length,
+      ),
+    );
+    _controller.add(_notifications.toList());
+    final remaining = schedule.length - elapsed;
+    _dismissTimers[id] = Timer(
+      remaining.isNegative ? Duration.zero : remaining,
+      () => dismiss(id),
+    );
+  }
+
   void dismiss(String id) {
     _dismissTimers.remove(id)?.cancel();
+    _pausedElapsed.remove(id);
     if (_removeTimers.containsKey(id)) return;
 
-    final list = _notifications.toList(growable: false);
-    final index = list.indexWhere((n) => n.id == id);
-    if (index == -1) return;
+    final index = _notifications.indexWhere((n) => n.id == id);
+    if (index == -1 || _notifications[index].isDismissing) return;
 
-    final old = list[index];
-    if (old.isDismissing) return;
-
-    final updated = old.copyWith(isDismissing: true);
-    _notifications
-      ..clear()
-      ..addAll(list.take(index))
-      ..add(updated)
-      ..addAll(list.skip(index + 1));
+    _notifications[index] = _notifications[index].copyWith(isDismissing: true);
     _controller.add(_notifications.toList());
 
     _removeTimers[id] = Timer(dismissAnimationDuration, () {
@@ -394,38 +340,47 @@ class NotificationManager {
   }
 
   void dismissAll() {
-    for (final t in _dismissTimers.values) {
-      t.cancel();
+    for (final timer in [..._dismissTimers.values, ..._removeTimers.values]) {
+      timer.cancel();
     }
     _dismissTimers.clear();
-    for (final t in _removeTimers.values) {
-      t.cancel();
-    }
     _removeTimers.clear();
+    _pausedElapsed.clear();
     _notifications.clear();
     _controller.add(_notifications.toList());
   }
 
-  void success(String message, {String? title}) {
-    showHandle(message: message, type: NotificationType.success, title: title);
-  }
+  void success(String message, {String? title}) => showHandle(
+    message: message,
+    type: NotificationType.success,
+    title: title,
+  );
 
-  void error(String message, {String? title}) {
-    showHandle(message: message, type: NotificationType.error, title: title);
-  }
+  void error(
+    String message, {
+    String? title,
+    String? actionLabel,
+    VoidCallback? onAction,
+    IconData? actionIcon,
+  }) => showHandle(
+    message: message,
+    type: NotificationType.error,
+    title: title,
+    actionLabel: actionLabel,
+    onAction: onAction,
+    actionIcon: actionIcon,
+  );
 
-  void warning(String message, {String? title, Duration? autoDismissAfter}) {
-    showHandle(
-      message: message,
-      type: NotificationType.warning,
-      title: title,
-      autoDismissAfter: autoDismissAfter,
-    );
-  }
+  void warning(String message, {String? title, Duration? autoDismissAfter}) =>
+      showHandle(
+        message: message,
+        type: NotificationType.warning,
+        title: title,
+        autoDismissAfter: autoDismissAfter,
+      );
 
-  void info(String message, {String? title}) {
-    showHandle(message: message, type: NotificationType.info, title: title);
-  }
+  void info(String message, {String? title}) =>
+      showHandle(message: message, title: title);
 
   void dispose() {
     dismissAll();
@@ -433,382 +388,412 @@ class NotificationManager {
   }
 }
 
-/// Notification overlay widget
-class NotificationOverlay extends StatelessWidget {
-  const NotificationOverlay({
-    super.key,
-    required this.theme,
-    this.position = NotificationPosition.topRight,
-  });
+/// Shows notifications above [child], the app's navigator, so they stay
+/// readable and usable over a dialog and its backdrop.
+class const NotificationHost({super.key, required final Widget child})
+    extends StatelessWidget {
+  @override
+  Widget build(BuildContext context) =>
+      _NotificationHostStack(children: [child, const NotificationOverlay()]);
+}
 
-  final AppThemeData theme;
-  final NotificationPosition position;
+/// The widget inspector picks the smallest widget under the pointer from
+/// every layer, so a toast always lost to the page beneath it. In debug
+/// builds, while the inspector selects, the page is hidden from its search
+/// where the pointer is over the notifications.
+class const _NotificationHostStack({required super.children}) extends Stack {
+  this : super(fit: StackFit.expand);
 
   @override
-  Widget build(BuildContext context) {
-    // Simplified overlay - just returns empty positioned widget if no notifications
-    return StreamBuilder<List<AppNotification>>(
-      stream: NotificationManager.instance.notifications,
-      initialData: const [],
-      builder: (context, snapshot) {
-        final notifications = snapshot.data ?? [];
+  RenderStack createRenderObject(BuildContext context) =>
+      _RenderNotificationHostStack(textDirection: Directionality.of(context));
+}
 
-        if (notifications.isEmpty) {
-          return const SizedBox.shrink();
-        }
+class _RenderNotificationHostStack({super.textDirection}) extends RenderStack {
+  this : super(fit: StackFit.expand);
 
-        return Positioned(
-          top: _isTop ? 16 : null,
-          bottom: _isTop ? null : 16,
-          left: _isLeft ? 16 : null,
-          right: _isRight ? 16 : null,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: _getCrossAxisAlignment(),
-            children: notifications.take(5).map((n) {
-              return NotificationToast(
-                key: ValueKey(n.id),
-                notification: n,
-                theme: theme,
-                onDismiss: () => NotificationManager.instance.dismiss(n.id),
-              );
-            }).toList(),
-          ),
-        );
-      },
-    );
+  /// The last pointer position, which the inspector selects at.
+  Offset? _pointer;
+
+  void _trackPointer(PointerEvent event) => _pointer = event.position;
+
+  @override
+  void attach(PipelineOwner owner) {
+    super.attach(owner);
+    if (kDebugMode) {
+      GestureBinding.instance.pointerRouter.addGlobalRoute(_trackPointer);
+    }
   }
 
-  bool get _isTop =>
-      position == NotificationPosition.topLeft ||
-      position == NotificationPosition.topCenter ||
-      position == NotificationPosition.topRight;
+  @override
+  void detach() {
+    if (kDebugMode) {
+      GestureBinding.instance.pointerRouter.removeGlobalRoute(_trackPointer);
+    }
+    super.detach();
+  }
 
-  bool get _isLeft =>
-      position == NotificationPosition.topLeft ||
-      position == NotificationPosition.bottomLeft;
+  bool get _pointerOverNotifications {
+    final pointer = _pointer;
+    final notifications = lastChild;
+    if (pointer == null || notifications == null || childCount < 2) {
+      return false;
+    }
+    final data = notifications.parentData! as StackParentData;
+    // Without notifications the overlay is an unpositioned empty box.
+    return data.isPositioned &&
+        (data.offset & notifications.size).contains(globalToLocal(pointer));
+  }
 
-  bool get _isRight =>
-      position == NotificationPosition.topRight ||
-      position == NotificationPosition.bottomRight;
-
-  CrossAxisAlignment _getCrossAxisAlignment() {
-    if (_isLeft) return CrossAxisAlignment.start;
-    if (_isRight) return CrossAxisAlignment.end;
-    return CrossAxisAlignment.center;
+  @override
+  List<DiagnosticsNode> debugDescribeChildren() {
+    final children = super.debugDescribeChildren();
+    if (!WidgetsBinding.instance.debugShowWidgetInspectorOverride ||
+        !_pointerOverNotifications) {
+      return children;
+    }
+    return [
+      firstChild!.toDiagnosticsNode(
+        name: 'page under the notifications',
+        style: DiagnosticsTreeStyle.offstage,
+      ),
+      ...children.skip(1),
+    ];
   }
 }
 
-/// Individual notification toast widget.
-///
-/// Implemented as a [StatefulWidget] so that Flutter preserves this widget's
-/// subtree state (including the [flutter_animate] [Animate] state that drives
-/// the entry animation) when the notification list shifts after a toast above
-/// this one is dismissed.  Without this, every rebuild would replay the slide-
-/// in animation on the topmost remaining notification.
-class NotificationToast extends StatefulWidget {
-  const NotificationToast({
-    super.key,
-    required this.notification,
-    required this.theme,
-    required this.onDismiss,
-  });
+/// Notification overlay widget: the toasts, stacked at the top right.
+class const NotificationOverlay({super.key}) extends StatelessWidget {
+  /// How many notifications show at once; newer ones wait their turn.
+  static const maxVisible = 8;
 
-  final AppNotification notification;
-  final AppThemeData theme;
-  final VoidCallback onDismiss;
+  // Without notifications this is an empty box rather than a Positioned.
+  @override
+  Widget build(BuildContext context) => StreamBuilder<List<AppNotification>>(
+    stream: NotificationManager.instance.notifications,
+    initialData: const [],
+    builder: (context, snapshot) {
+      final notifications = snapshot.data ?? [];
+      if (notifications.isEmpty) return const SizedBox.shrink();
 
+      return Positioned(
+        top: 16,
+        right: 16,
+        // A full stack on a short window scrolls instead of overflowing.
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: math.max(0, MediaQuery.sizeOf(context).height - 32),
+          ),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                for (final n in notifications.take(maxVisible))
+                  NotificationToast(
+                    key: ValueKey(n.id),
+                    notification: n,
+                    onDismiss: () => NotificationManager.instance.dismiss(n.id),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      );
+    },
+  );
+}
+
+/// Individual notification toast. Its keyed state retains the entry animation
+/// and drag position when other notifications are dismissed or updated.
+class const NotificationToast({
+  super.key,
+  required final AppNotification notification,
+  required final VoidCallback onDismiss,
+}) extends StatefulWidget {
   @override
   State<NotificationToast> createState() => _NotificationToastState();
 }
 
-class _NotificationToastState extends State<NotificationToast> {
-  double _dragOffset = 0.0;
+class _NotificationToastState extends State<NotificationToast>
+    with SingleTickerProviderStateMixin {
+  Offset _drag = Offset.zero;
+
+  /// The axis a swipe locks onto with its first movement.
+  Axis? _axis;
+
+  /// The way a swipe threw the toast, for its exit; a tap exits rightwards.
+  Offset _exitDirection = const Offset(1, 0);
+
+  /// Runs the countdown fill while an auto-dismiss is scheduled.
+  late final _countdown = AnimationController(vsync: this);
+
+  @override
+  void initState() {
+    super.initState();
+    _startCountdown();
+  }
+
+  @override
+  void didUpdateWidget(NotificationToast oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.notification.autoDismiss != widget.notification.autoDismiss) {
+      _startCountdown();
+    }
+  }
+
+  @override
+  void dispose() {
+    _countdown.dispose();
+    super.dispose();
+  }
+
+  void _startCountdown() {
+    final schedule = widget.notification.autoDismiss;
+    if (schedule == null) {
+      _countdown.stop();
+      return;
+    }
+    final elapsed = clock.now().difference(schedule.start);
+    _countdown
+      ..duration = schedule.length
+      ..value = elapsed.inMicroseconds / schedule.length.inMicroseconds
+      ..forward();
+  }
 
   bool get _isMobileTarget {
     final platform = Theme.of(context).platform;
-    return platform == TargetPlatform.android ||
-        platform == TargetPlatform.iOS;
+    return platform == TargetPlatform.android || platform == TargetPlatform.iOS;
   }
 
   @override
   Widget build(BuildContext context) {
     final notification = widget.notification;
-    final theme = widget.theme;
     final viewportWidth = MediaQuery.sizeOf(context).width;
-    // Keep the same 16px overlay inset on both sides when shrinking on
-    // narrow screens, so left/right edge gaps remain symmetrical.
-    final responsiveMaxWidth = math.min(380.0, math.max(0.0, viewportWidth - 32));
-    final responsiveMinWidth = responsiveMaxWidth >= 280 ? 280.0 : 0.0;
+    final maxWidth = math.min(380.0, math.max(0.0, viewportWidth - 32));
     final useSizeCollapse = !_isMobileTarget;
-    final dismissOffset = _isMobileTarget
-        ? const Offset(0.05, 0)
-        : const Offset(0.2, 0);
-    return AnimatedSize(
-      duration: useSizeCollapse
-          ? NotificationManager.dismissAnimationDuration
-          : Duration.zero,
-      curve: Curves.easeInOutCubic,
+    final dismissOffset = _exitDirection * (_isMobileTarget ? 0.05 : 0.2);
+    final child = Align(
       alignment: Alignment.topCenter,
-      child: Align(
-        alignment: Alignment.topCenter,
-        heightFactor:
-            notification.isDismissing && useSizeCollapse ? 0 : 1,
-        child: Padding(
-          padding: const EdgeInsets.only(bottom: 8),
-          child: Transform.translate(
-            offset: Offset(_dragOffset, 0),
-            child: AnimatedOpacity(
+      heightFactor: notification.isDismissing && useSizeCollapse ? 0 : 1,
+      child: Padding(
+        padding: const EdgeInsets.only(bottom: 8),
+        child: Transform.translate(
+          offset: _drag,
+          child: AnimatedOpacity(
+            duration: NotificationManager.dismissAnimationDuration,
+            opacity: notification.isDismissing ? 0 : 1,
+            curve: Curves.easeIn,
+            child: AnimatedSlide(
               duration: NotificationManager.dismissAnimationDuration,
-              opacity: notification.isDismissing ? 0 : 1,
+              offset: notification.isDismissing ? dismissOffset : Offset.zero,
               curve: Curves.easeIn,
-              child: AnimatedSlide(
-                duration: NotificationManager.dismissAnimationDuration,
-                offset: notification.isDismissing
-                    ? dismissOffset
-                    : Offset.zero,
-                curve: Curves.easeIn,
-                child:
-                    GestureDetector(
-                          onTap: () {
-                            notification.onTap?.call();
-                            widget.onDismiss();
-                          },
-                          onHorizontalDragUpdate: (details) {
-                            if (!notification.isDismissing) {
-                              setState(() {
-                                _dragOffset = (_dragOffset + details.delta.dx)
-                                    .clamp(0.0, double.infinity);
-                              });
-                            }
-                          },
-                          onHorizontalDragEnd: (details) {
-                            if (_dragOffset >= 40.0) {
-                              widget.onDismiss();
-                            } else {
-                              setState(() => _dragOffset = 0.0);
-                            }
-                          },
-                          child: Container(
-                            constraints: BoxConstraints(
-                              maxWidth: responsiveMaxWidth,
-                              minWidth: responsiveMinWidth,
-                            ),
-                            decoration: BoxDecoration(
-                              color: theme.background.withValues(alpha: 0.93),
-                              borderRadius: BorderRadius.circular(
-                                theme.cornerRadius,
-                              ),
-                              border: Border.all(
-                                color: _getTypeColor().withValues(alpha: 0.3),
-                              ),
-                              boxShadow: [
-                                BoxShadow(
-                                  color: Colors.black.withValues(alpha: 0.2),
-                                  blurRadius: 12,
-                                  offset: const Offset(0, 4),
-                                ),
-                              ],
-                            ),
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              crossAxisAlignment: CrossAxisAlignment.stretch,
-                              children: [
-                                Padding(
-                                  padding: const EdgeInsets.all(10),
-                                  child: Row(
-                                    children: [
-                                      _buildIcon(),
-                                      const SizedBox(width: 12),
-                                      Expanded(
-                                        child: Column(
-                                          crossAxisAlignment:
-                                              CrossAxisAlignment.start,
-                                          children: [
-                                            if (notification.title != null)
-                                              Text(
-                                                notification.title!,
-                                                style: TextStyle(
-                                                  color: theme.textPrimary,
-                                                  fontWeight: FontWeight.w600,
-                                                ),
-                                              ),
-                                            Text(
-                                              notification.message,
-                                              style: TextStyle(
-                                                color:
-                                                    notification.title != null
-                                                    ? theme.textSecondary
-                                                    : theme.textPrimary,
-                                              ),
-                                            ),
-                                          ],
-                                        ),
-                                      ),
-                                      IconButton(
-                                        icon: Icon(
-                                          Icons.close,
-                                          size: 18,
-                                          color: theme.textHint,
-                                        ),
-                                        onPressed: widget.onDismiss,
-                                        padding: EdgeInsets.zero,
-                                        constraints: const BoxConstraints(
-                                          minWidth: 24,
-                                          minHeight: 24,
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                                if (notification.progress == null &&
-                                    ((notification.actionLabel != null &&
-                                            notification.onAction != null) ||
-                                        (notification.secondaryActionLabel !=
-                                                null &&
-                                            notification.onSecondaryAction !=
-                                                null)))
-                                  Padding(
-                                    padding: const EdgeInsets.fromLTRB(
-                                      10,
-                                      0,
-                                      10,
-                                      6,
-                                    ),
-                                    child: Align(
-                                      alignment: Alignment.centerRight,
-                                      child: Wrap(
-                                        spacing: 6,
-                                        children: [
-                                          if (notification.actionLabel != null &&
-                                              notification.onAction != null)
-                                            TextButton(
-                                              onPressed: notification.onAction,
-                                              child: Text(
-                                                notification.actionLabel!,
-                                              ),
-                                            ),
-                                          if (notification.secondaryActionLabel !=
-                                                  null &&
-                                              notification.onSecondaryAction !=
-                                                  null)
-                                            TextButton(
-                                              onPressed: notification
-                                                  .onSecondaryAction,
-                                              child: Text(
-                                                notification
-                                                    .secondaryActionLabel!,
-                                              ),
-                                            ),
-                                        ],
-                                      ),
-                                    ),
-                                  ),
-                                if (notification.progress != null)
-                                  Padding(
-                                    padding: const EdgeInsets.fromLTRB(
-                                      10,
-                                      0,
-                                      10,
-                                      6,
-                                    ),
-                                    child: Row(
-                                      children: [
-                                        Expanded(
-                                          child: AppLinearProgressBar(
-                                            theme: theme,
-                                            value: notification.progress,
-                                            label:
-                                                '${_progressPercent(notification.progress)}%',
-                                          ),
-                                        ),
-                                        if (notification.actionLabel != null &&
-                                            notification.onAction != null) ...[
-                                          const SizedBox(width: kElementHSpacing),
-                                          TextButton(
-                                            onPressed: notification.onAction,
-                                            child: Text(
-                                              notification.actionLabel!,
-                                            ),
-                                          ),
-                                        ],
-                                      ],
-                                    ),
-                                  ),
-                              ],
-                            ),
-                          ),
-                        )
-                        .animate()
-                        .fadeIn(duration: const Duration(milliseconds: 200))
-                        .slideX(
-                          begin: 0.3,
-                          end: 0,
-                          duration: const Duration(milliseconds: 200),
-                          curve: Curves.easeOut,
+              child: TweenAnimationBuilder<double>(
+                tween: Tween(begin: 0, end: 1),
+                duration: const Duration(milliseconds: 200),
+                builder: (context, value, child) => FractionalTranslation(
+                  translation: Offset(
+                    0.3 * (1 - Curves.easeOut.transform(value)),
+                    0,
+                  ),
+                  child: Opacity(opacity: value, child: child),
+                ),
+                child: GestureDetector(
+                  onTap: () {
+                    notification.onTap?.call();
+                    if (notification.dismissible) widget.onDismiss();
+                  },
+                  // Swiping in any direction, along whichever axis it
+                  // starts on, dismisses; a short one springs back.
+                  // From the touch, so the first update carries the
+                  // movement that started the swipe.
+                  dragStartBehavior: DragStartBehavior.down,
+                  onPanStart: (_) => _axis = null,
+                  onPanUpdate: (details) {
+                    if (!notification.dismissible ||
+                        notification.isDismissing) {
+                      return;
+                    }
+                    final delta = details.delta;
+                    _axis ??= delta.dx.abs() >= delta.dy.abs()
+                        ? Axis.horizontal
+                        : Axis.vertical;
+                    setState(
+                      () => _drag += _axis == Axis.horizontal
+                          ? Offset(delta.dx, 0)
+                          : Offset(0, delta.dy),
+                    );
+                  },
+                  onPanEnd: (details) {
+                    if (notification.dismissible && _drag.distance >= 40.0) {
+                      // Locked to one axis, so this points along it.
+                      setState(
+                        () => _exitDirection = Offset(
+                          _drag.dx.sign,
+                          _drag.dy.sign,
                         ),
+                      );
+                      widget.onDismiss();
+                    } else {
+                      setState(() => _drag = Offset.zero);
+                    }
+                  },
+                  // Hovering holds the countdown and the auto-dismiss.
+                  child: MouseRegion(
+                    onEnter: (_) {
+                      _countdown.stop();
+                      NotificationManager.instance.pauseAutoDismiss(
+                        notification.id,
+                      );
+                    },
+                    onExit: (_) {
+                      if (notification.autoDismiss != null) {
+                        _countdown.forward();
+                      }
+                      NotificationManager.instance.resumeAutoDismiss(
+                        notification.id,
+                      );
+                    },
+                    child: _buildSurface(maxWidth),
+                  ),
+                ),
               ),
             ),
           ),
         ),
       ),
     );
+    // Mobile sizes change immediately. A zero-duration AnimatedSize can notify
+    // its render object during layout when a progress/action row is added.
+    return useSizeCollapse
+        ? AnimatedSize(
+            duration: NotificationManager.dismissAnimationDuration,
+            curve: Curves.easeInOutCubic,
+            alignment: Alignment.topCenter,
+            child: child,
+          )
+        : child;
   }
 
-  Widget _buildIcon() {
-    return Container(
-      padding: const EdgeInsets.all(8),
-      decoration: BoxDecoration(
-        color: _getTypeColor().withValues(alpha: 0.2),
-        border: Border.all(color: _getTypeColor().withValues(alpha: 0.35)),
-        shape: BoxShape.rectangle,
-        borderRadius: BorderRadius.circular(widget.theme.cornerRadius),
+  /// The update dialog's status card, floating: the type's icon (a spinner
+  /// while it shows progress) beside the title, or the type, over the
+  /// message, with the progress figure at the end. Progress and actions run
+  /// across the card under them. While it is set to close by itself, a
+  /// lighter fill behind it all shrinks toward the start as time runs out.
+  Widget _buildSurface(double maxWidth) {
+    final theme = context.appTheme;
+    final notification = widget.notification;
+    final color = _getTypeColor();
+    final progress = notification.progress?.clamp(0.0, 1.0);
+    return ConstrainedBox(
+      constraints: BoxConstraints(
+        maxWidth: maxWidth,
+        minWidth: maxWidth >= 280 ? 280 : 0,
       ),
-      child: Icon(_getTypeIcon(), color: _getTypeColor(), size: 20),
+      child: TintedCard(
+        size: TintedCardSize.large,
+        liveRegion: true,
+        color: color,
+        icon: notification.type.icon,
+        // Spins while the task runs; the bar and figure show how far it is.
+        busy: progress != null,
+        title: notification.title ?? notification.type.label,
+        subtitle: notification.message,
+        figure: progress == null
+            ? null
+            : notification.progressLabel ?? '${(progress * 100).round()}%',
+        backdrop: theme.surface,
+        shadows: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: theme.isDark ? 0.35 : 0.12),
+            blurRadius: 18,
+            offset: const Offset(0, 6),
+          ),
+        ],
+        background: notification.autoDismiss == null
+            ? null
+            : RepaintBoundary(
+                child: AnimatedBuilder(
+                  animation: _countdown,
+                  builder: (context, _) => FractionallySizedBox(
+                    alignment: AlignmentDirectional.centerStart,
+                    widthFactor: 1 - _countdown.value,
+                    heightFactor: 1,
+                    child: ColoredBox(
+                      color: color.withValues(alpha: TintedCard.fillAlpha),
+                    ),
+                  ),
+                ),
+              ),
+        children: _buildActions(progress),
+      ),
     );
   }
 
-  int _progressPercent(double? value) {
-    if (value == null) return 0;
-    final clamped = value.clamp(0.0, 1.0);
-    return (clamped * 100).round();
+  /// Across the card: any progress filling a row with the actions at its
+  /// end; otherwise text actions at the end and an outlined or elevated main
+  /// action at full width.
+  List<Widget> _buildActions(double? progress) {
+    final notification = widget.notification;
+    final text = notification.actionStyle == NotificationActionStyle.text;
+    final label = notification.actionLabel;
+    final onPressed = notification.onAction;
+    final button = text || label == null || onPressed == null
+        ? null
+        : switch (notification.actionStyle) {
+            NotificationActionStyle.outlined => OutlinedButton(
+              onPressed: onPressed,
+              child: Text(label),
+            ),
+            _ => ElevatedButton(onPressed: onPressed, child: Text(label)),
+          };
+    final textActions = [
+      for (final (label, onPressed, icon) in [
+        if (text) (label, onPressed, notification.actionIcon),
+        if (progress == null)
+          (
+            notification.secondaryActionLabel,
+            notification.onSecondaryAction,
+            null,
+          ),
+      ])
+        if (label != null && onPressed != null)
+          if (icon != null)
+            // No tooltip: toasts sit above the navigator, outside any
+            // Overlay, where a tooltip throws.
+            IconButton(
+              onPressed: onPressed,
+              icon: Icon(icon, semanticLabel: label),
+            )
+          else
+            OutlinedButton(onPressed: onPressed, child: Text(label)),
+    ];
+    if (progress != null) {
+      return [
+        Row(
+          spacing: kElementHSpacing,
+          children: [
+            Expanded(child: AppLinearProgressBar(value: progress)),
+            ...textActions,
+            ?button,
+          ],
+        ),
+      ];
+    }
+    return [
+      if (textActions.isNotEmpty)
+        Align(
+          alignment: AlignmentDirectional.centerEnd,
+          child: Wrap(spacing: 6, children: textActions),
+        ),
+      ?button,
+    ];
   }
 
-  IconData _getTypeIcon() {
-    switch (widget.notification.type) {
-      case NotificationType.success:
-        return Icons.check_circle_outline;
-      case NotificationType.error:
-        return Icons.error_outline;
-      case NotificationType.warning:
-        return Icons.warning_amber_outlined;
-      case NotificationType.info:
-        return Icons.info_outline;
-      case NotificationType.update:
-        return Icons.update;
-      case NotificationType.download:
-        return Icons.download;
-      case NotificationType.steam:
-        return Icons.cloud_download;
-    }
-  }
-
-  Color _getTypeColor() {
-    switch (widget.notification.type) {
-      case NotificationType.success:
-        return widget.theme.success;
-      case NotificationType.error:
-        return widget.theme.error;
-      case NotificationType.warning:
-        return widget.theme.warning;
-      case NotificationType.info:
-        return widget.theme.accent;
-      case NotificationType.update:
-        return widget.theme.accent;
-      case NotificationType.download:
-        return widget.theme.accent;
-      case NotificationType.steam:
-        return widget.theme.accent;
-    }
-  }
+  Color _getTypeColor() => switch (widget.notification.type) {
+    NotificationType.success => context.appTheme.success,
+    NotificationType.error => context.appTheme.error,
+    NotificationType.warning => context.appTheme.warning,
+    _ => context.appTheme.accent,
+  };
 }

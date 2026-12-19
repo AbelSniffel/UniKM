@@ -1,91 +1,61 @@
 /// Notifications settings section
 library;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/settings/settings_model.dart';
-import '../../../core/theme/app_theme.dart';
 import '../../../providers/app_providers.dart';
 import 'settings_common.dart';
 
 /// Notifications settings section
-class NotificationsSection extends ConsumerWidget {
-  const NotificationsSection({
-    super.key,
-    required this.theme,
-    this.searchQuery = '',
-    required this.matchesSearch,
-    this.attachesToAbove = false,
-  });
-
-  final AppThemeData theme;
-  final String searchQuery;
-  final bool Function(String) matchesSearch;
-  final bool attachesToAbove;
-
+class const NotificationsSection({
+  super.key,
+  final String searchQuery = '',
+  final bool attachesToAbove = false,
+}) extends ConsumerWidget {
   static const SettingTextSpec deadlineRemindersSpec = SettingTextSpec(
-    label: 'Deadline reminders',
-    description: 'Notify when keys are about to expire',
+    label: 'Deadlines',
+    icon: Icons.notifications_active_outlined,
   );
   static const SettingTextSpec updateNotificationsSpec = SettingTextSpec(
-    label: 'Update notifications',
-    description: 'Notify when app updates are available',
+    label: 'Updates',
+    icon: Icons.system_update_alt,
   );
 
   static const SettingsSearchGroup typesSearchGroup = SettingsSearchGroup(
-    title: 'Notification Types',
+    title: 'Notify Me About',
     settings: [deadlineRemindersSpec, updateNotificationsSpec],
+    extraTexts: ['Notification Types', 'reminders', 'expire'],
   );
-
-  static List<String> get sectionSearchTexts => [
-    'Notification Settings',
-    ...typesSearchGroup.indexTexts,
-  ];
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final notifications = ref.watch(notificationsSettingsProvider);
     final settingsNotifier = ref.read(settingsProvider.notifier);
-    final isSearching = searchQuery.trim().isNotEmpty;
-
-    final showTypes = shouldShowSettingsGroup(
-      query: searchQuery,
-      matchesSearch: matchesSearch,
-      group: typesSearchGroup,
-    );
-
-    if (isSearching && !showTypes) {
-      return const SizedBox.shrink();
-    }
-
     return SettingsSectionGroups(
       attachesToAbove: attachesToAbove,
       entries: [
         buildSearchableSectionEntry(
-          visible: showTypes,
-          theme: theme,
           group: typesSearchGroup,
           titleIcon: Icons.notifications_active,
           searchQuery: searchQuery,
-          matchesSearch: matchesSearch,
+          // The section's own title names it.
+          showTitle: false,
           childBuilder: () => buildSpecToggleSettingList(
-            theme: theme,
             entries: [
               (
                 spec: deadlineRemindersSpec,
                 value: notifications.deadlineReminders,
-                onChanged: (value) => settingsNotifier.setSetting(
+                onChanged: settingsNotifier.setter(
                   SettingsKeys.deadlineReminders,
-                  value,
                 ),
               ),
               (
                 spec: updateNotificationsSpec,
                 value: notifications.updateNotifications,
-                onChanged: (value) => settingsNotifier.setSetting(
+                onChanged: settingsNotifier.setter(
                   SettingsKeys.updateNotifications,
-                  value,
                 ),
               ),
             ],

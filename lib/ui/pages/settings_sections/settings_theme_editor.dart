@@ -1,19 +1,22 @@
 /// Theme editor dialog for creating and editing custom themes.
 library;
 
+import '../../../core/theme/theme_icons.dart';
+
 import 'dart:math' as math;
 
-import 'package:flutter/material.dart';
+import 'package:flutter/gestures.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:window_manager/window_manager.dart';
 
-import '../../../core/services/screen_color_picker_service.dart';
-import '../../../core/settings/settings_model.dart';
 import '../../../core/theme/app_theme.dart';
+import '../../../core/theme/app_slider_theme.dart';
 import '../../../core/utils/color_utils.dart';
 import '../../../providers/app_providers.dart';
 import '../../widgets/notification_system.dart';
 import '../../widgets/dialog_helpers.dart';
+import '../../widgets/theme_icon_menu.dart';
+import '../../widgets/tinted_tiles.dart';
 import '../../../core/constants/app_constants.dart';
 
 // ---------------------------------------------------------------------------
@@ -21,11 +24,26 @@ import '../../../core/constants/app_constants.dart';
 // ---------------------------------------------------------------------------
 
 /// Theme editor dialog - for creating and editing custom themes.
-class ThemeEditorDialog extends ConsumerStatefulWidget {
-  const ThemeEditorDialog({super.key, required this.theme, this.existingTheme});
-
-  final AppThemeData theme;
-  final AppThemeData? existingTheme;
+class const ThemeEditorDialog({
+  super.key,
+  required final AppThemeData theme,
+  final AppThemeData? existingTheme,
+}) extends ConsumerStatefulWidget {
+  /// Opens the editor from the nearest navigator's context. A settings page
+  /// keeps its own copy of the app theme, which the route would otherwise
+  /// take along, and the editor would not show its own live preview. The
+  /// theme is read now, as the opener may be gone while the editor is open.
+  static Future<void> show(
+    BuildContext context,
+    WidgetRef ref, {
+    AppThemeData? existing,
+  }) {
+    final theme = ref.read(themeProvider);
+    return showAppDialog<void>(
+      context: Navigator.of(context).context,
+      builder: (_) => ThemeEditorDialog(theme: theme, existingTheme: existing),
+    );
+  }
 
   @override
   ConsumerState<ThemeEditorDialog> createState() => _ThemeEditorDialogState();
@@ -37,78 +55,29 @@ class _ThemeEditorDialogState extends ConsumerState<ThemeEditorDialog> {
   final _nameController = TextEditingController();
   final _hexController = TextEditingController();
   final _hexFocusNode = FocusNode();
-  final _pickerCancelToken = PickerCancelToken();
+  late final ThemeNotifier _themeNotifier;
   static const double _minCornerRadius = 1.0;
   static const double _maxCornerRadius = kElementHeight / 2;
 
-  // Available theme icons (grouped by category)
-  static const _availableIconGroups = <(String, List<(IconData, String)>)>[
-    (
-      'Nature',
-      [
-        (Icons.eco, 'Leaf'),
-        (Icons.local_florist, 'Flower'),
-        (Icons.park, 'Tree'),
-        (Icons.forest, 'Forest'),
-        (Icons.water, 'Water'),
-        (Icons.tsunami, 'Tsunami'),
-      ],
-    ),
-    (
-      'Light & Weather',
-      [
-        (Icons.wb_twilight, 'Twilight'),
-        (Icons.light_mode, 'Sun'),
-        (Icons.dark_mode, 'Moon'),
-        (Icons.cloud, 'Cloud'),
-        (Icons.air, 'Air'),
-        (Icons.storm, 'Storm'),
-        (Icons.bolt, 'Bolt'),
-        (Icons.local_fire_department, 'Fire'),
-        (Icons.ac_unit, 'Snow'),
-      ],
-    ),
-    (
-      'Space & Cosmos',
-      [
-        (Icons.star, 'Star'),
-        (Icons.auto_awesome, 'Stars'),
-        (Icons.flare, 'Flare'),
-        (Icons.public, 'Globe'),
-        (Icons.rocket_launch, 'Rocket'),
-      ],
-    ),
-    (
-      'Basic Shapes',
-      [
-        (Icons.pentagon, 'Pentagon'),
-        (Icons.hexagon, 'Hexagon'),
-        (Icons.square, 'Square'),
-        (Icons.circle, 'Circle'),
-      ],
-    ),
-    (
-      'Misc',
-      [
-        (Icons.palette, 'Palette'),
-        (Icons.brush, 'Brush'),
-        (Icons.diamond, 'Diamond'),
-        (Icons.favorite, 'Heart'),
-      ],
-    ),
-  ];
-
-  // Theme color slots
-  late String _backgroundHex;
-  late String _secondaryHex;
-  late String _accentHex;
+  // Hex color of each slot.
+  final _hex = <_ColorSlot, String>{};
   late String _workingThemeId;
-  late NavPanelOverlayStyle _navPanelOverlayStyle;
   late double _cornerRadius;
   int? _selectedIconCodePoint;
   bool _isEditing = false;
   bool _saved = false;
+  bool _previewScheduled = false;
   final _circleHovered = <String, bool>{};
+
+  // The drag in progress: where its tile was grabbed, the tile's size and
+  // how far the feedback has shrunk into a puck (0 → 1).
+  Offset _grabOffset = Offset.zero;
+  Size _grabSize = Size.zero;
+  double _dragT = 0;
+
+  // A swatch dropped outside any tile flying back into [_returningSlot].
+  OverlayEntry? _returnEntry;
+  _ColorSlot? _returningSlot;
 
   // Which slot is being edited
   _ColorSlot _activeSlot = 'background';
@@ -121,36 +90,28 @@ class _ThemeEditorDialogState extends ConsumerState<ThemeEditorDialog> {
   @override
   void initState() {
     super.initState();
+    _themeNotifier = ref.read(themeProvider.notifier);
     _isEditing = widget.existingTheme != null;
-    _workingThemeId = widget.existingTheme?.id ?? AppThemeData.generateThemeId();
+    _workingThemeId =
+        widget.existingTheme?.id ?? AppThemeData.generateThemeId();
 
-    if (widget.existingTheme != null) {
-      _nameController.text = widget.existingTheme!.name;
-      _backgroundHex = colorToHex(widget.existingTheme!.baseBackground);
-      _secondaryHex = colorToHex(widget.existingTheme!.baseSecondary);
-      _accentHex = colorToHex(widget.existingTheme!.baseAccent);
-      _navPanelOverlayStyle = widget.existingTheme!.navPanelOverlayStyle;
-      _cornerRadius = widget.existingTheme!.cornerRadius.clamp(
-        _minCornerRadius,
-        _maxCornerRadius,
-      );
-      _selectedIconCodePoint = widget.existingTheme!.iconData?.codePoint;
-    } else {
-      _backgroundHex = colorToHex(widget.theme.baseBackground);
-      _secondaryHex = colorToHex(widget.theme.baseSecondary);
-      _accentHex = colorToHex(widget.theme.baseAccent);
-      _navPanelOverlayStyle = widget.theme.navPanelOverlayStyle;
-      _cornerRadius = widget.theme.cornerRadius.clamp(
-        _minCornerRadius,
-        _maxCornerRadius,
-      );
-      _selectedIconCodePoint = widget.theme.icon.codePoint;
-    }
+    // A new theme starts from the current one.
+    final existing = widget.existingTheme;
+    final source = existing ?? widget.theme;
+    if (existing != null) _nameController.text = existing.name;
+    _hex['background'] = colorToHex(source.baseBackground);
+    _hex['secondary'] = colorToHex(source.baseSecondary);
+    _hex['accent'] = colorToHex(source.baseAccent);
+    _cornerRadius = source.cornerRadius.clamp(
+      _minCornerRadius,
+      _maxCornerRadius,
+    );
+    _selectedIconCodePoint = existing != null
+        ? existing.iconData?.codePoint
+        : source.icon.codePoint;
 
     _hexFocusNode.addListener(() {
-      if (!_hexFocusNode.hasFocus) {
-        _syncHexController();
-      }
+      if (!_hexFocusNode.hasFocus) _syncHexController();
     });
 
     _syncHsvFromActiveSlot();
@@ -158,10 +119,10 @@ class _ThemeEditorDialogState extends ConsumerState<ThemeEditorDialog> {
 
   @override
   void dispose() {
-    _pickerCancelToken.cancel();
     _nameController.dispose();
     _hexController.dispose();
     _hexFocusNode.dispose();
+    _clearReturnEntry();
     super.dispose();
   }
 
@@ -169,37 +130,13 @@ class _ThemeEditorDialogState extends ConsumerState<ThemeEditorDialog> {
   // Color slot helpers
   // ---------------------------------------------------------------------------
 
-  String get _activeHex => _hexForSlot(_activeSlot);
-
-  String _hexForSlot(_ColorSlot slot) => switch (slot) {
-    'secondary' => _secondaryHex,
-    'accent' => _accentHex,
-    _ => _backgroundHex,
-  };
-
-  void _setHexForSlot(_ColorSlot slot, String hex) {
-    switch (slot) {
-      case 'secondary':
-        _secondaryHex = hex;
-      case 'accent':
-        _accentHex = hex;
-      default:
-        _backgroundHex = hex;
-    }
-  }
-
-  String _labelForSlot(_ColorSlot slot) => switch (slot) {
-    'secondary' => 'Secondary',
-    'accent' => 'Accent',
-    _ => 'Background',
-  };
+  String get _activeHex => _hex[_activeSlot]!;
 
   void _swapSlots(_ColorSlot a, _ColorSlot b) {
-    final hexA = _hexForSlot(a);
-    final hexB = _hexForSlot(b);
+    final hexA = _hex[a]!;
     setState(() {
-      _setHexForSlot(a, hexB);
-      _setHexForSlot(b, hexA);
+      _hex[a] = _hex[b]!;
+      _hex[b] = hexA;
     });
     _syncHsvFromActiveSlot();
     _updatePreview();
@@ -210,72 +147,81 @@ class _ThemeEditorDialogState extends ConsumerState<ThemeEditorDialog> {
   // ---------------------------------------------------------------------------
 
   void _syncHsvFromActiveSlot() {
-    final color = parseHexColor(_activeHex);
-    final hsv = HSVColor.fromColor(color);
-    _hue = hsv.hue;
-    _saturation = hsv.saturation;
-    _value = hsv.value;
+    _setHsv(HSVColor.fromColor(parseHexColor(_activeHex)));
     _syncHexController();
   }
 
-  void _syncHexController() {
-    _hexController.text = _activeHex.replaceFirst('#', '').toUpperCase();
+  void _setHsv(HSVColor hsv) {
+    _hue = hsv.hue;
+    _saturation = hsv.saturation;
+    _value = hsv.value;
   }
+
+  void _syncHexController() =>
+      _hexController.text = _activeHex.replaceFirst('#', '').toUpperCase();
 
   Color _hsvToColor() =>
       HSVColor.fromAHSV(1.0, _hue, _saturation, _value).toColor();
 
-  void _applyHsvChange() {
-    final color = _hsvToColor();
-    final hex = colorToHex(color);
-    setState(() => _setHexForSlot(_activeSlot, hex));
-    if (!_hexFocusNode.hasFocus) {
-      _hexController.text = hex.replaceFirst('#', '').toUpperCase();
-    }
-    _updatePreview();
+  /// Applies a slider [change] to the HSV values and the active slot.
+  void _applyHsvChange(VoidCallback change) {
+    setState(() {
+      change();
+      _hex[_activeSlot] = colorToHex(_hsvToColor());
+    });
+    if (!_hexFocusNode.hasFocus) _syncHexController();
+    _throttledPreview();
   }
 
   void _applyHexInput(String raw) {
     final sanitized = raw.replaceFirst('#', '');
-    if (sanitized.length == 6) {
-      final parsed = int.tryParse(sanitized, radix: 16);
-      if (parsed != null) {
-        final hex = '#${sanitized.toLowerCase()}';
-        setState(() {
-          _setHexForSlot(_activeSlot, hex);
-          final hsv = HSVColor.fromColor(parseHexColor(hex));
-          _hue = hsv.hue;
-          _saturation = hsv.saturation;
-          _value = hsv.value;
-        });
-        _updatePreview();
-      }
+    if (sanitized.length != 6 || int.tryParse(sanitized, radix: 16) == null) {
+      return;
     }
+    final hex = '#${sanitized.toLowerCase()}';
+    setState(() {
+      _hex[_activeSlot] = hex;
+      _setHsv(HSVColor.fromColor(parseHexColor(hex)));
+    });
+    _updatePreview();
   }
 
   // ---------------------------------------------------------------------------
   // Live preview
   // ---------------------------------------------------------------------------
 
+  /// The theme the editor fields currently describe.
+  AppThemeData _buildWorkingTheme(String name) => AppThemeData(
+    id: _workingThemeId,
+    name: name,
+    baseBackground: parseHexColor(_hex['background']!),
+    baseSecondary: parseHexColor(_hex['secondary']!),
+    baseAccent: parseHexColor(_hex['accent']!),
+    cornerRadius: _cornerRadius,
+    iconData: _selectedIconCodePoint != null
+        ? themeIconFromCodePoint(_selectedIconCodePoint!)
+        : null,
+  );
+
+  /// Previews at most once a frame while a slider is dragged, as the next
+  /// frame begins: a preview rebuilds the whole app's theme, and pointer
+  /// events can come several times a frame.
+  void _throttledPreview() {
+    if (_previewScheduled) return;
+    _previewScheduled = true;
+    WidgetsBinding.instance.scheduleFrameCallback((_) {
+      _previewScheduled = false;
+      _updatePreview();
+    });
+  }
+
   void _updatePreview() {
-    ref
-        .read(themeProvider.notifier)
-        .startPreview(
-          AppThemeData(
-            id: _workingThemeId,
-            name: _nameController.text.isEmpty
-                ? 'Preview'
-                : _nameController.text,
-            baseBackground: parseHexColor(_backgroundHex),
-            baseSecondary: parseHexColor(_secondaryHex),
-            baseAccent: parseHexColor(_accentHex),
-            cornerRadius: _cornerRadius,
-            navPanelOverlayStyle: _navPanelOverlayStyle,
-            iconData: _selectedIconCodePoint != null
-                ? IconData(_selectedIconCodePoint!, fontFamily: 'MaterialIcons')
-                : null,
-          ),
-        );
+    if (!mounted) return;
+    _themeNotifier.startPreview(
+      _buildWorkingTheme(
+        _nameController.text.isEmpty ? 'Preview' : _nameController.text,
+      ),
+    );
   }
 
   // ---------------------------------------------------------------------------
@@ -287,29 +233,30 @@ class _ThemeEditorDialogState extends ConsumerState<ThemeEditorDialog> {
     final previewTheme = ref.watch(themeProvider);
 
     return PopScope(
-      canPop: true,
       onPopInvokedWithResult: (didPop, _) {
         if (didPop && !_saved) {
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            ref.read(themeProvider.notifier).cancelPreview();
-          });
+          WidgetsBinding.instance.addPostFrameCallback(
+            (_) => _themeNotifier.cancelPreview(),
+          );
         }
       },
       child: ThemedAlertDialog(
-        theme: previewTheme,
         title: DialogHeader(
-          title: _isEditing ? 'Edit Theme' : 'Theme Editor',
-          theme: previewTheme,
+          icon: _isEditing ? Icons.palette_outlined : Icons.add_circle_outline,
+          title: _isEditing ? 'Theme Editor' : 'Create Theme',
         ),
         content: SizedBox(
           width: 480,
           child: SingleChildScrollView(
-            padding: const EdgeInsets.only(top: 4),
+            // Room for the name field's floating label.
+            padding: const EdgeInsets.only(top: 8),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
+              spacing: 16,
               children: [
                 // Theme name + icon circle
                 Row(
+                  spacing: kElementHSpacing,
                   children: [
                     Expanded(
                       child: TextField(
@@ -317,43 +264,44 @@ class _ThemeEditorDialogState extends ConsumerState<ThemeEditorDialog> {
                         style: TextStyle(color: previewTheme.textPrimary),
                         decoration: InputDecoration(
                           labelText: 'Theme name',
+                          border: previewTheme.resolveInputBorder(
+                            labelInside: true,
+                          ),
                           labelStyle: TextStyle(
                             color: previewTheme.textSecondary,
                           ),
                         ),
-                        onChanged: (_) => _updatePreview(),
+                        // No preview: it shows the name nowhere, and Save
+                        // reads the field.
                       ),
                     ),
-                    const SizedBox(width: kElementHSpacing),
-                    _buildIconCircle(previewTheme),
+                    ThemeIconMenuButton(
+                      theme: previewTheme,
+                      selectedIconCodePoint: _selectedIconCodePoint,
+                      onChanged: (value) {
+                        setState(() => _selectedIconCodePoint = value);
+                        _updatePreview();
+                      },
+                    ),
                   ],
                 ),
-                const SizedBox(height: kDialogSpacing),
-
-                // Color circles — click to select, drag to swap
-                _buildColorCirclesRow(previewTheme),
-                const SizedBox(height: kDialogSpacing),
-
-                // Shared color editor for the active slot
+                // Color tiles — click to select, drag to swap
+                _section(
+                  'Colors',
+                  _buildColorCirclesRow(previewTheme),
+                  trailing: 'Tap to edit · Drag to swap',
+                ),
+                // The selected tile's color, picked in place
                 _buildActiveColorEditor(previewTheme),
-                const SizedBox(height: kDialogSpacing),
-
-                _buildCornerRadiusSlider(previewTheme),
-                const SizedBox(height: kDialogSpacing),
-
-                // Nav panel overlay
-                _buildOverlayStylePicker(previewTheme),
+                _buildCornerRadiusRow(previewTheme),
               ],
             ),
           ),
         ),
         actions: [
-          TextButton(
+          OutlinedButton(
             onPressed: () => Navigator.pop(context),
-            child: Text(
-              'Cancel',
-              style: TextStyle(color: previewTheme.textSecondary),
-            ),
+            child: const Text('Cancel'),
           ),
           ElevatedButton(
             onPressed: _saveTheme,
@@ -366,159 +314,85 @@ class _ThemeEditorDialogState extends ConsumerState<ThemeEditorDialog> {
   }
 
   // ---------------------------------------------------------------------------
-  // Icon circle (next to theme name)
-  // ---------------------------------------------------------------------------
-
-  Widget _buildIconCircle(AppThemeData theme) {
-    final selectedIcon = _selectedIconCodePoint != null
-        ? IconData(_selectedIconCodePoint!, fontFamily: 'MaterialIcons')
-        : Icons.palette;
-    final isSelected = _selectedIconCodePoint != null;
-
-    return Tooltip(
-      message: 'Theme icon',
-      child: IconButton(
-        onPressed: () => _openIconPickerDialog(theme),
-        icon: Icon(selectedIcon, size: 20),
-        style: ButtonStyle(
-          iconColor: WidgetStateProperty.all(
-            isSelected ? theme.accent : theme.textSecondary,
-          ),
-          backgroundColor: WidgetStateProperty.all(
-            isSelected
-                ? theme.accent.withValues(alpha: 0.15)
-                : Colors.transparent,
-          ),
-          overlayColor: WidgetStateProperty.all(theme.navItemHover),
-          fixedSize: WidgetStateProperty.all(const Size(kElementHeight, kElementHeight)),
-          shape: WidgetStateProperty.all(
-            RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(theme.cornerRadius),
-              side: BorderSide(
-                color: isSelected ? theme.accent : theme.border,
-                width: isSelected ? 2 : 1.5,
-              ),
-            ),
-          ),
-          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-        ),
-      ),
-    );
-  }
-
-  void _openIconPickerDialog(AppThemeData theme) {
-    showDialog<void>(
-      context: context,
-      builder: (ctx) {
-        return StatefulBuilder(
-          builder: (ctx, setInnerState) {
-            final dialogTheme = ref.watch(themeProvider);
-            return ThemedAlertDialog(
-              theme: dialogTheme,
-              title: DialogHeader(title: 'Theme Icon', theme: dialogTheme),
-              content: SizedBox(
-                width: 420,
-                child: SingleChildScrollView(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      for (final group in _availableIconGroups) ...[
-                        Padding(
-                          padding: const EdgeInsets.only(top: 4, bottom: 6),
-                          child: Text(
-                            group.$1,
-                            style: TextStyle(
-                              color: dialogTheme.textSecondary,
-                              fontSize: 11,
-                              fontWeight: FontWeight.w600,
-                              letterSpacing: 0.5,
-                            ),
-                          ),
-                        ),
-                        Wrap(
-                          spacing: 8,
-                          runSpacing: 8,
-                          children: group.$2.map((entry) {
-                            final isSel =
-                                entry.$1.codePoint == _selectedIconCodePoint;
-                            return _HoverableIconTile(
-                              icon: entry.$1,
-                              tooltip: entry.$2,
-                              isSelected: isSel,
-                              theme: dialogTheme,
-                              onTap: () {
-                                setState(() {
-                                  _selectedIconCodePoint = isSel
-                                      ? null
-                                      : entry.$1.codePoint;
-                                });
-                                setInnerState(() {});
-                                _updatePreview();
-                              },
-                            );
-                          }).toList(),
-                        ),
-                        const SizedBox(height: 10),
-                      ],
-                    ],
-                  ),
-                ),
-              ),
-              actions: [
-                ElevatedButton(
-                  onPressed: () => Navigator.pop(ctx),
-                  style: themedFilledButtonStyle(dialogTheme),
-                  child: const Text('Done'),
-                ),
-              ],
-            );
-          },
-        );
-      },
-    );
-  }
-
-  // ---------------------------------------------------------------------------
   // Color circles row
   // ---------------------------------------------------------------------------
 
-  Widget _buildColorCirclesRow(AppThemeData theme) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.center,
-      children: [
-        Text(
-          'Theme Colors  \u2022  Click to edit  \u2022  Drag to swap',
-          style: TextStyle(color: theme.textSecondary, fontSize: 11),
-          textAlign: TextAlign.center,
-        ),
-        const SizedBox(height: 12),
-        Row(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            _buildColorCircle(theme, 'background'),
-            const SizedBox(width: 28),
-            _buildColorCircle(theme, 'accent'),
-            const SizedBox(width: 28),
-            _buildColorCircle(theme, 'secondary'),
-          ],
-        ),
-      ],
-    );
-  }
+  /// A heading over its [child], as in the other Tinted Tile dialogs.
+  static Widget _section(String title, Widget child, {String? trailing}) =>
+      Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: 8,
+        children: [
+          TintedHeading(title: title, trailing: trailing),
+          child,
+        ],
+      );
+
+  static String _slotLabel(_ColorSlot slot) =>
+      '${slot[0].toUpperCase()}${slot.substring(1)}';
+
+  Widget _buildColorCirclesRow(AppThemeData theme) => Row(
+    spacing: 8,
+    children: [
+      for (final slot in ['background', 'accent', 'secondary'])
+        Expanded(child: _buildColorCircle(theme, slot)),
+    ],
+  );
 
   Widget _buildColorCircle(AppThemeData theme, _ColorSlot slot) {
+    final hex = '#${_hex[slot]!.replaceFirst('#', '').toUpperCase()}';
     final isActive = _activeSlot == slot;
-    final color = parseHexColor(_hexForSlot(slot));
-    final label = _labelForSlot(slot);
     final isHovered = _circleHovered[slot] ?? false;
+    // The accent tile is ringed in the secondary color so the ring stands
+    // out against its own swatch.
+    final ringColor = slot == 'accent'
+        ? parseHexColor(_hex['secondary']!)
+        : theme.accent;
+    final tileRadius = BorderRadius.circular(
+      theme.cornerRadius + _ColorSwatch.inset,
+    );
+    Widget swatch({
+      double lift = 0,
+      double textOpacity = 1,
+      double? radius,
+      IconData? badge,
+      Duration duration = kFastAnimation,
+    }) => _ColorSwatch(
+      color: parseHexColor(hex),
+      label: _slotLabel(slot),
+      hex: hex,
+      radius: radius ?? theme.cornerRadius,
+      lift: lift,
+      textOpacity: textOpacity,
+      badge: badge,
+      duration: duration,
+    );
 
-    // Border shown when circle is active/drop-target
-    final highlightBorderColor = switch (slot) {
-      'accent' => parseHexColor(_secondaryHex),
-      _ => theme.accent,
-    };
-    // Glow color on hover (background circle's own color is invisible against dialog)
-    final glowColor = slot == 'background' ? theme.accent : color;
+    // The swatch and its rect (in tile coordinates) part-way (t) from the
+    // tile's shape to the puck centred on the grab point.
+    Widget dragSwatch(double t) => swatch(
+      radius: theme.cornerRadius + (28 - theme.cornerRadius) * t,
+      lift: 1 + t,
+      textOpacity: (1 - t * 2.5).clamp(0.0, 1.0),
+      duration: Duration.zero,
+    );
+    Rect dragRect(double t) => Rect.lerp(
+      (Offset.zero & _grabSize).deflate(_ColorSwatch.inset),
+      Rect.fromCircle(center: _grabOffset, radius: 28),
+      t,
+    )!;
+
+    final placeholder = Container(
+      height: _ColorSwatch.tileHeight,
+      decoration: BoxDecoration(
+        color: theme.textHint.withValues(alpha: 0.06),
+        borderRadius: tileRadius,
+        border: Border.all(
+          color: theme.textHint.withValues(alpha: 0.35),
+          width: 1.5,
+        ),
+      ),
+    );
 
     return DragTarget<_ColorSlot>(
       onWillAcceptWithDetails: (details) => details.data != slot,
@@ -527,147 +401,160 @@ class _ThemeEditorDialogState extends ConsumerState<ThemeEditorDialog> {
         final isDropTarget = candidateData.isNotEmpty;
         return Draggable<_ColorSlot>(
           data: slot,
+          dragAnchorStrategy: (draggable, context, position) {
+            final box = context.findRenderObject()! as RenderBox;
+            _grabSize = box.size;
+            return _grabOffset = box.globalToLocal(position);
+          },
+          // The tile is rebuilt elsewhere in the tree, so it never gets the
+          // pointer's exit event.
+          onDragStarted: () => setState(() => _circleHovered[slot] = false),
+          onDraggableCanceled: (_, releasedAt) =>
+              _animateReturn(context, slot, releasedAt, dragRect, dragSwatch),
+          // Starts on the tile and shrinks into a puck centred on the pointer.
           feedback: Material(
-            color: Colors.transparent,
-            child: Opacity(
-              opacity: 0.85,
-              child: _circleWidget(
-                theme,
-                color,
-                label,
-                highlightBorderColor: highlightBorderColor,
-                glowColor: glowColor,
-                isActive: false,
-                isDropTarget: false,
-                isHovered: false,
-                size: 72,
-              ),
+            type: MaterialType.transparency,
+            child: TweenAnimationBuilder<double>(
+              tween: Tween(begin: 0, end: 1),
+              duration: const Duration(milliseconds: 280),
+              curve: Curves.easeOutCubic,
+              builder: (context, t, _) {
+                final rect = dragRect(_dragT = t);
+                return Transform.translate(
+                  offset: rect.topLeft,
+                  child: SizedBox.fromSize(
+                    size: rect.size,
+                    child: dragSwatch(t),
+                  ),
+                );
+              },
             ),
           ),
-          childWhenDragging: Opacity(
-            opacity: 0.3,
-            child: _circleWidget(
-              theme,
-              color,
-              label,
-              highlightBorderColor: highlightBorderColor,
-              glowColor: glowColor,
-              isActive: false,
-              isDropTarget: false,
-              isHovered: false,
-            ),
-          ),
-          child: MouseRegion(
-            onEnter: (_) => setState(() => _circleHovered[slot] = true),
-            onExit: (_) => setState(() => _circleHovered[slot] = false),
-            child: GestureDetector(
-              onTap: () => setState(() {
-                _activeSlot = slot;
-                _syncHsvFromActiveSlot();
-              }),
-              child: _circleWidget(
-                theme,
-                color,
-                label,
-                highlightBorderColor: highlightBorderColor,
-                glowColor: glowColor,
-                isActive: isActive,
-                isDropTarget: isDropTarget,
-                isHovered: isHovered,
-              ),
-            ),
-          ),
+          childWhenDragging: placeholder,
+          child: _returningSlot == slot
+              ? placeholder
+              : MouseRegion(
+                  cursor: SystemMouseCursors.click,
+                  onEnter: (_) => setState(() => _circleHovered[slot] = true),
+                  onExit: (_) => setState(() => _circleHovered[slot] = false),
+                  child: GestureDetector(
+                    onTap: () => setState(() {
+                      _activeSlot = slot;
+                      _syncHsvFromActiveSlot();
+                    }),
+                    child: AnimatedScale(
+                      scale: isDropTarget ? 1.04 : 1,
+                      duration: kFastAnimation,
+                      curve: Curves.easeOutBack,
+                      child: AnimatedContainer(
+                        duration: kFastAnimation,
+                        height: _ColorSwatch.tileHeight,
+                        padding: const EdgeInsets.all(3),
+                        decoration: BoxDecoration(
+                          borderRadius: tileRadius,
+                          border: Border.all(
+                            color: isActive || isDropTarget
+                                ? ringColor
+                                : Colors.transparent,
+                            width: 2,
+                          ),
+                        ),
+                        child: swatch(
+                          lift: isHovered || isDropTarget ? 1 : 0,
+                          badge: isDropTarget
+                              ? Icons.swap_horiz
+                              : isActive
+                              ? Icons.edit
+                              : isHovered
+                              ? Icons.open_with
+                              : null,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
         );
       },
     );
   }
 
-  Widget _circleWidget(
-    AppThemeData theme,
-    Color color,
-    String label, {
-    required Color highlightBorderColor,
-    required Color glowColor,
-    required bool isActive,
-    required bool isDropTarget,
-    required bool isHovered,
-    double size = 70,
-  }) {
-    final highlight = isActive || isDropTarget;
-    final Widget? centerIcon = isActive
-        ? Icon(
-            Icons.edit,
-            size: 22,
-            color: contrastColor(color).withValues(alpha: 0.8),
-          )
-        : isDropTarget
-        ? Icon(
-            Icons.swap_horiz,
-            size: 22,
-            color: contrastColor(color).withValues(alpha: 0.8),
-          )
-        : null;
+  void _clearReturnEntry() {
+    _returnEntry
+      ?..remove()
+      ..dispose();
+    _returnEntry = null;
+  }
 
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        AnimatedContainer(
-          duration: kFastAnimation,
-          width: size,
-          height: size,
-          decoration: BoxDecoration(
-            color: color,
-            borderRadius: BorderRadius.circular(
-              math.min(theme.cornerRadius, size / 2),
+  /// Flies a swatch released outside any tile at [releasedAt] (the feedback's
+  /// global origin) back into [slot]'s tile, growing back into its shape.
+  void _animateReturn(
+    BuildContext tileContext,
+    _ColorSlot slot,
+    Offset releasedAt,
+    Rect Function(double t) dragRect,
+    Widget Function(double t) dragSwatch,
+  ) {
+    final overlay = Overlay.of(tileContext);
+    final overlayBox = overlay.context.findRenderObject()! as RenderBox;
+    final tileBox = tileContext.findRenderObject()! as RenderBox;
+    final startT = _dragT;
+    final from = dragRect(startT).shift(overlayBox.globalToLocal(releasedAt));
+    final to = dragRect(0)
+        .shift(overlayBox.globalToLocal(tileBox.localToGlobal(Offset.zero)));
+
+    void finish() {
+      _clearReturnEntry();
+      if (mounted) setState(() => _returningSlot = null);
+    }
+
+    _clearReturnEntry();
+    _returnEntry = OverlayEntry(
+      builder: (_) => TweenAnimationBuilder<double>(
+        tween: Tween(begin: 0, end: 1),
+        duration: const Duration(milliseconds: 320),
+        curve: Curves.easeInOutCubic,
+        onEnd: finish,
+        builder: (_, s, _) => Positioned.fromRect(
+          rect: Rect.lerp(from, to, s)!,
+          child: IgnorePointer(
+            child: Material(
+              type: MaterialType.transparency,
+              child: dragSwatch(startT * (1 - s)),
             ),
-            border: Border.all(
-              color: highlight ? highlightBorderColor : theme.border,
-              width: highlight ? 3 : 2,
-            ),
-            boxShadow: highlight
-                ? [
-                    BoxShadow(
-                      color: highlightBorderColor.withValues(alpha: 0.8),
-                      blurRadius: 10,
-                      spreadRadius: 2,
-                    ),
-                  ]
-                : isHovered
-                ? [
-                    BoxShadow(
-                      color: glowColor.withValues(alpha: 0.60),
-                      blurRadius: 8,
-                      spreadRadius: 2,
-                    ),
-                  ]
-                : [],
-          ),
-          child: centerIcon,
-        ),
-        const SizedBox(height: 6),
-        Text(
-          label,
-          style: TextStyle(
-            color: isActive ? theme.textPrimary : theme.textSecondary,
-            fontSize: 12,
           ),
         ),
-      ],
+      ),
     );
+    overlay.insert(_returnEntry!);
+    setState(() => _returningSlot = slot);
   }
 
   // ---------------------------------------------------------------------------
   // Active color editor (shared picker)
   // ---------------------------------------------------------------------------
 
+  /// The selected tile's color: its hue on a strip, saturation and
+  /// brightness picked on an area below, then its hex code.
   Widget _buildActiveColorEditor(AppThemeData theme) {
     final activeColor = _hsvToColor();
-
     return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      spacing: 6,
       children: [
-        // Hex input + screen picker button
+        _buildHueSlider(theme),
+        _SaturationValueArea(
+          hue: _hue,
+          saturation: _saturation,
+          value: _value,
+          radius: theme.cornerRadius + _ColorSwatch.inset,
+          onChanged: (saturation, value) => _applyHsvChange(() {
+            _saturation = saturation;
+            _value = value;
+          }),
+        ),
+        // Hex input, led by a dot of the color, and randomize button
         Row(
+          spacing: 6,
           children: [
             Expanded(
               child: TextField(
@@ -676,256 +563,140 @@ class _ThemeEditorDialogState extends ConsumerState<ThemeEditorDialog> {
                 style: TextStyle(
                   color: theme.textPrimary,
                   fontFamily: 'monospace',
+                  fontWeight: FontWeight.w600,
+                  letterSpacing: 1,
                 ),
                 decoration: InputDecoration(
-                  labelText: 'Hex Color',
-                  labelStyle: TextStyle(color: theme.textSecondary),
-                  prefixText: '# ',
-                  prefixStyle: TextStyle(color: theme.textSecondary),
-                  contentPadding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 8,
+                  isDense: true,
+                  hintText: 'RRGGBB',
+                  prefixIcon: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                    child: AnimatedContainer(
+                      duration: kFastAnimation,
+                      width: 20,
+                      height: 20,
+                      decoration: BoxDecoration(
+                        color: activeColor,
+                        shape: BoxShape.circle,
+                        border: Border.all(color: theme.border),
+                      ),
+                    ),
                   ),
+                  prefixIconConstraints: const BoxConstraints(),
+                  prefixText: '# ',
+                  prefixStyle: TextStyle(color: theme.textHint),
+                  contentPadding: const EdgeInsets.symmetric(vertical: 10),
                 ),
                 maxLength: 6,
-                buildCounter:
-                    (_, {required currentLength, required isFocused, maxLength}) =>
-                        null,
+                buildCounter: (
+                  _, {
+                  required currentLength,
+                  required isFocused,
+                  maxLength,
+                }) => null,
                 onChanged: _applyHexInput,
               ),
             ),
-            const SizedBox(width: 8),
-            IconButton(
+            IconButton.filledTonal(
               tooltip: 'Randomize color',
-              icon: Icon(Icons.casino, color: theme.textSecondary),
+              style: IconButton.styleFrom(
+                backgroundColor: theme.accent.withValues(alpha: 0.14),
+                foregroundColor: theme.accent,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(theme.cornerRadius),
+                ),
+              ),
+              icon: const Icon(Icons.casino_outlined),
               onPressed: _randomizeColor,
-            ),
-            IconButton(
-              tooltip: 'Pick from screen (Esc to cancel)',
-              icon: Icon(Icons.colorize, color: theme.textSecondary),
-              onPressed: _pickFromScreen,
             ),
           ],
         ),
-        const SizedBox(height: 12),
-
-        // Hue slider with rainbow gradient track
-        _buildGradientSlider(
-          theme: theme,
-          label: 'Hue',
-          value: _hue,
-          min: 0,
-          max: 360,
-          displayText: '${_hue.round()}\u00b0',
-          thumbColor: HSVColor.fromAHSV(1, _hue, 1, 1).toColor(),
-          trackShape: _HueTrackShape(cornerRadius: theme.cornerRadius),
-          onChanged: (v) {
-            setState(() => _hue = v);
-            _applyHsvChange();
-          },
-        ),
-        const SizedBox(height: 10),
-
-        // Saturation slider
-        _buildGradientSlider(
-          theme: theme,
-          label: 'Saturation',
-          value: _saturation,
-          min: 0,
-          max: 1,
-          displayText: '${(_saturation * 100).round()}%',
-          thumbColor: activeColor,
-          trackShape: _GradientTrackShape(
-            left: HSVColor.fromAHSV(1, _hue, 0, _value).toColor(),
-            right: HSVColor.fromAHSV(1, _hue, 1, _value).toColor(),
-            cornerRadius: theme.cornerRadius,
-          ),
-          onChanged: (v) {
-            setState(() => _saturation = v);
-            _applyHsvChange();
-          },
-        ),
-        const SizedBox(height: 10),
-
-        // Brightness slider
-        _buildGradientSlider(
-          theme: theme,
-          label: 'Brightness',
-          value: _value,
-          min: 0,
-          max: 1,
-          displayText: '${(_value * 100).round()}%',
-          thumbColor: activeColor,
-          trackShape: _GradientTrackShape(
-            left: Colors.black,
-            right: HSVColor.fromAHSV(1, _hue, _saturation, 1).toColor(),
-            cornerRadius: theme.cornerRadius,
-          ),
-          onChanged: (v) {
-            setState(() => _value = v);
-            _applyHsvChange();
-          },
-        ),
       ],
     );
   }
 
-  Widget _buildGradientSlider({
-    required AppThemeData theme,
-    required String label,
-    required double value,
-    required double min,
-    required double max,
-    required String displayText,
-    required Color thumbColor,
-    required SliderTrackShape trackShape,
-    required ValueChanged<double> onChanged,
-  }) {
-    return Row(
-      children: [
-        SizedBox(
-          width: 76,
-          child: Text(
-            label,
-            style: TextStyle(color: theme.textSecondary, fontSize: 12),
-          ),
+  /// A rainbow strip whose handle takes the hue at full strength.
+  Widget _buildHueSlider(AppThemeData theme) {
+    Color hue(double h) => HSVColor.fromAHSV(1, h, 1, 1).toColor();
+    final label = '${_hue.round()}°';
+    return SliderTheme(
+      data: _sliderTheme(theme).copyWith(
+        // Spans the color area's width, its handle reaching the edges.
+        padding: const EdgeInsets.symmetric(vertical: 8),
+        showValueIndicator: ShowValueIndicator.onDrag,
+        trackShape: AppSliderTrackShape(
+          cornerRadius: theme.cornerRadius,
+          colors: [for (var h = 0; h <= 360; h += 60) hue(h.toDouble())],
         ),
-        Expanded(
-          child: SliderTheme(
-            data: SliderThemeData(
-              trackHeight: kSliderTrackHeight,
-              thumbShape: _BorderedThumbShape(
-                color: thumbColor,
-                radius: theme.cornerRadius,
-              ),
-              overlayShape: RoundSliderOverlayShape(overlayRadius: theme.cornerRadius),
-              trackShape: trackShape,
-              thumbColor: thumbColor,
-              overlayColor: thumbColor.withValues(alpha: 0.25),
-            ),
-            child: Slider(
-              value: value,
-              min: min,
-              max: max,
-              onChanged: onChanged,
-            ),
-          ),
-        ),
-        SizedBox(
-          width: 44,
-          child: Text(
-            displayText,
-            style: TextStyle(
-              color: theme.textPrimary,
-              fontSize: 11,
-              fontFamily: 'monospace',
-            ),
-            textAlign: TextAlign.right,
-          ),
-        ),
-      ],
+        thumbShape: AppSliderThumbShape(cornerRadius: theme.cornerRadius),
+        thumbColor: hue(_hue),
+        overlayColor: hue(_hue).withValues(alpha: 0.14),
+      ),
+      child: Slider(
+        value: _hue,
+        max: 360,
+        label: label,
+        semanticFormatterCallback: (_) => 'Hue $label',
+        onChanged: (v) => _applyHsvChange(() => _hue = v),
+      ),
     );
   }
 
-  // ---------------------------------------------------------------------------
-  // Icon picker
-  // ---------------------------------------------------------------------------
+  static SliderThemeData _sliderTheme(AppThemeData theme) =>
+      buildAppSliderTheme(
+        accent: theme.accent,
+        disabledColor: theme.textSecondary,
+        indicatorTextColor: contrastColor(theme.accent),
+        cornerRadius: theme.cornerRadius,
+      );
 
   // ---------------------------------------------------------------------------
-  // Overlay style picker
+  // Style
   // ---------------------------------------------------------------------------
 
-  Widget _buildOverlayStylePicker(AppThemeData theme) {
+  /// Roundness on one row, ending in its value.
+  Widget _buildCornerRadiusRow(AppThemeData theme) {
+    final radius = _cornerRadius.roundToDouble();
+    final text = radius.toStringAsFixed(0);
     return Row(
+      spacing: 0,
       children: [
         Text(
-          'Nav Overlay',
-          style: TextStyle(color: theme.textSecondary, fontSize: 12),
-        ),
-        const SizedBox(width: 12),
-        Expanded(
-          child: DropdownButtonFormField<NavPanelOverlayStyle>(
-            initialValue: _navPanelOverlayStyle,
-            isExpanded: true,
-            borderRadius: BorderRadius.circular(theme.cornerRadius),
-            dropdownColor: theme.surface,
-            style: TextStyle(color: theme.textPrimary, fontSize: 13),
-            decoration: const InputDecoration(
-              contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-            ),
-            items: NavPanelOverlayStyle.values
-                .map(
-                  (style) => DropdownMenuItem(
-                    value: style,
-                    child: Text(style.displayName),
-                  ),
-                )
-                .toList(),
-            onChanged: (style) {
-              if (style == null) return;
-              setState(() => _navPanelOverlayStyle = style);
-              _updatePreview();
-            },
-          ),
-        ),
-      ],
-    );
-  }
-
-  Widget _buildCornerRadiusSlider(AppThemeData theme) {
-    final roundedRadius = _cornerRadius.roundToDouble();
-    return Row(
-      children: [
-        SizedBox(
-          width: 76,
-          child: Text(
-            'Roundness',
-            style: TextStyle(color: theme.textSecondary, fontSize: 12),
+          'Roundness',
+          style: TextStyle(
+            color: theme.textPrimary,
+            fontSize: 14,
+            fontWeight: FontWeight.w600,
           ),
         ),
         Expanded(
           child: SliderTheme(
-            data: SliderTheme.of(context).copyWith(
-              activeTrackColor: theme.accent,
-              inactiveTrackColor: theme.border.withValues(alpha: 0.4),
-              thumbColor: theme.accent,
-              overlayColor: theme.accent.withValues(alpha: 0.18),
-              trackHeight: kSliderTrackHeight,
-              trackShape: _SolidTrackShape(cornerRadius: theme.cornerRadius),
-              thumbShape: _BorderedThumbShape(
-                color: theme.accent,
-                radius: theme.cornerRadius,
-                fillColor: theme.accent,
-                borderColor: theme.surface,
-              ),
-              overlayShape: RoundSliderOverlayShape(overlayRadius: theme.cornerRadius),
-              activeTickMarkColor: theme.accent.withValues(alpha: 0.18),
-              inactiveTickMarkColor: theme.border.withValues(alpha: 0.32),
-              tickMarkShape: const RoundSliderTickMarkShape(tickMarkRadius: 1.6),
-            ),
+            data: _sliderTheme(theme),
             child: Slider(
-              value: roundedRadius,
+              value: radius,
               min: _minCornerRadius,
               max: _maxCornerRadius,
               divisions: (_maxCornerRadius - _minCornerRadius).round(),
-              label: roundedRadius.toStringAsFixed(0),
+              label: text,
               onChanged: (value) {
                 setState(() => _cornerRadius = value);
-                _updatePreview();
+                _throttledPreview();
               },
             ),
           ),
         ),
+        // Wide enough for two digits, so the slider never shifts.
         SizedBox(
-          width: 44,
+          width: 24,
           child: Text(
-            roundedRadius.toStringAsFixed(0),
+            text,
+            textAlign: TextAlign.end,
             style: TextStyle(
               color: theme.textPrimary,
-              fontSize: 11,
-              fontFamily: 'monospace',
+              fontSize: 16,
+              fontWeight: FontWeight.w600,
+              fontFeatures: const [FontFeature.tabularFigures()],
             ),
-            textAlign: TextAlign.right,
           ),
         ),
       ],
@@ -938,77 +709,18 @@ class _ThemeEditorDialogState extends ConsumerState<ThemeEditorDialog> {
 
   void _randomizeColor() {
     final rng = math.Random();
-    final hue = rng.nextDouble() * 360;
-    final saturation = 0.4 + rng.nextDouble() * 0.6;
-    final value = 0.5 + rng.nextDouble() * 0.5;
-    final hex = colorToHex(HSVColor.fromAHSV(1, hue, saturation, value).toColor());
     setState(() {
-      _setHexForSlot(_activeSlot, hex);
-      _hue = hue;
-      _saturation = saturation;
-      _value = value;
-    });
-    _hexController.text = hex.replaceFirst('#', '').toUpperCase();
-    _updatePreview();
-  }
-
-  // ---------------------------------------------------------------------------
-  // Screen color picker
-  // ---------------------------------------------------------------------------
-
-  Future<void> _pickFromScreen() async {
-    if (!mounted) return;
-
-    final colorNotifier = ValueNotifier<Color?>(null);
-
-    final overlayEntry = OverlayEntry(
-      builder: (_) => _PickerHudOverlay(colorNotifier: colorNotifier),
-    );
-
-    Overlay.of(context).insert(overlayEntry);
-
-    ScreenColorPickResult result;
-    try {
-      result = await ScreenColorPickerService.pickColor(
-        onCursorColor: (color) => colorNotifier.value = color,
-        cancelToken: _pickerCancelToken,
-      );
-    } finally {
-      overlayEntry.remove();
-      overlayEntry.dispose();
-      // colorNotifier is intentionally not disposed here: ValueListenableBuilder
-      // removes its listener when the overlay widget unmounts (next frame after
-      // remove()), so disposing now would cause a listener-teardown race in debug.
-    }
-
-    // Bring the window back to front, then hand focus to the hex field so
-    // the dialog is immediately interactive without any OS-level focus() call.
-    await windowManager.show();
-    if (mounted) _hexFocusNode.requestFocus();
-
-    if (!mounted) return;
-    if (result.wasCancelled) return;
-
-    if (result.color == null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: const Text('Unable to capture screen color.'),
-          backgroundColor: ref.read(themeProvider).baseSecondary,
+      _setHsv(
+        HSVColor.fromAHSV(
+          1,
+          rng.nextDouble() * 360,
+          0.4 + rng.nextDouble() * 0.6,
+          0.5 + rng.nextDouble() * 0.5,
         ),
       );
-      return;
-    }
-
-    final picked = result.color!;
-    final hex = colorToHex(picked);
-    final hsv = HSVColor.fromColor(picked);
-    setState(() {
-      _setHexForSlot(_activeSlot, hex);
-      _hue = hsv.hue;
-      _saturation = hsv.saturation;
-      _value = hsv.value;
+      _hex[_activeSlot] = colorToHex(_hsvToColor());
     });
-    _hexController.text = hex.replaceFirst('#', '').toUpperCase();
+    _syncHexController();
     _updatePreview();
   }
 
@@ -1023,20 +735,9 @@ class _ThemeEditorDialogState extends ConsumerState<ThemeEditorDialog> {
       return;
     }
 
-    final customTheme = AppThemeData(
-      id: _workingThemeId,
-      name: name,
-      baseBackground: parseHexColor(_backgroundHex),
-      baseSecondary: parseHexColor(_secondaryHex),
-      baseAccent: parseHexColor(_accentHex),
-      cornerRadius: _cornerRadius,
-      navPanelOverlayStyle: _navPanelOverlayStyle,
-      iconData: _selectedIconCodePoint != null
-          ? IconData(_selectedIconCodePoint!, fontFamily: 'MaterialIcons')
-          : null,
-    );
+    final customTheme = _buildWorkingTheme(name);
 
-    await ref.read(themeProvider.notifier).saveCustomTheme(customTheme);
+    await _themeNotifier.saveCustomTheme(customTheme);
 
     NotificationManager.instance.success(
       _isEditing ? 'Theme "$name" updated' : 'Theme "$name" saved',
@@ -1049,443 +750,230 @@ class _ThemeEditorDialogState extends ConsumerState<ThemeEditorDialog> {
 }
 
 // ---------------------------------------------------------------------------
-// Screen color picker HUD overlay
+// Saturation and brightness area
 // ---------------------------------------------------------------------------
 
-class _PickerHudOverlay extends StatelessWidget {
-  const _PickerHudOverlay({required this.colorNotifier});
+/// Picks saturation (across) and brightness (up) for one [hue]. It claims a
+/// pointer as it lands, so a touch drag picks instead of scrolling the dialog.
+class const _SaturationValueArea({
+  required final double hue,
+  required final double saturation,
+  required final double value,
+  required final double radius,
+  required final void Function(double saturation, double value) onChanged,
+}) extends StatelessWidget {
+  static const double height = 132;
 
-  final ValueNotifier<Color?> colorNotifier;
+  /// Keeps the handle inside the area at its edges.
+  static const double thumbRadius = 9;
+
+  void _pick(Offset position, double width) {
+    double along(double offset, double extent) =>
+        ((offset - thumbRadius) / (extent - 2 * thumbRadius)).clamp(0.0, 1.0);
+    onChanged(along(position.dx, width), 1 - along(position.dy, height));
+  }
 
   @override
-  Widget build(BuildContext context) {
-    return IgnorePointer(
-      child: Align(
-        alignment: Alignment.bottomCenter,
-        child: Padding(
-          padding: const EdgeInsets.only(bottom: 28),
-          child: ValueListenableBuilder<Color?>(
-            valueListenable: colorNotifier,
-            builder: (context, color, _) {
-              final cs = Theme.of(context).colorScheme;
-              final tt = Theme.of(context).textTheme;
-              final hex = color != null
-                  ? colorToHex(color).replaceFirst('#', '').toUpperCase()
-                  : '------';
-
-              return Card(
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 16,
-                    vertical: 10,
-                  ),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      // Color swatch — fixed size, never shifts
-                      Container(
-                        width: 36,
-                        height: 36,
-                        decoration: BoxDecoration(
-                          color: color ?? cs.surface,
-                          borderRadius: BorderRadius.circular(6),
-                          border: Border.all(
-                            color: Theme.of(context).dividerColor,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(height: 6),
-                      // Hex value — fixed width prevents layout jumping
-                      SizedBox(
-                        width: 80,
-                        child: Text(
-                          '# $hex',
-                          textAlign: TextAlign.center,
-                          style: tt.bodyMedium?.copyWith(
-                            fontFamily: 'monospace',
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(height: 8),
-                      // Key hints
-                      Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          _KeyHint(keyName: 'LMB / Space', label: 'Pick'),
-                          const SizedBox(width: 14),
-                          _KeyHint(keyName: 'RMB / C', label: 'Cancel'),
-                        ],
-                      ),
-                    ],
-                  ),
+  Widget build(BuildContext context) => Semantics(
+    label: 'Saturation and brightness',
+    value:
+        '${(saturation * 100).round()}% saturation, '
+        '${(value * 100).round()}% brightness',
+    child: MouseRegion(
+      cursor: SystemMouseCursors.precise,
+      child: LayoutBuilder(
+        builder: (context, constraints) => RawGestureDetector(
+          gestures: {
+            EagerGestureRecognizer:
+                GestureRecognizerFactoryWithHandlers<EagerGestureRecognizer>(
+                  EagerGestureRecognizer.new,
+                  (_) {},
                 ),
-              );
-            },
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _KeyHint extends StatelessWidget {
-  const _KeyHint({required this.keyName, required this.label});
-
-  final String keyName;
-  final String label;
-
-  @override
-  Widget build(BuildContext context) {
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Chip(
-          label: Text(
-            keyName,
-            style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600),
-          ),
-          padding: EdgeInsets.zero,
-          labelPadding: const EdgeInsets.symmetric(horizontal: 6),
-          materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-          visualDensity: VisualDensity.compact,
-        ),
-        const SizedBox(width: 5),
-        Text(label, style: Theme.of(context).textTheme.bodySmall),
-      ],
-    );
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Icon picker tile
-// ---------------------------------------------------------------------------
-
-class _HoverableIconTile extends StatelessWidget {
-  const _HoverableIconTile({
-    required this.icon,
-    required this.tooltip,
-    required this.isSelected,
-    required this.theme,
-    required this.onTap,
-  });
-
-  final IconData icon;
-  final String tooltip;
-  final bool isSelected;
-  final AppThemeData theme;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    return Tooltip(
-      message: tooltip,
-      child: IconButton(
-        onPressed: onTap,
-        icon: Icon(icon, size: 20),
-        style: ButtonStyle(
-          iconColor: WidgetStateProperty.all(
-            isSelected ? theme.accent : theme.textSecondary,
-          ),
-          backgroundColor: WidgetStateProperty.all(
-            isSelected ? theme.accent.withValues(alpha: 0.2) : Colors.transparent,
-          ),
-          overlayColor: WidgetStateProperty.all(theme.navItemHover),
-          fixedSize: WidgetStateProperty.all(const Size(kElementHeight, kElementHeight)),
-          shape: WidgetStateProperty.all(
-            RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(theme.cornerRadius),
-              side: BorderSide(
-                color: isSelected ? theme.accent : theme.border,
-                width: isSelected ? 2 : 1,
+          },
+          child: Listener(
+            onPointerDown: (e) => _pick(e.localPosition, constraints.maxWidth),
+            onPointerMove: (e) => _pick(e.localPosition, constraints.maxWidth),
+            child: CustomPaint(
+              size: Size(constraints.maxWidth, height),
+              painter: _SaturationValuePainter(
+                hue: hue,
+                saturation: saturation,
+                value: value,
+                radius: radius,
+                border: context.appTheme.border,
               ),
             ),
           ),
-          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
         ),
       ),
+    ),
+  );
+}
+
+class const _SaturationValuePainter({
+  required final double hue,
+  required final double saturation,
+  required final double value,
+  required final double radius,
+  required final Color border,
+}) extends CustomPainter {
+  @override
+  void paint(Canvas canvas, Size size) {
+    final rect = Offset.zero & size;
+    final shape = RRect.fromRectAndRadius(rect, Radius.circular(radius));
+    // Both gradients are flattened before the rounded clip edges them, so
+    // the hue under the black never shows through the corners' soft edge.
+    canvas
+      ..save()
+      ..clipRRect(shape)
+      ..saveLayer(rect, Paint())
+      ..drawRect(
+        rect,
+        Paint()
+          ..shader = LinearGradient(
+            colors: [Colors.white, HSVColor.fromAHSV(1, hue, 1, 1).toColor()],
+          ).createShader(rect),
+      )
+      ..drawRect(
+        rect,
+        Paint()
+          ..shader = const LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [Color(0x00000000), Colors.black],
+          ).createShader(rect),
+      )
+      ..restore()
+      ..restore()
+      ..drawRRect(
+        shape,
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..color = border,
+      );
+    // A white ring edged in black reads on any color under it.
+    const r = _SaturationValueArea.thumbRadius;
+    final center = Offset(
+      r + saturation * (size.width - 2 * r),
+      r + (1 - value) * (size.height - 2 * r),
     );
+    canvas
+      ..drawCircle(center, r + 1, Paint()..color = const Color(0x66000000))
+      ..drawCircle(center, r, Paint()..color = Colors.white)
+      ..drawCircle(
+        center,
+        r - 2.5,
+        Paint()..color = HSVColor.fromAHSV(1, hue, saturation, value).toColor(),
+      );
   }
+
+  @override
+  bool shouldRepaint(_SaturationValuePainter old) =>
+      old.hue != hue ||
+      old.saturation != saturation ||
+      old.value != value ||
+      old.radius != radius ||
+      old.border != border;
 }
 
 // ---------------------------------------------------------------------------
-// Custom slider components
+// Color swatch
 // ---------------------------------------------------------------------------
 
-/// Thumb with a white ring so it stays visible against gradient tracks.
-class _BorderedThumbShape extends SliderComponentShape {
-  const _BorderedThumbShape({
-    required this.color,
-    this.radius = 10.0,
-    this.fillColor,
-    this.borderColor,
-  });
+/// A color slot's swatch with its name and hex code; also the drag feedback.
+class const _ColorSwatch({
+  required final Color color,
+  required final String label,
+  required final String hex,
+  required final double radius,
 
-  final Color color;
-  final double radius;
-  final Color? fillColor;
-  final Color? borderColor;
-
-  static const double _outerDiameter = kSliderIndicatorOuterDiameter;
-  static const double _innerDiameter = kSliderIndicatorInnerDiameter;
-
-  @override
-  Size getPreferredSize(bool isEnabled, bool isDiscrete) =>
-      const Size(_outerDiameter, _outerDiameter);
+  /// 0 at rest, 1 hovered, up to 2 while dragged; deepens the shadow.
+  required final double lift,
+  required final double textOpacity,
+  required final IconData? badge,
+  required final Duration duration,
+}) extends StatelessWidget {
+  /// Gap plus ring width between a tile's edge and its swatch.
+  static const double inset = 5;
+  static const double tileHeight = 94;
 
   @override
-  void paint(
-    PaintingContext context,
-    Offset center, {
-    required Animation<double> activationAnimation,
-    required Animation<double> enableAnimation,
-    required bool isDiscrete,
-    required TextPainter labelPainter,
-    required RenderBox parentBox,
-    required SliderThemeData sliderTheme,
-    required TextDirection textDirection,
-    required double value,
-    required double textScaleFactor,
-    required Size sizeWithOverflow,
-  }) {
-    final canvas = context.canvas;
-    final ringColor = borderColor ?? Colors.white.withValues(alpha: 0.85);
-    final fill = fillColor ?? color;
-    final outerCornerRadius = math.min(radius + 2, _outerDiameter / 2);
-    final innerCornerRadius = math.min(radius, _innerDiameter / 2);
-    final outerRect = Rect.fromCenter(
-      center: center,
-      width: _outerDiameter,
-      height: _outerDiameter,
+  Widget build(BuildContext context) {
+    final theme = context.appTheme;
+    final onColor = contrastColor(color);
+
+    return AnimatedContainer(
+      duration: duration,
+      clipBehavior: Clip.antiAlias,
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(radius),
+        border: Border.all(color: theme.border),
+        // A soft sheen so flat colors read as a physical chip.
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [
+            Color.lerp(color, Colors.white, 0.14)!,
+            color,
+            Color.lerp(color, Colors.black, 0.08)!,
+          ],
+        ),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.08 + 0.1 * lift),
+            blurRadius: 3 + 9 * lift,
+            offset: Offset(0, 1 + 3 * lift),
+          ),
+        ],
+      ),
+      child: Stack(
+        children: [
+          Positioned(
+            left: 10,
+            right: 10,
+            bottom: 8,
+            child: Opacity(
+              opacity: textOpacity,
+              child: Text.rich(
+                maxLines: 2,
+                TextSpan(
+                  text: '$label\n',
+                  style: const TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w700,
+                  ),
+                  children: [
+                    TextSpan(
+                      text: hex,
+                      style: TextStyle(
+                        color: onColor.withValues(alpha: 0.7),
+                        fontSize: 11,
+                        fontWeight: FontWeight.normal,
+                      ),
+                    ),
+                  ],
+                ),
+                style: TextStyle(color: onColor),
+              ),
+            ),
+          ),
+          Positioned(
+            top: 6,
+            right: 6,
+            child: AnimatedSwitcher(
+              duration: kFastAnimation,
+              child: badge == null
+                  ? const SizedBox.shrink()
+                  : CircleAvatar(
+                      key: ValueKey(badge),
+                      radius: 12,
+                      backgroundColor: onColor.withValues(alpha: 0.16),
+                      child: Icon(badge, size: 14, color: onColor),
+                    ),
+            ),
+          ),
+        ],
+      ),
     );
-    final innerRect = Rect.fromCenter(
-      center: center,
-      width: _innerDiameter,
-      height: _innerDiameter,
-    );
-    final outerRadius = Radius.circular(outerCornerRadius);
-    final innerRadius = Radius.circular(innerCornerRadius);
-
-    canvas.drawRRect(
-      RRect.fromRectAndRadius(outerRect, outerRadius),
-      Paint()..color = ringColor,
-    );
-    canvas.drawRRect(
-      RRect.fromRectAndRadius(outerRect, outerRadius),
-      Paint()
-        ..color = Colors.black.withValues(alpha: 0.25)
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 1,
-    );
-    canvas.drawRRect(
-      RRect.fromRectAndRadius(innerRect, innerRadius),
-      Paint()..color = fill,
-    );
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Custom slider track shapes
-// ---------------------------------------------------------------------------
-
-/// Rainbow hue gradient track for the hue slider.
-class _HueTrackShape extends SliderTrackShape {
-  const _HueTrackShape({required this.cornerRadius});
-
-  final double cornerRadius;
-
-  @override
-  Rect getPreferredRect({
-    required RenderBox parentBox,
-    Offset offset = Offset.zero,
-    required SliderThemeData sliderTheme,
-    bool isEnabled = false,
-    bool isDiscrete = false,
-  }) {
-    final trackHeight = sliderTheme.trackHeight ?? 4;
-    const horizontalPadding = _sliderTrackHorizontalPadding;
-    final trackLeft = offset.dx + horizontalPadding;
-    final trackTop = offset.dy + (parentBox.size.height - trackHeight) / 2;
-    final trackWidth = parentBox.size.width - horizontalPadding * 2;
-    return Rect.fromLTWH(trackLeft, trackTop, trackWidth, trackHeight);
-  }
-
-  @override
-  void paint(
-    PaintingContext context,
-    Offset offset, {
-    required RenderBox parentBox,
-    required SliderThemeData sliderTheme,
-    required Animation<double> enableAnimation,
-    required Offset thumbCenter,
-    Offset? secondaryOffset,
-    bool isEnabled = false,
-    bool isDiscrete = false,
-    required TextDirection textDirection,
-  }) {
-    final trackRect = getPreferredRect(
-      parentBox: parentBox,
-      offset: offset,
-      sliderTheme: sliderTheme,
-    );
-
-    final gradient = LinearGradient(
-      colors: [
-        HSVColor.fromAHSV(1, 0, 1, 1).toColor(),
-        HSVColor.fromAHSV(1, 60, 1, 1).toColor(),
-        HSVColor.fromAHSV(1, 120, 1, 1).toColor(),
-        HSVColor.fromAHSV(1, 180, 1, 1).toColor(),
-        HSVColor.fromAHSV(1, 240, 1, 1).toColor(),
-        HSVColor.fromAHSV(1, 300, 1, 1).toColor(),
-        HSVColor.fromAHSV(1, 360, 1, 1).toColor(),
-      ],
-    );
-
-    final paint = Paint()
-      ..shader = gradient.createShader(trackRect)
-      ..style = PaintingStyle.fill;
-    final radius = Radius.circular(
-      math.min(cornerRadius, trackRect.height / 2),
-    );
-
-    context.canvas.drawRRect(RRect.fromRectAndRadius(trackRect, radius), paint);
-  }
-}
-
-/// Two-color gradient track for saturation and brightness sliders.
-class _GradientTrackShape extends SliderTrackShape {
-  const _GradientTrackShape({
-    required this.left,
-    required this.right,
-    required this.cornerRadius,
-  });
-
-  final Color left;
-  final Color right;
-  final double cornerRadius;
-
-  @override
-  Rect getPreferredRect({
-    required RenderBox parentBox,
-    Offset offset = Offset.zero,
-    required SliderThemeData sliderTheme,
-    bool isEnabled = false,
-    bool isDiscrete = false,
-  }) {
-    final trackHeight = sliderTheme.trackHeight ?? 4;
-    const horizontalPadding = _sliderTrackHorizontalPadding;
-    final trackLeft = offset.dx + horizontalPadding;
-    final trackTop = offset.dy + (parentBox.size.height - trackHeight) / 2;
-    final trackWidth = parentBox.size.width - horizontalPadding * 2;
-    return Rect.fromLTWH(trackLeft, trackTop, trackWidth, trackHeight);
-  }
-
-  @override
-  void paint(
-    PaintingContext context,
-    Offset offset, {
-    required RenderBox parentBox,
-    required SliderThemeData sliderTheme,
-    required Animation<double> enableAnimation,
-    required Offset thumbCenter,
-    Offset? secondaryOffset,
-    bool isEnabled = false,
-    bool isDiscrete = false,
-    required TextDirection textDirection,
-  }) {
-    final trackRect = getPreferredRect(
-      parentBox: parentBox,
-      offset: offset,
-      sliderTheme: sliderTheme,
-    );
-
-    final gradient = LinearGradient(colors: [left, right]);
-    final paint = Paint()
-      ..shader = gradient.createShader(trackRect)
-      ..style = PaintingStyle.fill;
-    final radius = Radius.circular(
-      math.min(cornerRadius, trackRect.height / 2),
-    );
-
-    context.canvas.drawRRect(RRect.fromRectAndRadius(trackRect, radius), paint);
-  }
-}
-
-const double _sliderTrackHorizontalPadding = 12.0;
-
-/// Solid active/inactive track with the same geometry as gradient sliders.
-class _SolidTrackShape extends SliderTrackShape {
-  const _SolidTrackShape({required this.cornerRadius});
-
-  final double cornerRadius;
-
-  @override
-  Rect getPreferredRect({
-    required RenderBox parentBox,
-    Offset offset = Offset.zero,
-    required SliderThemeData sliderTheme,
-    bool isEnabled = false,
-    bool isDiscrete = false,
-  }) {
-    final trackHeight = sliderTheme.trackHeight ?? 4;
-    const horizontalPadding = _sliderTrackHorizontalPadding;
-    final trackLeft = offset.dx + horizontalPadding;
-    final trackTop = offset.dy + (parentBox.size.height - trackHeight) / 2;
-    final trackWidth = parentBox.size.width - horizontalPadding * 2;
-    return Rect.fromLTWH(trackLeft, trackTop, trackWidth, trackHeight);
-  }
-
-  @override
-  void paint(
-    PaintingContext context,
-    Offset offset, {
-    required RenderBox parentBox,
-    required SliderThemeData sliderTheme,
-    required Animation<double> enableAnimation,
-    required Offset thumbCenter,
-    Offset? secondaryOffset,
-    bool isEnabled = false,
-    bool isDiscrete = false,
-    required TextDirection textDirection,
-  }) {
-    final trackRect = getPreferredRect(
-      parentBox: parentBox,
-      offset: offset,
-      sliderTheme: sliderTheme,
-    );
-    final radius = Radius.circular(
-      math.min(cornerRadius, trackRect.height / 2),
-    );
-    final trackRRect = RRect.fromRectAndRadius(trackRect, radius);
-
-    final activeColor =
-        sliderTheme.activeTrackColor ?? sliderTheme.thumbColor ?? Colors.blue;
-    final inactiveColor =
-        sliderTheme.inactiveTrackColor ?? activeColor.withValues(alpha: 0.35);
-
-    final canvas = context.canvas;
-    canvas.drawRRect(trackRRect, Paint()..color = inactiveColor);
-
-    final clampedThumbDx = thumbCenter.dx
-        .clamp(trackRect.left, trackRect.right)
-        .toDouble();
-    final activeRect = textDirection == TextDirection.ltr
-        ? Rect.fromLTRB(
-            trackRect.left,
-            trackRect.top,
-            clampedThumbDx,
-            trackRect.bottom,
-          )
-        : Rect.fromLTRB(
-            clampedThumbDx,
-            trackRect.top,
-            trackRect.right,
-            trackRect.bottom,
-          );
-
-    canvas.save();
-    canvas.clipRRect(trackRRect);
-    canvas.drawRect(activeRect, Paint()..color = activeColor);
-    canvas.restore();
   }
 }

@@ -1,93 +1,60 @@
-﻿// Encryption-related dialogs for database security
+// Encryption-related dialogs for database security
 
-import 'package:flutter/material.dart';
-import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
+import '../../core/services/biometric_unlock.dart';
 import '../../core/services/encryption_manager.dart';
 import '../../core/theme/app_theme.dart';
-import 'database_unlock_dialog.dart';
 import '../widgets/dialog_helpers.dart';
 import '../widgets/notification_system.dart';
 import '../widgets/password_field.dart';
 
 /// Dialog to enable encryption with password setup.
 ///
-/// The [title], [message], and [confirmLabel] parameters allow reuse for
-/// related flows such as creating a password for a new encrypted database.
-class EnableEncryptionDialog extends ConsumerStatefulWidget {
-  const EnableEncryptionDialog({
-    super.key,
-    required this.theme,
-    this.encryptionManager,
-    this.title = 'Enable Encryption',
-    this.message = 'Set a password to encrypt your database.',
-    this.confirmLabel = 'Enable',
-  });
-
-  final AppThemeData theme;
-  final EncryptionManager? encryptionManager;
+/// The [title] and [confirmLabel] parameters allow reuse for related flows
+/// such as creating a password for a new encrypted database.
+class const EnableEncryptionDialog({
+  super.key,
+  required final AppThemeData theme,
 
   /// Title shown in the dialog header.
-  final String title;
-
-  /// Instructional message below the header.
-  final String message;
+  final String title = 'Enable Encryption',
 
   /// Label for the confirm button.
-  final String confirmLabel;
+  final String confirmLabel = 'Enable',
+}) extends StatefulWidget {
+  static Future<String?> _show(
+    BuildContext context,
+    EnableEncryptionDialog dialog,
+  ) => showAppDialog<String?>(context: context, builder: (_) => dialog);
 
   /// Shows the dialog for enabling encryption on an existing database.
-  static Future<String?> show(
-    BuildContext context,
-    AppThemeData theme,
-    EncryptionManager encryptionManager,
-  ) async {
-    final result = await showDialog<String?>(
-      context: context,
-      barrierDismissible: true,
-      builder: (context) => DialogInteractionScope(
-        onDismiss: () => Navigator.of(context).pop(null),
-        child: EnableEncryptionDialog(
-          theme: theme,
-          encryptionManager: encryptionManager,
-        ),
-      ),
-    );
-    return result;
-  }
+  static Future<String?> show(BuildContext context, AppThemeData theme) =>
+      _show(context, EnableEncryptionDialog(theme: theme));
 
   /// Shows the dialog for creating a password on a newly created encrypted
   /// database. Returns the password or `null` when the user declines.
   static Future<String?> showForNewDatabase(
     BuildContext context,
     AppThemeData theme,
-  ) async {
-    return showDialog<String?>(
-      context: context,
-      barrierDismissible: true,
-      builder: (context) => DialogInteractionScope(
-        onDismiss: () => Navigator.of(context).pop(null),
-        child: EnableEncryptionDialog(
-          theme: theme,
-          title: 'Create Password',
-          message: 'Set a password for your new encrypted database.',
-          confirmLabel: 'Create',
-        ),
-      ),
-    );
-  }
+  ) => _show(
+    context,
+    EnableEncryptionDialog(
+      theme: theme,
+      title: 'Create Password',
+      confirmLabel: 'Create',
+    ),
+  );
 
   @override
-  ConsumerState<EnableEncryptionDialog> createState() =>
-      _EnableEncryptionDialogState();
+  State<EnableEncryptionDialog> createState() => _EnableEncryptionDialogState();
 }
 
-class _EnableEncryptionDialogState
-    extends ConsumerState<EnableEncryptionDialog> {
+class _EnableEncryptionDialogState extends State<EnableEncryptionDialog> {
   final _formKey = GlobalKey<FormState>();
   final _passwordController = TextEditingController();
   final _confirmController = TextEditingController();
-  final bool _isLoading = false;
+  final _encryptionInfoTooltipKey = GlobalKey<TooltipState>();
 
   @override
   void dispose() {
@@ -96,360 +63,388 @@ class _EnableEncryptionDialogState
     super.dispose();
   }
 
-  Future<void> _confirm() async {
+  // Return the password to the caller so it can perform the enable and
+  // reopen the DB without prompting the user again.
+  void _confirm() {
     if (!_formKey.currentState!.validate()) return;
-
-    // Return the password to the caller so it can perform the enable and
-    // reopen the DB without prompting the user again.
-    final pwd = _passwordController.text;
-    if (!mounted) return;
-    Navigator.of(context).pop(pwd);
+    Navigator.of(context).pop(_passwordController.text);
   }
 
   @override
-  Widget build(BuildContext context) {
-    return DialogInteractionScope(
-      onPrimaryAction: _isLoading ? null : _confirm,
-      onDismiss: () => Navigator.of(context).pop(null),
-      child: ThemedAlertDialog(
-        theme: widget.theme,
-        title: DialogHeader(
-          icon: Icons.lock,
-          title: widget.title,
-          theme: widget.theme,
-          iconColor: widget.theme.baseAccent,
-        ),
-        content: SizedBox(
-          width: 400,
-          child: Form(
-            key: _formKey,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                DialogBanner.caution(
-                  theme: widget.theme,
-                  message:
-                      'WARNING: If you forget your password, your data cannot be recovered!',
-                  textColor: Colors.orange.shade700,
-                ),
-                const SizedBox(height: kDialogSpacing),
-                Text(widget.message, style: TextStyle(color: widget.theme.textSecondary)),
-                const SizedBox(height: kDialogSpacing),
-                PasswordField(
-                  controller: _passwordController,
-                  labelText: 'Password',
-                  validator: requiredPasswordWithLength(),
-                ),
-                const SizedBox(height: 12),
-                PasswordField(
-                  controller: _confirmController,
-                  labelText: 'Confirm Password',
-                  validator: confirmPassword(_passwordController),
-                ),
-                const SizedBox(height: kDialogSpacing),
-                DialogBanner.info(
-                  theme: widget.theme,
-                  message: 'Uses AES-256-GCM with PBKDF2 key derivation',
-                ),
-              ],
-            ),
+  Widget build(BuildContext context) => DialogInteractionScope(
+    onPrimaryAction: _confirm,
+    onDismiss: () => Navigator.of(context).pop(),
+    child: ThemedAlertDialog(
+      title: DialogHeader(
+        icon: Icons.lock,
+        title: widget.title,
+        iconColor: widget.theme.baseAccent,
+      ),
+      titleActions: [
+        Tooltip(
+          key: _encryptionInfoTooltipKey,
+          message: 'Uses AES-256-GCM with PBKDF2 key derivation',
+          child: IconButton(
+            icon: Icon(Icons.info_outline, color: widget.theme.accent),
+            onPressed: () =>
+                _encryptionInfoTooltipKey.currentState?.ensureTooltipVisible(),
           ),
         ),
-        actions: [
-          DialogActionBar(
-            theme: widget.theme,
-            onCancel: () => Navigator.of(context).pop(null),
-            onConfirm: _isLoading ? null : _confirm,
-            confirmIcon: Icons.lock,
-            confirmLabel: widget.confirmLabel,
-            isLoading: _isLoading,
+      ],
+      content: SizedBox(
+        width: 400,
+        child: Form(
+          key: _formKey,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              PasswordField(
+                controller: _passwordController,
+                validator: requiredPasswordWithLength(),
+              ),
+              const SizedBox(height: 12),
+              PasswordField(
+                controller: _confirmController,
+                labelText: 'Confirm Password',
+                validator: confirmPassword(_passwordController),
+              ),
+              const SizedBox(height: kDialogSpacing),
+              DialogBanner.warning(
+                message: 'WARNING: If you forget your password, your data cannot be recovered!',
+              ),
+            ],
           ),
-        ],
-      ),
-    );
-  }
-}
-
-/// Dialog to change encryption password
-class ChangePasswordDialog extends ConsumerStatefulWidget {
-  const ChangePasswordDialog({
-    super.key,
-    required this.theme,
-    required this.encryptionManager,
-  });
-
-  final AppThemeData theme;
-  final EncryptionManager encryptionManager;
-
-  static Future<bool> show(
-    BuildContext context,
-    AppThemeData theme,
-    EncryptionManager encryptionManager,
-  ) async {
-    final result = await showDialog<bool>(
-      context: context,
-      barrierDismissible: true,
-      builder: (context) => DialogInteractionScope(
-        onDismiss: () => Navigator.of(context).pop(false),
-        child: ChangePasswordDialog(
-          theme: theme,
-          encryptionManager: encryptionManager,
         ),
       ),
-    );
-    return result ?? false;
-  }
-
-  @override
-  ConsumerState<ChangePasswordDialog> createState() =>
-      _ChangePasswordDialogState();
+      actions: [
+        DialogActionBar(
+          onCancel: () => Navigator.of(context).pop(),
+          onConfirm: _confirm,
+          confirmIcon: Icons.lock,
+          confirmLabel: widget.confirmLabel,
+        ),
+      ],
+    ),
+  );
 }
 
-class _ChangePasswordDialogState extends ConsumerState<ChangePasswordDialog> {
-  final _formKey = GlobalKey<FormState>();
-  final _currentController = TextEditingController();
-  final _newController = TextEditingController();
-  final _confirmController = TextEditingController();
-  bool _isLoading = false;
+/// Shared shell for a password-confirmed change: validates [fields], runs
+/// [action] while blocking dismissal, then reports [successMessage] and
+/// returns true, or stays open showing the error: an incorrect password on
+/// the password field, anything else as [errorText].
+class const _PasswordActionDialog({
+  required final IconData icon,
+  required final String title,
 
+  /// The fields; the password field shows [passwordError].
+  required final List<Widget> Function(
+    VoidCallback submit,
+    String? passwordError,
+  )
+  fields,
+  required final Future<void> Function() action,
+
+  /// Read once the change succeeds, so it can depend on what was entered.
+  required final String Function() successMessage,
+  required final String Function(Object error) errorText,
+  required final IconData confirmIcon,
+  required final String confirmLabel,
+  required final String loadingLabel,
+
+  /// Pinned above the buttons, outside the scrolling content.
+  final String? warning,
+}) extends StatefulWidget {
   @override
-  void dispose() {
-    _currentController.dispose();
-    _newController.dispose();
-    _confirmController.dispose();
-    super.dispose();
-  }
+  State<_PasswordActionDialog> createState() => _PasswordActionDialogState();
+}
 
-  Future<void> _changePassword() async {
-    if (!_formKey.currentState!.validate()) return;
+class _PasswordActionDialogState extends State<_PasswordActionDialog> {
+  final _form = GlobalKey<FormState>();
+  bool _busy = false;
+  String? _error;
+  String? _passwordError;
 
-    setState(() => _isLoading = true);
-
+  Future<void> _submit() async {
+    if (_busy || !_form.currentState!.validate()) return;
+    FocusScope.of(context).unfocus();
+    setState(() {
+      _busy = true;
+      _error = null;
+      _passwordError = null;
+    });
     try {
-      await widget.encryptionManager.changePassword(
-        _currentController.text,
-        _newController.text,
-      );
-
-      if (mounted) {
-        NotificationManager.instance.success('Password changed successfully');
-        Navigator.of(context).pop(true);
-      }
+      await widget.action();
+      if (!mounted) return;
+      NotificationManager.instance.success(widget.successMessage());
+      // Re-enable popping after the operation; the busy route blocks dismissals.
+      setState(() => _busy = false);
+      Navigator.of(context).pop(true);
     } on InvalidPasswordException {
-      NotificationManager.instance.error('Current password is incorrect');
-      setState(() => _isLoading = false);
-    } catch (e) {
-      NotificationManager.instance.error('Failed to change password: $e');
-      setState(() => _isLoading = false);
+      if (mounted) setState(() => _passwordError = 'Password is incorrect');
+    } catch (error) {
+      if (mounted) setState(() => _error = widget.errorText(error));
+    } finally {
+      if (mounted) setState(() => _busy = false);
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    return DialogInteractionScope(
-      onPrimaryAction: _isLoading ? null : _changePassword,
-      onDismiss: () => Navigator.of(context).pop(false),
-      child: ThemedAlertDialog(
-        theme: widget.theme,
-        title: DialogHeader(
-          icon: Icons.key,
-          title: 'Change Password',
-          theme: widget.theme,
-          iconColor: widget.theme.baseAccent,
-        ),
-        content: SizedBox(
-          width: 400,
-          child: Form(
-            key: _formKey,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                PasswordField(
-                  controller: _currentController,
-                  labelText: 'Current Password',
-                  validator: requiredPassword(
-                    message: 'Current password is required',
+    final theme = context.appTheme;
+    return PopScope(
+      canPop: !_busy,
+      child: DialogInteractionScope(
+        enableEscapeDismiss: !_busy,
+        enableEnterToPrimary: !_busy,
+        onPrimaryAction: _submit,
+        onDismiss: () => Navigator.of(context).pop(false),
+        child: ThemedAlertDialog(
+          maxWidth: 520,
+          maxHeight: 600,
+          showCloseButton: !_busy,
+          title: DialogHeader(icon: widget.icon, title: widget.title),
+          contentChildren: [
+            ExcludeFocus(
+              excluding: _busy,
+              child: AbsorbPointer(
+                absorbing: _busy,
+                child: Form(
+                  key: _form,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    spacing: kDialogSpacing,
+                    children: [
+                      ...widget.fields(_submit, _passwordError),
+                      if (_error != null)
+                        Text(_error!, style: TextStyle(color: theme.secondary)),
+                    ],
                   ),
                 ),
-                const SizedBox(height: kDialogSpacing),
-                const Divider(),
-                const SizedBox(height: kDialogSpacing),
-                PasswordField(
-                  controller: _newController,
-                  labelText: 'New Password',
-                  validator: (value) {
-                    if (value == null || value.isEmpty) {
-                      return 'New password is required';
-                    }
-                    if (value.length < 4) {
-                      return 'Password must be at least 4 characters';
-                    }
-                    if (value == _currentController.text) {
-                      return 'New password must be different';
-                    }
-                    return null;
-                  },
-                ),
-                const SizedBox(height: 12),
-                PasswordField(
-                  controller: _confirmController,
-                  labelText: 'Confirm New Password',
-                  validator: confirmPassword(_newController),
+              ),
+            ),
+          ],
+          actions: [
+            Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              spacing: kDialogSpacing,
+              children: [
+                if (widget.warning case final warning?)
+                  DialogBanner.warning(message: warning),
+                DialogActionBar(
+                  onCancel: () => Navigator.of(context).pop(false),
+                  onConfirm: _submit,
+                  confirmIcon: widget.confirmIcon,
+                  confirmLabel: widget.confirmLabel,
+                  loadingLabel: widget.loadingLabel,
+                  isLoading: _busy,
                 ),
               ],
             ),
-          ),
+          ],
         ),
-        actions: [
-          DialogActionBar(
-            theme: widget.theme,
-            onCancel: () => Navigator.of(context).pop(false),
-            onConfirm: _changePassword,
-            confirmIcon: Icons.key,
-            confirmLabel: 'Change Password',
-            loadingLabel: 'Changing...',
-            isLoading: _isLoading,
-          ),
-        ],
       ),
     );
   }
 }
 
-/// Dialog to disable encryption (requires password confirmation)
-class DisableEncryptionDialog extends ConsumerStatefulWidget {
-  const DisableEncryptionDialog({
-    super.key,
-    required this.theme,
-    required this.encryptionManager,
-  });
+/// Text controllers disposed with the dialog.
+mixin _OwnsControllers<T extends StatefulWidget> on State<T> {
+  final controllers = <TextEditingController>[];
 
-  final AppThemeData theme;
-  final EncryptionManager encryptionManager;
-
-  static Future<String?> show(
-    BuildContext context,
-    AppThemeData theme,
-    EncryptionManager encryptionManager,
-  ) async {
-    final result = await showDialog<String?>(
-      context: context,
-      barrierDismissible: true,
-      builder: (context) => DialogInteractionScope(
-        onDismiss: () => Navigator.of(context).pop(null),
-        child: DisableEncryptionDialog(
-          theme: theme,
-          encryptionManager: encryptionManager,
-        ),
-      ),
-    );
-    return result;
+  TextEditingController controller() {
+    final controller = TextEditingController();
+    controllers.add(controller);
+    return controller;
   }
 
   @override
-  ConsumerState<DisableEncryptionDialog> createState() =>
+  void dispose() {
+    for (final controller in controllers) {
+      controller.dispose();
+    }
+    super.dispose();
+  }
+}
+
+TextStyle _hintStyle(AppThemeData theme) =>
+    TextStyle(color: theme.textSecondary, fontSize: 13);
+
+/// Asks for the database password before pairing biometric unlock, which
+/// then shows the system prompt. Returns whether the pairing was saved.
+class const BiometricPairDialog({
+  super.key,
+  required final Future<void> Function(String password) onPair,
+}) extends StatefulWidget {
+  static Future<bool> show(
+    BuildContext context,
+    Future<void> Function(String password) onPair,
+  ) async =>
+      await showAppDialog<bool>(
+        context: context,
+        builder: (_) => BiometricPairDialog(onPair: onPair),
+      ) ??
+      false;
+
+  @override
+  State<BiometricPairDialog> createState() => _BiometricPairDialogState();
+}
+
+class _BiometricPairDialogState extends State<BiometricPairDialog>
+    with _OwnsControllers {
+  late final _password = controller();
+
+  @override
+  Widget build(BuildContext context) {
+    final label = BiometricUnlock.label;
+    return _PasswordActionDialog(
+      icon: Icons.fingerprint,
+      title: '$label Unlock',
+      action: () => widget.onPair(_password.text),
+      successMessage: () => '$label unlock turned on for this database',
+      errorText: (_) =>
+          '$label was not confirmed, so nothing changed. Try again.',
+      confirmIcon: Icons.fingerprint,
+      confirmLabel: 'Turn On',
+      loadingLabel: 'Confirming...',
+      fields: (submit, passwordError) => [
+        Text(
+          'Enter the password once to unlock this database with $label.',
+          style: _hintStyle(context.appTheme),
+        ),
+        PasswordField(
+          controller: _password,
+          labelText: 'Database Password',
+          errorText: passwordError,
+          validator: requiredPassword(),
+          textInputAction: TextInputAction.done,
+          onFieldSubmitted: (_) => submit(),
+        ),
+      ],
+    );
+  }
+}
+
+/// Confirms the password, then removes encryption from the database.
+/// Returns whether encryption was removed.
+class const DisableEncryptionDialog({
+  super.key,
+  required final Future<void> Function(String password) onDisable,
+}) extends StatefulWidget {
+  static Future<bool> show(
+    BuildContext context,
+    Future<void> Function(String password) onDisable,
+  ) async =>
+      await showAppDialog<bool>(
+        context: context,
+        builder: (_) => DisableEncryptionDialog(onDisable: onDisable),
+      ) ??
+      false;
+
+  @override
+  State<DisableEncryptionDialog> createState() =>
       _DisableEncryptionDialogState();
 }
 
-class _DisableEncryptionDialogState
-    extends ConsumerState<DisableEncryptionDialog> {
-  final _formKey = GlobalKey<FormState>();
-  final _passwordController = TextEditingController();
-  bool _isLoading = false;
+class _DisableEncryptionDialogState extends State<DisableEncryptionDialog>
+    with _OwnsControllers {
+  late final _password = controller();
 
   @override
-  void dispose() {
-    _passwordController.dispose();
-    super.dispose();
-  }
-
-  Future<void> _confirm() async {
-    if (!_formKey.currentState!.validate()) return;
-    final pwd = _passwordController.text;
-
-    // validate password before closing
-    setState(() => _isLoading = true);
-    try {
-      // attempt a quick decrypt to verify the password
-      await widget.encryptionManager.decrypt(pwd);
-      if (!mounted) return;
-      Navigator.of(context).pop(pwd);
-    } on InvalidPasswordException catch (_) {
-      NotificationManager.instance.error('Incorrect password');
-    } catch (e) {
-      NotificationManager.instance.error('Failed to verify password: $e');
-    } finally {
-      if (mounted) setState(() => _isLoading = false);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return DialogInteractionScope(
-      onPrimaryAction: _isLoading ? null : _confirm,
-      onDismiss: () => Navigator.of(context).pop(null),
-      child: ThemedAlertDialog(
-        theme: widget.theme,
-        title: DialogHeader(
-          icon: Icons.lock_open,
-          title: 'Disable Encryption',
-          theme: widget.theme,
-          iconColor: Colors.red,
-        ),
-        content: SizedBox(
-          width: 400,
-          child: Form(
-            key: _formKey,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                DialogBanner.danger(
-                  theme: widget.theme,
-                  message:
-                      'WARNING: This will remove encryption from your database. '
-                      'Your data will be stored in plain text.',
-                  textColor: Colors.red.shade700,
-                ),
-                const SizedBox(height: kDialogSpacing),
-                PasswordField(
-                  controller: _passwordController,
-                  labelText: 'Enter Password',
-                  validator: requiredPassword(),
-                ),
-              ],
-            ),
-          ),
-        ),
-        actions: [
-          DialogActionBar(
-            theme: widget.theme,
-            onCancel: () => Navigator.of(context).pop(null),
-            onConfirm: _confirm,
-            confirmIcon: Icons.lock_open,
-            confirmLabel: 'Disable',
-            loadingLabel: 'Disabling...',
-            isLoading: _isLoading,
-            destructive: true,
-          ),
-        ],
+  Widget build(BuildContext context) => _PasswordActionDialog(
+    icon: Icons.lock_open,
+    title: 'Disable Encryption',
+    action: () => widget.onDisable(_password.text),
+    successMessage: () => 'Database encryption disabled',
+    errorText: (error) => 'Failed to disable encryption: $error',
+    confirmIcon: Icons.lock_open,
+    confirmLabel: 'Disable',
+    loadingLabel: 'Disabling...',
+    warning:
+        'Your database will be stored in plain text without password '
+        'protection.',
+    fields: (submit, passwordError) => [
+      PasswordField(
+        controller: _password,
+        labelText: 'Enter Password',
+        errorText: passwordError,
+        validator: requiredPassword(),
+        textInputAction: TextInputAction.done,
+        onFieldSubmitted: (_) => submit(),
       ),
-    );
-  }
+    ],
+  );
 }
 
-/// Dialog to prompt for password when opening an encrypted database
-class UnlockDatabaseDialog {
-  const UnlockDatabaseDialog._();
+/// Changes the password of an encrypted database. Returns whether it changed.
+class const ChangePasswordDialog({
+  super.key,
+  required final Future<void> Function(
+    String currentPassword,
+    String newPassword,
+  )
+  onChangePassword,
+}) extends StatefulWidget {
+  static Future<bool> show(
+    BuildContext context,
+    Future<void> Function(String currentPassword, String newPassword)
+    onChangePassword,
+  ) async =>
+      await showAppDialog<bool>(
+        context: context,
+        builder: (_) =>
+            ChangePasswordDialog(onChangePassword: onChangePassword),
+      ) ??
+      false;
 
-  static Future<String?> show(BuildContext context, AppThemeData theme) {
-    return DatabaseUnlockDialog.show(
-      context,
-      theme,
-      title: 'Unlock Database',
-      message: 'Your database is encrypted. Please enter your password to unlock it.',
-      barrierDismissible: true,
-    );
-  }
+  @override
+  State<ChangePasswordDialog> createState() => _ChangePasswordDialogState();
+}
+
+class _ChangePasswordDialogState extends State<ChangePasswordDialog>
+    with _OwnsControllers {
+  late final _current = controller();
+  late final _new = controller();
+  late final _confirm = controller();
+
+  @override
+  Widget build(BuildContext context) => _PasswordActionDialog(
+    icon: Icons.key,
+    title: 'Change Database Password',
+    action: () => widget.onChangePassword(_current.text, _new.text),
+    successMessage: () => _new.text == _current.text
+        ? 'Isn\'t this the same password? Very interesting...'
+        : 'Password changed successfully',
+    errorText: (error) => 'Failed to change password: $error',
+    confirmIcon: Icons.key,
+    confirmLabel: 'Change Password',
+    loadingLabel: 'Changing...',
+    fields: (submit, passwordError) => [
+      PasswordField(
+        controller: _current,
+        labelText: 'Current Password',
+        errorText: passwordError,
+        textInputAction: TextInputAction.next,
+        validator: requiredPassword(message: 'Current password is required'),
+      ),
+      Divider(height: 37 - 2 * kDialogSpacing, color: context.appTheme.border),
+      PasswordField(
+        controller: _new,
+        labelText: 'New Password',
+        textInputAction: TextInputAction.next,
+        validator: requiredPasswordWithLength(
+          emptyMessage: 'New password is required',
+        ),
+      ),
+      PasswordField(
+        controller: _confirm,
+        labelText: 'Confirm New Password',
+        textInputAction: TextInputAction.done,
+        onFieldSubmitted: (_) => submit(),
+        validator: confirmPassword(_new),
+      ),
+    ],
+  );
 }

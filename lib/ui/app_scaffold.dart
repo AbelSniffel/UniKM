@@ -4,7 +4,7 @@ library;
 import 'dart:async';
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:screen_retriever/screen_retriever.dart';
@@ -12,47 +12,35 @@ import 'package:window_manager/window_manager.dart';
 
 import '../core/constants/app_constants.dart';
 import '../core/services/backup_service.dart';
+import '../core/services/deadline_notification_service.dart';
 import '../core/services/logging.dart';
 import '../core/services/update_service.dart';
 import '../core/settings/settings_model.dart';
-import '../core/theme/app_theme.dart';
+import '../app/application/update_controller.dart';
 import '../providers/app_providers.dart';
 import '../core/models/device_sync_models.dart';
-import 'dialogs/device_sync_dialog.dart';
-import 'dialogs/import_export_dialog.dart';
+import 'dialogs/incoming_pair_dialog.dart';
+import 'dialogs/old_app_dialog.dart';
+import 'dialogs/update_dialog.dart';
+import 'dialogs/dialog_gallery.dart' show withDialogGallery;
 import 'pages/add_games_page.dart';
-import 'pages/settings_sections/database_section.dart'
-    show showChangeDatabaseDialog;
 import 'pages/home_page.dart';
+import 'pages/home_sections/selection_ribbon_host.dart';
 import 'pages/settings_page.dart';
-import 'pages/update_page.dart';
 import 'widgets/navigation_panel.dart' as nav_panel;
-import 'widgets/animated_gradient_bar.dart';
-import 'widgets/app_progress_indicator.dart';
+import 'widgets/background_pattern.dart';
+import 'widgets/app_page_stack.dart';
+import 'widgets/focus_anchor.dart';
 import 'widgets/dev_window.dart';
+import 'widgets/app_title_bar.dart';
 import 'widgets/dialog_helpers.dart';
 import 'widgets/notification_system.dart';
-import 'widgets/pair_code_widgets.dart';
-import 'widgets/popup_menu_helpers.dart';
+import 'widgets/sync_progress_notifications.dart';
 
 const int _kLargeLibraryNavAnimationThreshold = 250;
-const double _kDetachedGradientBarExtent = 6.0;
 
-enum _ShellPageTransitionStyle {
-  pageScroll,
-  fadeThrough,
-  slideFade,
-  sharedAxis,
-}
-
-const _ShellPageTransitionStyle _kShellPageTransitionStyle =
-    _ShellPageTransitionStyle.slideFade;
-
-/// Navigation items5
 /// Main app scaffold
-class AppScaffold extends ConsumerStatefulWidget {
-  const AppScaffold({super.key});
-
+class const AppScaffold({super.key}) extends ConsumerStatefulWidget {
   @override
   ConsumerState<AppScaffold> createState() => _AppScaffoldState();
 }
@@ -62,76 +50,75 @@ class _AppScaffoldState extends ConsumerState<AppScaffold>
   Timer? _windowSaveDebounce;
   bool _applyingSavedWindowState = false;
   Timer? _autoBackupTimer;
+  // (database revision, library revision) of the last auto backup, so an
+  // unchanged library is not backed up again.
+  (int, int)? _lastAutoBackupMark;
   Timer? _autoUpdateTimer;
-  bool _isClosingWindow = false;
   bool _windowMaximized = false;
   NavBarPosition? _lastNavPosition;
-  NavItem? _previousPageNav;
-  bool _navCollapseToggled = false;
-  Timer? _navCollapseAnimTimer;
+  Size? _lastViewportSize;
+  bool _navSelectionTransitionActive = false;
+  Timer? _navSelectionAnimTimer;
   final Set<String> _handledPairRequestPrompts = <String>{};
+  final _syncProgressNotifications = SyncProgressNotifications();
+  StreamSubscription<SyncEvent>? _syncProgressSub;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     windowManager.addListener(this);
+    _syncProgressSub = ref
+        .read(deviceSyncServiceProvider)
+        .syncEvents
+        .listen(_syncProgressNotifications.handle);
     _applyMobileSystemUiMode();
     _initWindow();
     _initAutoBackup();
     _initAutoUpdateChecks();
+    // UniKM 1.3.0 still installed beside this app holds the library.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) unawaited(showOldAppDialogIfInstalled(context, ref));
+    });
   }
 
   @override
   void dispose() {
     _cancelAllTimers();
+    _syncProgressSub?.cancel();
+    _syncProgressNotifications.dispose();
     WidgetsBinding.instance.removeObserver(this);
     windowManager.removeListener(this);
     super.dispose();
   }
 
   void _cancelAllTimers() {
-    _windowSaveDebounce = _cancelTimer(_windowSaveDebounce);
-    _autoBackupTimer = _cancelTimer(_autoBackupTimer);
-    _autoUpdateTimer = _cancelTimer(_autoUpdateTimer);
-    _navCollapseAnimTimer = _cancelTimer(_navCollapseAnimTimer);
-  }
-
-  Timer? _cancelTimer(Timer? timer) {
-    timer?.cancel();
-    return null;
-  }
-
-  Timer _replaceTimer(
-    Timer? timer,
-    Duration duration,
-    void Function() callback,
-  ) {
-    timer?.cancel();
-    return Timer(duration, callback);
-  }
-
-  Timer _replacePeriodicTimer(
-    Timer? timer,
-    Duration duration,
-    void Function(Timer) callback,
-  ) {
-    timer?.cancel();
-    return Timer.periodic(duration, callback);
+    for (final timer in [
+      _windowSaveDebounce,
+      _autoBackupTimer,
+      _autoUpdateTimer,
+      _navSelectionAnimTimer,
+    ]) {
+      timer?.cancel();
+    }
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
+      // A midnight passed asleep, when timers don't run.
+      ref.read(currentDayProvider.notifier).check();
       _applyMobileSystemUiMode();
+      unawaited(ref.read(deviceSyncProvider.notifier).setForeground(true));
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      unawaited(ref.read(deviceSyncProvider.notifier).setForeground(false));
     }
   }
 
   void _applyMobileSystemUiMode() {
-    if (!Platform.isAndroid) {
-      return;
-    }
-
+    if (!Platform.isAndroid) return;
     unawaited(
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky),
     );
@@ -154,56 +141,41 @@ class _AppScaffoldState extends ConsumerState<AppScaffold>
 
   void _updateAutoBackup() {
     final shellSettings = ref.read(appShellSettingsProvider);
-    final autoBackupEnabled = shellSettings.autoBackupEnabled;
     final intervalMinutes = shellSettings.autoBackupIntervalMinutes;
+    void setNextBackup(DateTime? time) =>
+        ref.read(nextAutoBackupTimeProvider.notifier).set(time);
+    _autoBackupTimer?.cancel();
+    _autoBackupTimer = null;
 
-    if (autoBackupEnabled && intervalMinutes > 0) {
-      final interval = Duration(minutes: intervalMinutes);
-
-      // Update the next backup time provider
-      ref
-          .read(nextAutoBackupTimeProvider.notifier)
-          .setNextBackupTime(DateTime.now().add(interval));
-
-      _autoBackupTimer = _replacePeriodicTimer(_autoBackupTimer, interval, (
-        _,
-      ) async {
-        if (!mounted) return;
-
-        // Update next backup time
-        ref
-            .read(nextAutoBackupTimeProvider.notifier)
-            .setNextBackupTime(DateTime.now().add(interval));
-
-        try {
-          final backupService = ref.read(backupServiceProvider);
-          final result = await backupService.createBackup();
-          if (result.success) {
-            // Silent success - don't spam notifications for auto backups
-            // Only log in debug mode
-            if (ref.read(appShellSettingsProvider).developerMode) {
-              NotificationManager.instance.info(
-                'Auto backup created: ${result.backupInfo?.fileName}',
-              );
-            }
-          }
-        } catch (e) {
-          // Silent failure for auto backups - log but don't disrupt user
-          AppLog.w('Auto backup failed', error: e);
-        }
-      });
-    } else {
-      _autoBackupTimer = _cancelTimer(_autoBackupTimer);
-      // Clear next backup time if disabled
-      ref.read(nextAutoBackupTimeProvider.notifier).setNextBackupTime(null);
+    if (!shellSettings.autoBackupEnabled || intervalMinutes <= 0) {
+      setNextBackup(null);
+      return;
     }
+    final interval = Duration(minutes: intervalMinutes);
+    setNextBackup(DateTime.now().add(interval));
+    _autoBackupTimer = Timer.periodic(interval, (_) async {
+      if (!mounted) return;
+      setNextBackup(DateTime.now().add(interval));
+      // Auto backups stay silent.
+      try {
+        final db = ref.read(databaseProvider);
+        if (db == null) return;
+        final dbRevision = ref.read(databaseNotifierProvider).revision;
+        final mark = (dbRevision, await db.getLocalSyncRevision());
+        if (!mounted || mark == _lastAutoBackupMark) return;
+        final result = await ref.read(backupServiceProvider).createBackup();
+        if (result.success) _lastAutoBackupMark = mark;
+      } catch (e) {
+        AppLog.w('Auto backup failed', error: e);
+      }
+    });
   }
 
   void _scheduleNextAutoUpdateCheck({bool useStartupDelay = false}) {
-    final updatesSettings = ref.read(updatesSettingsProvider);
-    if (!updatesSettings.autoCheckEnabled) {
-      _autoUpdateTimer = _cancelTimer(_autoUpdateTimer);
-      ref.read(nextAutoUpdateTimeProvider.notifier).setNextUpdateTime(null);
+    _autoUpdateTimer?.cancel();
+    _autoUpdateTimer = null;
+    if (!ref.read(updatesSettingsProvider).autoCheckEnabled) {
+      ref.read(nextAutoUpdateTimeProvider.notifier).set(null);
       return;
     }
 
@@ -213,9 +185,9 @@ class _AppScaffoldState extends ConsumerState<AppScaffold>
 
     ref
         .read(nextAutoUpdateTimeProvider.notifier)
-        .setNextUpdateTime(DateTime.now().add(delay));
+        .set(DateTime.now().add(delay));
 
-    _autoUpdateTimer = _replaceTimer(_autoUpdateTimer, delay, () async {
+    _autoUpdateTimer = Timer(delay, () async {
       if (!mounted) return;
 
       try {
@@ -238,8 +210,14 @@ class _AppScaffoldState extends ConsumerState<AppScaffold>
   Future<void> _initWindow() async {
     if (!_hasDesktopWindowControls) return;
 
+    if (!ref.read(desktopWindowSessionProvider).claimInitialization()) {
+      final maximized = await windowManager.isMaximized();
+      if (mounted) setState(() => _windowMaximized = maximized);
+      return;
+    }
+
     await windowManager.ensureInitialized();
-    // Prevent immediate close so we can persist encrypted DB changes.
+    // Closing waits for UniKMBootstrap.onWindowClose to save the database.
     await windowManager.setPreventClose(true);
 
     _applyingSavedWindowState = true;
@@ -247,9 +225,7 @@ class _AppScaffoldState extends ConsumerState<AppScaffold>
 
     // Always use the primary display to avoid off-screen launches.
     final hasSaved = settings.windowX != null && settings.windowY != null;
-    final primary = await screenRetriever.getPrimaryDisplay();
-    final targetDisplay = primary;
-
+    final targetDisplay = await screenRetriever.getPrimaryDisplay();
     final targetVisible = targetDisplay.visibleSize ?? targetDisplay.size;
     final targetOrigin = targetDisplay.visiblePosition ?? Offset.zero;
 
@@ -278,7 +254,7 @@ class _AppScaffoldState extends ConsumerState<AppScaffold>
       backgroundColor: Colors.transparent,
       skipTaskbar: false,
       titleBarStyle: TitleBarStyle.hidden,
-      title: AppConstants.appTitle,
+      title: kAppName,
     );
 
     await windowManager.waitUntilReadyToShow(windowOptions, () async {
@@ -293,335 +269,233 @@ class _AppScaffoldState extends ConsumerState<AppScaffold>
     await windowManager.show();
     await windowManager.focus();
 
-    if (Platform.isWindows) {
+    // Best effort only: Windows briefly pins the window on top to take focus.
+    Future<void> refocus({bool? alwaysOnTop}) async {
       try {
-        await windowManager.setAlwaysOnTop(true);
+        if (alwaysOnTop != null) {
+          await windowManager.setAlwaysOnTop(alwaysOnTop);
+        }
         await windowManager.focus();
-      } catch (_) {
-        // Best effort only.
-      }
-
-      unawaited(
-        Future<void>.delayed(const Duration(milliseconds: 160), () async {
-          if (!mounted) return;
-          try {
-            await windowManager.setAlwaysOnTop(false);
-            await windowManager.focus();
-          } catch (_) {
-            // Best effort only.
-          }
-        }),
-      );
-      return;
+      } catch (_) {}
     }
 
+    final isWindows = Platform.isWindows;
+    if (isWindows) await refocus(alwaysOnTop: true);
     unawaited(
-      Future<void>.delayed(const Duration(milliseconds: 80), () async {
-        if (!mounted) return;
-        try {
-          await windowManager.focus();
-        } catch (_) {
-          // Best effort only.
-        }
-      }),
+      Future<void>.delayed(
+        Duration(milliseconds: isWindows ? 160 : 80),
+        () async {
+          if (mounted) await refocus(alwaysOnTop: isWindows ? false : null);
+        },
+      ),
     );
   }
 
   void _scheduleSaveWindowState() {
     if (_applyingSavedWindowState) return;
 
-    _windowSaveDebounce = _replaceTimer(
-      _windowSaveDebounce,
-      const Duration(milliseconds: 250),
-      () async {
-        try {
-          final size = await windowManager.getSize();
-          final pos = await windowManager.getPosition();
-          final maximized = await windowManager.isMaximized();
-
-          final settingsNotifier = ref.read(settingsProvider.notifier);
-          await settingsNotifier.setSetting(
-            SettingsKeys.windowWidth,
-            size.width,
-          );
-          await settingsNotifier.setSetting(
-            SettingsKeys.windowHeight,
-            size.height,
-          );
-          await settingsNotifier.setSetting(SettingsKeys.windowX, pos.dx);
-          await settingsNotifier.setSetting(SettingsKeys.windowY, pos.dy);
-          await settingsNotifier.setSetting(
-            SettingsKeys.windowMaximized,
-            maximized,
-          );
-        } catch (_) {
-          // Best effort only
-        }
-      },
-    );
+    _windowSaveDebounce?.cancel();
+    _windowSaveDebounce = Timer(const Duration(milliseconds: 250), () async {
+      try {
+        final maximized = await windowManager.isMaximized();
+        // A maximized window keeps the size it restores to.
+        final bounds = maximized ? null : await windowManager.getBounds();
+        await ref.read(settingsProvider.notifier).setMany({
+          if (bounds != null) ...{
+            SettingsKeys.windowWidth: bounds.width,
+            SettingsKeys.windowHeight: bounds.height,
+            SettingsKeys.windowX: bounds.left,
+            SettingsKeys.windowY: bounds.top,
+          },
+          SettingsKeys.windowMaximized: maximized,
+        });
+      } catch (_) {
+        // Best effort only
+      }
+    });
   }
+
+  // Windows reports both the "-d" events and these; Linux only these.
+  @override
+  void onWindowResize() => _scheduleSaveWindowState();
 
   @override
   void onWindowResized() => _scheduleSaveWindowState();
 
   @override
+  void onWindowMove() => _scheduleSaveWindowState();
+
+  @override
   void onWindowMoved() => _scheduleSaveWindowState();
 
   @override
-  void onWindowMaximize() {
-    _scheduleSaveWindowState();
-    if (mounted && Platform.isLinux) setState(() => _windowMaximized = true);
-  }
+  void onWindowMaximize() => _onMaximizedChanged(true);
 
   @override
-  void onWindowUnmaximize() {
+  void onWindowUnmaximize() => _onMaximizedChanged(false);
+
+  void _onMaximizedChanged(bool maximized) {
     _scheduleSaveWindowState();
-    if (mounted && Platform.isLinux) setState(() => _windowMaximized = false);
-  }
-
-  Future<void> _cleanupOnClose() async {
-    final session = ref.read(encryptedDbSessionProvider);
-    if (session != null) {
-      try {
-        if (session.shouldPersistOnClose()) {
-          NotificationManager.instance.info('Saving encrypted database…');
-        }
-        await session.closeAndPersist(ref.read(requireDatabaseProvider));
-      } catch (e) {
-        // Avoid trapping the user in a close loop.
-        NotificationManager.instance.error(
-          'Failed to save encrypted database: $e',
-        );
-      }
-    } else {
-      try {
-        await ref.read(requireDatabaseProvider).close();
-      } catch (e) {
-        // Ignore close errors on shutdown, but log for debugging
-        AppLog.d('Database close on shutdown failed: $e');
-      }
-    }
-  }
-
-  @override
-  void onWindowClose() async {
-    if (_isClosingWindow) {
-      return;
-    }
-
-    final isPreventClose = await windowManager.isPreventClose();
-    if (!isPreventClose) return;
-
-    _isClosingWindow = true;
-
-    try {
-      await windowManager.hide();
-    } catch (_) {
-      // Best effort only.
-    }
-
-    try {
-      await _cleanupOnClose();
-    } finally {
-      try {
-        await windowManager.setPreventClose(false);
-        await windowManager.close();
-      } catch (_) {
-        await windowManager.destroy();
-      }
+    if (mounted && Platform.isLinux) {
+      setState(() => _windowMaximized = maximized);
     }
   }
 
   @override
   Widget build(BuildContext context) {
+    void updateReminderSchedule() {
+      unawaited(
+        DeadlineNotificationService.instance
+            .updateSchedule(
+              ref.read(allGamesProvider),
+              enabled: ref
+                  .read(notificationsSettingsProvider)
+                  .deadlineReminders,
+            )
+            .catchError(
+              (Object error) =>
+                  AppLog.w('Could not schedule deadline reminders: $error'),
+            ),
+      );
+    }
+
+    ref.listen(allGamesProvider, (_, _) => updateReminderSchedule());
+    ref.listen(
+      notificationsSettingsProvider,
+      (_, _) => updateReminderSchedule(),
+    );
     final theme = ref.watch(themeProvider);
     final currentNav = ref.watch(currentNavProvider);
-    final shellSettings = ref.watch(appShellSettingsProvider);
+    final showSelectionRibbon =
+        currentNav == NavItem.home && ref.watch(selectionRibbonOpenProvider);
+    // Only the navigation settings shape the shell; saving the window size or
+    // collapsing the settings rail must not rebuild it.
+    final shellSettings = ref.watch(
+      appShellSettingsProvider.select(
+        (s) => (
+          navBarPosition: s.navBarPosition,
+          navBarAppearance: s.navBarAppearance,
+          navExpansionMode: s.navExpansionMode,
+          gradientAnimation: s.gradientAnimation,
+        ),
+      ),
+    );
+    final hideNavForSelection =
+        showSelectionRibbon &&
+        shellSettings.navBarPosition == NavBarPosition.bottom;
     final databaseRevision = ref.watch(
       databaseNotifierProvider.select((state) => state.revision),
     );
-    final platform = Theme.of(context).platform;
-    final isMobilePlatform =
-        platform == TargetPlatform.android || platform == TargetPlatform.iOS;
-    final viewportWidth = MediaQuery.sizeOf(context).width;
+    final viewportSize = MediaQuery.sizeOf(context);
+    final viewportChanged =
+        _lastViewportSize != null && _lastViewportSize != viewportSize;
+    _lastViewportSize = viewportSize;
+    final viewportWidth = viewportSize.width;
 
     ref.listen<UpdatesSettings>(updatesSettingsProvider, (previous, next) {
-      if (previous == null) {
-        return;
-      }
-
-      if (previous.autoCheckEnabled != next.autoCheckEnabled) {
+      if (previous != null &&
+          previous.autoCheckEnabled != next.autoCheckEnabled) {
         _scheduleNextAutoUpdateCheck();
       }
     });
 
-    ref.listen<NavItem>(currentNavProvider, (previous, next) {
-      if (previous == null || previous == next) return;
-      _previousPageNav = previous;
+    // The More menu's Updates item and update notifications open the dialog.
+    ref.listen(updateDialogOpenProvider, (_, open) async {
+      if (!open) return;
+      final dialogOpen = ref.read(updateDialogOpenProvider.notifier);
+      await showUpdateDialog(context);
+      dialogOpen.set(false);
     });
 
-    // When the user explicitly toggles collapse/expand, temporarily lift the
-    // large-library animation skip so the panel always animates smoothly.
-    ref.listen<bool>(
-      appShellSettingsProvider.select((s) => s.navBarCollapsed),
-      (previous, next) {
-        if (previous == null || previous == next) return;
-        setState(() => _navCollapseToggled = true);
-        _navCollapseAnimTimer = _replaceTimer(
-          _navCollapseAnimTimer,
-          kNavPanelMotionAnimation,
-          () {
-            if (mounted) setState(() => _navCollapseToggled = false);
-          },
-        );
-      },
-    );
+    ref.listen<bool>(selectionRibbonOpenProvider, (previous, next) {
+      if (previous == null || previous == next) return;
+      if (!next) {
+        ref.read(selectionMultiSelectModeProvider.notifier).set(false);
+      }
+      setState(() => _navSelectionTransitionActive = true);
+      _navSelectionAnimTimer?.cancel();
+      _navSelectionAnimTimer = Timer(kNavPanelMotionAnimation, () {
+        if (mounted) setState(() => _navSelectionTransitionActive = false);
+      });
+    });
 
+    // Prompt for one new incoming pair request at a time.
     ref.listen(deviceSyncProvider, (previous, next) {
-      final snapshot = next.asData?.value;
-      if (snapshot == null) {
-        return;
-      }
-
-      final activeIds = snapshot.pendingPairRequests
-          .map((r) => r.requestId)
-          .toSet();
-      _handledPairRequestPrompts.removeWhere((id) => !activeIds.contains(id));
-
-      if (snapshot.pendingPairRequests.isEmpty) {
-        return;
-      }
-
-      for (final request in snapshot.pendingPairRequests) {
-        if (_handledPairRequestPrompts.contains(request.requestId)) {
-          continue;
-        }
-        _handledPairRequestPrompts.add(request.requestId);
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (!mounted) return;
-          final latest = ref.read(deviceSyncProvider).asData?.value;
-          final stillPending =
-              latest?.pendingPairRequests.any(
-                (pending) => pending.requestId == request.requestId,
-              ) ??
-              false;
-          if (!stillPending) {
-            _handledPairRequestPrompts.remove(request.requestId);
-            return;
-          }
+      final pending = next.asData?.value.pendingPairRequests;
+      if (pending == null) return;
+      final activeIds = {for (final r in pending) r.requestId};
+      _handledPairRequestPrompts.retainWhere(activeIds.contains);
+      final request = pending
+          .where((r) => !_handledPairRequestPrompts.contains(r.requestId))
+          .firstOrNull;
+      if (request == null) return;
+      _handledPairRequestPrompts.add(request.requestId);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        final stillPending =
+            ref
+                .read(deviceSyncProvider)
+                .asData
+                ?.value
+                .pendingPairRequests
+                .any((r) => r.requestId == request.requestId) ??
+            false;
+        if (stillPending) {
           _showIncomingPairRequestPrompt(context, request);
-        });
-        break;
-      }
+        } else {
+          _handledPairRequestPrompts.remove(request.requestId);
+        }
+      });
     });
 
     final navPosition = shellSettings.navBarPosition;
     final navAppearance = shellSettings.navBarAppearance;
     final gradientAnimation = shellSettings.gradientAnimation;
-    final useInnerNavGradient = shellSettings.navPanelGradientBar;
-    final isVerticalNavBase =
-        navPosition == NavBarPosition.left ||
-        navPosition == NavBarPosition.right;
-    final baseNavCollapsed = isMobilePlatform || shellSettings.navBarCollapsed;
-    final baseNavWidth = useInnerNavGradient && isVerticalNavBase
-        ? (baseNavCollapsed
-              ? nav_panel.kNavigationPanelInnerGradientCollapsedWidth
-              : nav_panel.kNavigationPanelInnerGradientExpandedWidth)
-        : (baseNavCollapsed
-              ? nav_panel.kNavigationPanelCollapsedWidth
-              : nav_panel.kNavigationPanelExpandedWidth);
-    final projectedContentWidth = switch (navPosition) {
-      NavBarPosition.left || NavBarPosition.right =>
-        viewportWidth -
-            (baseNavWidth +
-                (useInnerNavGradient ? 0.0 : _kDetachedGradientBarExtent)),
-      NavBarPosition.top || NavBarPosition.bottom => viewportWidth,
-    };
-    final isVeryNarrowLayout =
-        projectedContentWidth < kVeryNarrowLayoutBreakpoint;
-    final forceCollapsedNav = isMobilePlatform || isVeryNarrowLayout;
-    final navCollapsed = forceCollapsedNav || shellSettings.navBarCollapsed;
+    // Measure against the width the selected button needs when expanded.
+    // Using the current collapsed width would shift the breakpoint on resize.
+    final baseNavCollapsed = navAppearance == NavBarAppearance.iconOnly;
+    final isVeryNarrowLayout = nav_panel.isVeryNarrowAppLayout(
+      viewportWidth,
+      position: navPosition,
+      appearance: navAppearance,
+    );
+    final forceCollapsedNav = isVeryNarrowLayout;
+    final navCollapsed =
+        baseNavCollapsed ||
+        shellSettings.navExpansionMode == NavExpansionMode.collapsed ||
+        forceCollapsedNav;
     final filteredGameCount = currentNav == NavItem.home
         ? ref.watch(gamesProvider.select((s) => s.filteredGames.length))
         : 0;
     final skipNavSizeAnimationForLargeLibrary =
-        !_navCollapseToggled &&
+        !_navSelectionTransitionActive &&
+        !hideNavForSelection &&
         currentNav == NavItem.home &&
         filteredGameCount >= _kLargeLibraryNavAnimationThreshold;
     final navPositionChanged =
         _lastNavPosition != null && _lastNavPosition != navPosition;
     _lastNavPosition = navPosition;
-    final navMotionAnimationDuration = skipNavSizeAnimationForLargeLibrary
+    // Native window dragging already supplies continuous sizes. Do not chase
+    // those sizes with a second layout animation on any page.
+    final navMotionAnimationDuration =
+        viewportChanged || skipNavSizeAnimationForLargeLibrary
         ? Duration.zero
         : kNavPanelMotionAnimation;
 
     // Keep the expanded vertical rail compact while preserving button spacing.
-    final isVerticalNav =
-        navPosition == NavBarPosition.left ||
-        navPosition == NavBarPosition.right;
-    final navWidth = useInnerNavGradient && isVerticalNav
-        ? (navCollapsed
-              ? nav_panel.kNavigationPanelInnerGradientCollapsedWidth
-              : nav_panel.kNavigationPanelInnerGradientExpandedWidth)
-        : (navCollapsed
-              ? nav_panel.kNavigationPanelCollapsedWidth
-              : nav_panel.kNavigationPanelExpandedWidth);
-    final navPanelHorizontalExtent = useInnerNavGradient
-        ? nav_panel.kNavigationPanelInnerGradientExtent
-        : nav_panel.kNavigationPanelHorizontalExtent;
-    // Width for the always-present left/right slots. Computed independently of
-    // the active position so an exiting side panel keeps its correct size as it
-    // slides out (not affected by a switch to a top/bottom position).
-    final sideNavWidth = useInnerNavGradient
-        ? (navCollapsed
-              ? nav_panel.kNavigationPanelInnerGradientCollapsedWidth
-              : nav_panel.kNavigationPanelInnerGradientExpandedWidth)
-        : (navCollapsed
-              ? nav_panel.kNavigationPanelCollapsedWidth
-              : nav_panel.kNavigationPanelExpandedWidth);
+    final navWidth = navCollapsed
+        ? nav_panel.kNavigationPanelCollapsedWidth
+        : nav_panel.kNavigationPanelExpandedWidth;
+    const navPanelHorizontalExtent = nav_panel.kNavigationPanelHorizontalExtent;
 
-    final updateIsActive = ref.watch(
-      updateProvider.select((s) => s.isChecking || s.isDownloading),
-    );
-    final updateIsReady = ref.watch(
-      updateProvider.select((s) => s.downloadedFilePath != null),
-    );
-
-    final navItems = NavItem.values
-        .map((item) {
-          final hasNotification =
-              currentNav != item &&
-              ref.watch(
-                pageNotificationsProvider.select((s) => s.contains(item)),
-              );
-          if (item == NavItem.updates) {
-            final showAvailableDownloadIcon = hasNotification && !updateIsReady;
-            final iconData = updateIsReady
-                ? Icons.file_download_done
-                : showAvailableDownloadIcon
-                ? Icons.download_rounded
-                : item.unselectedIcon;
-            return nav_panel.NavItem(
-              label: item.label,
-              icon: iconData,
-              selectedIcon: iconData,
-              iconBuilder: (color, size) => _UpdateNavIcon(
-                iconData: iconData,
-                isActive: updateIsActive,
-                useAccentColor: showAvailableDownloadIcon || updateIsReady,
-                color: color,
-                accentColor: theme.accent,
-                size: size,
-              ),
-            );
-          }
-          return nav_panel.NavItem(
-            label: item.label,
-            icon: item.unselectedIcon,
-            selectedIcon: item.selectedIcon,
-          );
-        })
-        .toList(growable: false);
+    final navItems = [
+      for (final item in NavItem.pages)
+        nav_panel.NavItem(
+          label: item.label,
+          tooltipLabel: item == NavItem.addGames ? 'Add Games' : null,
+          icon: item.icon,
+        ),
+    ];
 
     // Check if batch fetch is active
     final batchFetchActive = ref.watch(
@@ -630,26 +504,22 @@ class _AppScaffoldState extends ConsumerState<AppScaffold>
 
     // Shared item-selection handler for all four persistent nav panel instances.
     void onNavItemSelected(int index) {
-      final targetNav = NavItem.values[index];
-      final syncReceiveInFlight = ref
-          .read(deviceSyncServiceProvider)
-          .isReceiverSyncInFlight;
-      // Block navigation to Add Games page during batch fetch
-      if (syncReceiveInFlight && targetNav == NavItem.addGames) {
+      final targetNav = NavItem.pages[index];
+      // Adding games waits for incoming sync data and Steam fetches.
+      final addBlockedBy = targetNav != NavItem.addGames
+          ? null
+          : ref.read(deviceSyncServiceProvider).isReceiverSyncInFlight
+          ? 'device sync'
+          : batchFetchActive
+          ? 'Steam data fetch'
+          : null;
+      if (addBlockedBy != null) {
         NotificationManager.instance.warning(
-          'Cannot add games while device sync is in progress',
+          'Cannot add games while $addBlockedBy is in progress',
         );
         return;
       }
-      if (batchFetchActive && targetNav == NavItem.addGames) {
-        NotificationManager.instance.warning(
-          'Cannot add games while Steam data fetch is in progress',
-        );
-        return;
-      }
-      // Visiting a page acknowledges its pending nav notification state.
-      ref.read(pageNotificationsProvider.notifier).remove(targetNav);
-      ref.read(currentNavProvider.notifier).setNav(targetNav);
+      ref.read(currentNavProvider.notifier).set(targetNav);
     }
 
     // Returns a NavigationPanel fixed to [pos]. All four instances share the
@@ -659,20 +529,20 @@ class _AppScaffoldState extends ConsumerState<AppScaffold>
         nav_panel.NavigationPanel(
           key: ValueKey('nav-panel-${pos.name}'),
           items: navItems,
-          selectedIndex: currentNav.index,
+          selectedIndex: NavItem.pages.indexOf(currentNav),
           onItemSelected: onNavItemSelected,
-          theme: theme,
           position: pos,
           appearance: navAppearance,
           gradientAnimation: gradientAnimation,
           forceCollapsed: forceCollapsedNav,
-          lockedIndices: batchFetchActive ? {NavItem.addGames.index} : {},
+          lockedIndices: batchFetchActive
+              ? {NavItem.pages.indexOf(NavItem.addGames)}
+              : {},
         );
 
     final pagesStack = _buildPagesStack(
       currentNav,
       databaseRevision,
-      isVerticalNav,
       isVeryNarrowLayout,
     );
 
@@ -680,146 +550,122 @@ class _AppScaffoldState extends ConsumerState<AppScaffold>
       final isVertical =
           position == NavBarPosition.left || position == NavBarPosition.right;
       final panel = buildNavPanel(position);
-      final panelChild = isVertical
-          ? AnimatedContainer(
-              duration: navMotionAnimationDuration,
-              curve: kNavPanelMotionCurve,
-              width: sideNavWidth,
-              child: panel,
-            )
-          : panel;
-      final slotChild = useInnerNavGradient
-          ? panelChild
-          : _NavPanelWithDetachedGradient(
-              position: position,
-              theme: theme,
-              gradientAnimation: gradientAnimation,
-              panel: panelChild,
-            );
-      final slotHorizontalExtent =
-          navPanelHorizontalExtent +
-          (useInnerNavGradient ? 0.0 : _kDetachedGradientBarExtent);
-
-      return switch (position) {
-        NavBarPosition.left => Positioned(
-          left: 0,
-          top: 0,
-          bottom: 0,
-          child: _NavPositionSlot(
-            key: const ValueKey('nav-slot-left'),
-            position: position,
-            isActive: navPosition == position,
-            child: slotChild,
-          ),
+      // Each slot spans the edge it is docked to.
+      return Positioned(
+        left: position == NavBarPosition.right ? null : 0,
+        right: position == NavBarPosition.left ? null : 0,
+        top: position == NavBarPosition.bottom ? null : 0,
+        bottom: position == NavBarPosition.top ? null : 0,
+        height: isVertical ? null : navPanelHorizontalExtent,
+        child: _NavPositionSlot(
+          key: ValueKey('nav-slot-${position.name}'),
+          position: position,
+          isActive: navPosition == position && !hideNavForSelection,
+          child: isVertical
+              ? AnimatedContainer(
+                  duration: navMotionAnimationDuration,
+                  curve: kNavPanelMotionCurve,
+                  width: navWidth,
+                  child: panel,
+                )
+              : position == NavBarPosition.bottom
+              ? _KeyboardLift(child: panel)
+              : panel,
         ),
-        NavBarPosition.right => Positioned(
-          right: 0,
-          top: 0,
-          bottom: 0,
-          child: _NavPositionSlot(
-            key: const ValueKey('nav-slot-right'),
-            position: position,
-            isActive: navPosition == position,
-            child: slotChild,
-          ),
-        ),
-        NavBarPosition.top => Positioned(
-          left: 0,
-          top: 0,
-          right: 0,
-          height: slotHorizontalExtent,
-          child: _NavPositionSlot(
-            key: const ValueKey('nav-slot-top'),
-            position: position,
-            isActive: navPosition == position,
-            child: slotChild,
-          ),
-        ),
-        NavBarPosition.bottom => Positioned(
-          left: 0,
-          right: 0,
-          bottom: 0,
-          height: slotHorizontalExtent,
-          child: _NavPositionSlot(
-            key: const ValueKey('nav-slot-bottom'),
-            position: position,
-            isActive: navPosition == position,
-            child: slotChild,
-          ),
-        ),
-      };
+      );
     }
 
-    final navLayoutAnimationDuration = navPositionChanged
+    final navLayoutAnimationDuration = viewportChanged
+        ? Duration.zero
+        : navPositionChanged
         ? kNavPanelMotionAnimation
         : navMotionAnimationDuration;
-    final pageInsets = switch (navPosition) {
-      NavBarPosition.left => EdgeInsets.only(
-        left:
-            navWidth +
-            (useInnerNavGradient ? 0.0 : _kDetachedGradientBarExtent),
-      ),
-      NavBarPosition.right => EdgeInsets.only(
-        right:
-            navWidth +
-            (useInnerNavGradient ? 0.0 : _kDetachedGradientBarExtent),
-      ),
-      NavBarPosition.top => EdgeInsets.only(
-        top:
-            navPanelHorizontalExtent +
-            (useInnerNavGradient ? 0.0 : _kDetachedGradientBarExtent),
-      ),
-      NavBarPosition.bottom => EdgeInsets.only(
-        bottom:
-            navPanelHorizontalExtent +
-            (useInnerNavGradient ? 0.0 : _kDetachedGradientBarExtent),
-      ),
-    };
-    return Focus(
-      autofocus: true,
-      onKeyEvent: (node, event) {
-        if (event is KeyDownEvent &&
-            HardwareKeyboard.instance.isControlPressed &&
-            HardwareKeyboard.instance.isAltPressed &&
-            event.logicalKey == LogicalKeyboardKey.keyD) {
-          DevWindowOverlay.toggle(context);
-          return KeyEventResult.handled;
-        }
-        return KeyEventResult.ignored;
-      },
+    final pageInsets = hideNavForSelection
+        ? EdgeInsets.zero
+        : switch (navPosition) {
+            NavBarPosition.left => EdgeInsets.only(left: navWidth),
+            NavBarPosition.right => EdgeInsets.only(right: navWidth),
+            NavBarPosition.top => EdgeInsets.only(
+              top: navPanelHorizontalExtent,
+            ),
+            NavBarPosition.bottom => EdgeInsets.only(
+              bottom: navPanelHorizontalExtent,
+            ),
+          };
+    return FocusAnchor(
+      // Builds without dev tools have no shortcuts here.
+      onKeyEvent: kDevTools
+          ? (node, event) {
+              final keyboard = HardwareKeyboard.instance;
+              if (event is! KeyDownEvent ||
+                  !keyboard.isControlPressed ||
+                  !keyboard.isAltPressed) {
+                return KeyEventResult.ignored;
+              }
+              switch (event.logicalKey) {
+                // Ctrl+Alt+D: the developer window.
+                case LogicalKeyboardKey.keyD:
+                  DevWindowOverlay.toggle(context);
+                // Ctrl+Alt+G: the dialog gallery, opened or closed.
+                case LogicalKeyboardKey.keyG:
+                  final gallery = ref.read(
+                    dialogGalleryVisibleProvider.notifier,
+                  );
+                  gallery.set(!ref.read(dialogGalleryVisibleProvider));
+                default:
+                  return KeyEventResult.ignored;
+              }
+              return KeyEventResult.handled;
+            }
+          : null,
       child: Scaffold(
         backgroundColor: theme.background,
+        // The soft keyboard's slide must not resize the shell each frame:
+        // _KeyboardLift moves the bottom panel with it, and
+        // _KeyboardInsetPages makes room for it in one step.
+        resizeToAvoidBottomInset: false,
         body: Stack(
           children: [
             Column(
               children: [
-                if (_hasDesktopWindowControls) ...[_TitleBar(theme: theme)],
+                if (_hasDesktopWindowControls) AppTitleBar(),
 
-                // Main content with configurable navigation
+                // Main content with configurable navigation. Panels showing
+                // the pattern line it up across this content, below the
+                // title bar.
                 Expanded(
-                  child: ClipRect(
-                    child: Stack(
-                      children: [
-                        Positioned.fill(
-                          child: AnimatedPadding(
-                            duration: navLayoutAnimationDuration,
-                            curve: kNavPanelMotionCurve,
-                            padding: pageInsets,
-                            child: pagesStack,
-                          ),
+                  child: PanelPatternWindow(
+                    child: withDialogGallery(
+                      ClipRect(
+                        child: Stack(
+                          children: [
+                            Positioned.fill(
+                              child: AnimatedPadding(
+                                key: const ValueKey('page-navigation-insets'),
+                                duration: navLayoutAnimationDuration,
+                                curve: kNavPanelMotionCurve,
+                                padding: pageInsets,
+                                child: SelectionRibbonHost(
+                                  visible: showSelectionRibbon,
+                                  atTop: false,
+                                  // A fainter copy of the panels' pattern.
+                                  child: PanelPatternSurface(
+                                    page: true,
+                                    child: _KeyboardInsetPages(
+                                      child: pagesStack,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                            ...NavBarPosition.values.map(buildNavSlot),
+                          ],
                         ),
-                        ...NavBarPosition.values.map(buildNavSlot),
-                      ],
+                      ),
                     ),
                   ),
                 ),
               ],
-            ),
-
-            // Toast notifications overlay
-            NotificationOverlay(
-              theme: theme,
-              position: NotificationManager.instance.position,
             ),
 
             // Linux: custom edge resize handles (TitleBarStyle.hidden removes GTK borders)
@@ -834,485 +680,49 @@ class _AppScaffoldState extends ConsumerState<AppScaffold>
   Widget _buildPagesStack(
     NavItem currentNav,
     int databaseRevision,
-    bool isVerticalNav,
     bool isVeryNarrowLayout,
-  ) {
-    final activeNavKey = ValueKey<String>('active-nav-${currentNav.name}');
-
-    return AnimatedSwitcher(
-      duration: kPageTransition,
-      switchInCurve: Curves.easeOutCubic,
-      switchOutCurve: Curves.easeInCubic,
-      layoutBuilder: (currentChild, previousChildren) => ClipRect(
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            if (previousChildren.isNotEmpty) previousChildren.last,
-            ...?currentChild == null ? null : [currentChild],
-          ],
-        ),
-      ),
-      transitionBuilder: (child, animation) => _buildPageTransition(
-        child: child,
-        animation: animation,
-        currentNav: currentNav,
-        currentNavKey: activeNavKey,
-        isVerticalNav: isVerticalNav,
-      ),
-      child: KeyedSubtree(
-        key: activeNavKey,
-        child: RepaintBoundary(
-          child: _buildActivePage(
-            currentNav,
-            databaseRevision,
-            isVeryNarrowLayout,
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildActivePage(
-    NavItem currentNav,
-    int databaseRevision,
-    bool isVeryNarrowLayout,
-  ) {
-    return switch (currentNav) {
-      NavItem.home => HomePage(
-        key: ValueKey<String>('home-page-$databaseRevision'),
-        isVeryNarrowLayout: isVeryNarrowLayout,
-      ),
-      NavItem.addGames => AddGamesPage(
-        key: ValueKey<String>('add-games-page-$databaseRevision'),
-      ),
-      NavItem.updates => UpdatePage(
-        key: ValueKey<String>('update-page-$databaseRevision'),
-      ),
-      NavItem.settings => SettingsPage(
-        key: ValueKey<String>('settings-page-$databaseRevision'),
-      ),
-    };
-  }
-
-  Widget _buildPageTransition({
-    required Widget child,
-    required Animation<double> animation,
-    required NavItem currentNav,
-    required ValueKey<String> currentNavKey,
-    required bool isVerticalNav,
-  }) {
-    final isIncoming = child.key == currentNavKey;
-    final previousIndex = (_previousPageNav ?? currentNav).index;
-    final direction = currentNav.index >= previousIndex ? 1.0 : -1.0;
-
-    return switch (_kShellPageTransitionStyle) {
-      _ShellPageTransitionStyle.pageScroll => _buildPageScrollTransition(
-        child: child,
-        animation: animation,
-        isIncoming: isIncoming,
-        isVerticalNav: isVerticalNav,
-        direction: direction,
-      ),
-      _ShellPageTransitionStyle.fadeThrough => _buildFadeThroughTransition(
-        child: child,
-        animation: animation,
-        isIncoming: isIncoming,
-      ),
-      _ShellPageTransitionStyle.slideFade => _buildSlideFadeTransition(
-        child: child,
-        animation: animation,
-        isIncoming: isIncoming,
-        isVerticalNav: isVerticalNav,
-        direction: direction,
-      ),
-      _ShellPageTransitionStyle.sharedAxis => _buildSharedAxisTransition(
-        child: child,
-        animation: animation,
-        isIncoming: isIncoming,
-      ),
-    };
-  }
-
-  Widget _buildPageScrollTransition({
-    required Widget child,
-    required Animation<double> animation,
-    required bool isIncoming,
-    required bool isVerticalNav,
-    required double direction,
-  }) {
-    final Offset beginOffset;
-    final Offset outgoingOffset;
-    if (isVerticalNav) {
-      // Vertical nav (left/right): slide pages vertically
-      beginOffset = Offset(0, direction);
-      outgoingOffset = Offset(0, -direction);
-    } else {
-      // Horizontal nav (top/bottom): slide pages horizontally
-      beginOffset = Offset(direction, 0);
-      outgoingOffset = Offset(-direction, 0);
-    }
-    final position = animation.drive(
-      Tween<Offset>(
-        begin: isIncoming ? beginOffset : outgoingOffset,
-        end: Offset.zero,
-      ).chain(CurveTween(curve: Curves.easeInOutCubic)),
-    );
-
-    return SlideTransition(position: position, child: child);
-  }
-
-  Animation<double> _buildScaleAnimation({
-    required Animation<double> animation,
-    required double begin,
-    required Curve curve,
-  }) {
-    return animation.drive(
-      Tween<double>(begin: begin, end: 1.0).chain(CurveTween(curve: curve)),
-    );
-  }
-
-  Widget _buildFadeScaleTransition({
-    required Widget child,
-    required Animation<double> opacity,
-    required Animation<double> scale,
-  }) {
-    return FadeTransition(
-      opacity: opacity,
-      child: ScaleTransition(scale: scale, child: child),
-    );
-  }
-
-  Widget _buildFadeThroughTransition({
-    required Widget child,
-    required Animation<double> animation,
-    required bool isIncoming,
-  }) {
-    final opacity = CurvedAnimation(
-      parent: animation,
-      curve: isIncoming
-          ? const Interval(0.18, 1.0, curve: Curves.easeOutCubic)
-          : const Interval(0.0, 0.55, curve: Curves.easeInCubic),
-    );
-
-    final scale = _buildScaleAnimation(
-      animation: animation,
-      begin: isIncoming ? 0.985 : 1.0,
-      curve: isIncoming ? Curves.easeOutCubic : Curves.linear,
-    );
-
-    return _buildFadeScaleTransition(
-      child: child,
-      opacity: opacity,
-      scale: scale,
-    );
-  }
-
-  Widget _buildSlideFadeTransition({
-    required Widget child,
-    required Animation<double> animation,
-    required bool isIncoming,
-    required bool isVerticalNav,
-    required double direction,
-  }) {
-    final incomingOffset = isVerticalNav
-        ? Offset(0, 0.035 * direction)
-        : Offset(0.035 * direction, 0);
-    final outgoingOffset = Offset(
-      -incomingOffset.dx * 0.55,
-      -incomingOffset.dy * 0.55,
-    );
-
-    return FadeTransition(
-      opacity: animation,
-      child: SlideTransition(
-        position: animation.drive(
-          Tween<Offset>(
-            begin: isIncoming ? incomingOffset : outgoingOffset,
-            end: Offset.zero,
-          ).chain(
-            CurveTween(
-              curve: isIncoming ? Curves.easeOutCubic : Curves.easeInCubic,
-            ),
-          ),
-        ),
-        child: child,
-      ),
-    );
-  }
-
-  Widget _buildSharedAxisTransition({
-    required Widget child,
-    required Animation<double> animation,
-    required bool isIncoming,
-  }) {
-    final scale = _buildScaleAnimation(
-      animation: animation,
-      begin: isIncoming ? 0.96 : 1.02,
-      curve: isIncoming ? Curves.easeOutCubic : Curves.easeInCubic,
-    );
-
-    return _buildFadeScaleTransition(
-      child: child,
-      opacity: animation,
-      scale: scale,
-    );
-  }
+  ) => AppPageStack(
+    key: ValueKey(databaseRevision),
+    // Updates is a dialog, so it has no page.
+    index: [
+      NavItem.home,
+      NavItem.addGames,
+      NavItem.settings,
+    ].indexOf(currentNav),
+    children: [
+      // Const page configurations keep unrelated shell rebuilds from
+      // rebuilding the retained page trees. Providers still update normally.
+      if (isVeryNarrowLayout)
+        const HomePage(isVeryNarrowLayout: true)
+      else
+        const HomePage(),
+      const AddGamesPage(),
+      const SettingsPage(),
+    ],
+  );
 
   Future<void> _showIncomingPairRequestPrompt(
     BuildContext context,
     PendingPairRequest request,
   ) async {
     if (!context.mounted) return;
-    final result = await showDialog<_IncomingPairDialogResult>(
+    final result = await showAppDialog<IncomingPairDialogResult>(
       context: context,
       barrierDismissible: false,
-      builder: (_) => _IncomingPairDialog(request: request),
+      builder: (_) => IncomingPairDialog(request: request),
     );
-    if (!context.mounted || result != null) {
-      return;
-    }
+    if (!context.mounted || result != null) return;
 
     // Manual dismiss (Esc / window close button) returns null.
     // Treat that as an explicit decline so the initiator isn't left waiting
     // for request timeout.
     try {
-      await ref.read(deviceSyncProvider.notifier).respondToPairRequest(
-            requestId: request.requestId,
-            accept: false,
-          );
+      await ref
+          .read(deviceSyncProvider.notifier)
+          .respondToPairRequest(requestId: request.requestId, accept: false);
     } catch (_) {
       // Request may already be resolved remotely.
     }
-  }
-}
-
-enum _IncomingPairDialogResult { declined, resolved }
-
-/// Dialog shown on the receiver side when an incoming pair request arrives.
-///
-/// Closes automatically when the pairing session is resolved — trusted,
-/// canceled, or timed out — via the service event stream.  MITM protection
-/// is preserved: the entered code is encrypted with a key derived from an
-/// x25519 DH exchange between the two devices' static key-pairs (HKDF +
-/// AES-GCM), so a network-level attacker cannot intercept or forge it.
-class _IncomingPairDialog extends ConsumerStatefulWidget {
-  const _IncomingPairDialog({required this.request});
-  final PendingPairRequest request;
-
-  @override
-  ConsumerState<_IncomingPairDialog> createState() =>
-      _IncomingPairDialogState();
-}
-
-class _IncomingPairDialogState extends ConsumerState<_IncomingPairDialog> {
-  final _codeController = TextEditingController();
-  final _focusNode = FocusNode();
-  bool _submitting = false;
-  String? _error;
-  StreamSubscription<SyncEvent>? _eventSub;
-
-  @override
-  void initState() {
-    super.initState();
-    // Request focus after the first frame so DialogInteractionScope's
-    // autofocus has settled and the PairCodeInput TextField gets it.
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) _focusNode.requestFocus();
-    });
-    _eventSub =
-        ref.read(deviceSyncServiceProvider).syncEvents.listen((event) {
-      if (!mounted) return;
-
-      if (event is PairRequestCodeRejectedEvent &&
-          event.request.requestId == widget.request.requestId) {
-        _codeController.clear();
-        _focusNode.requestFocus();
-        setState(() {
-          _submitting = false;
-          _error = 'Incorrect code. Please try again.';
-        });
-        return;
-      }
-
-      final shouldClose = switch (event) {
-        PairRequestCanceledEvent e
-            when e.request.requestId == widget.request.requestId =>
-          true,
-        PairRequestTimedOutEvent e
-            when e.request.requestId == widget.request.requestId =>
-          true,
-        PeerTrustedEvent e when e.peer.id == widget.request.peer.id => true,
-        _ => false,
-      };
-
-      if (shouldClose) {
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) { 
-            Navigator.of(context).maybePop(_IncomingPairDialogResult.resolved);
-          }
-        });
-      }
-    });
-  }
-
-  @override
-  void dispose() {
-    _eventSub?.cancel();
-    _codeController.dispose();
-    _focusNode.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = ref.watch(themeProvider);
-    return DialogInteractionScope(
-      onPrimaryAction: _submitting ? null : _sendCode,
-      onDismiss: _submitting ? null : _decline,
-      child: ThemedAlertDialog(
-        theme: theme,
-        title: DialogHeader(
-          icon: Icons.handshake,
-          title: 'Pair Request',
-          theme: theme,
-        ),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              'Allow ${widget.request.peer.name} (${widget.request.peer.host})'
-              ' to pair with this device?',
-              style: TextStyle(color: theme.textSecondary),
-            ),
-            const SizedBox(height: 12),
-            PairCodeInput(
-              controller: _codeController,
-              focusNode: _focusNode,
-              theme: theme,
-              error: _error,
-              onChanged: (_) {
-                if (_error != null) setState(() => _error = null);
-              },
-              onSubmitted: (_) {
-                if (!_submitting) _sendCode();
-              },
-            ),
-            const SizedBox(height: 8),
-            Text(
-              'Enter the 6-digit code shown on the sending device.',
-              style: TextStyle(color: theme.textSecondary, fontSize: 12),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: _submitting ? null : _decline,
-            child: const Text('Decline'),
-          ),
-          ElevatedButton(
-            onPressed: _submitting ? null : _sendCode,
-            child: const Text('Send Code'),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Future<void> _decline() async {
-    Navigator.of(context).maybePop(_IncomingPairDialogResult.declined);
-    try {
-      await ref.read(deviceSyncProvider.notifier).respondToPairRequest(
-            requestId: widget.request.requestId,
-            accept: false,
-          );
-    } catch (_) {
-      // Request may already be gone (expired or already canceled remotely).
-    }
-  }
-
-  Future<void> _sendCode() async {
-    final code = _codeController.text.trim();
-    if (code.isEmpty) {
-      setState(() => _error = 'Enter the 6-digit pairing code.');
-      return;
-    }
-
-    setState(() {
-      _submitting = true;
-      _error = null;
-    });
-
-    try {
-      await ref.read(deviceSyncProvider.notifier).respondToPairRequest(
-            requestId: widget.request.requestId,
-            accept: true,
-            enteredVerificationCode: code,
-          );
-      // Stay in submitting state — the event subscription above will close
-      // the dialog on PeerTrustedEvent (success) or close/error on
-      // PairRequestCanceled/TimedOut.  Code rejections reset _submitting.
-    } catch (error) {
-      if (!mounted) return;
-      setState(() {
-        _submitting = false;
-        _error = error.toString().replaceFirst('DeviceSyncException: ', '');
-      });
-    }
-  }
-}
-
-class _UpdateNavIcon extends StatelessWidget {
-  const _UpdateNavIcon({
-    required this.iconData,
-    required this.isActive,
-    required this.useAccentColor,
-    required this.color,
-    required this.accentColor,
-    required this.size,
-  });
-
-  final IconData iconData;
-  final bool isActive;
-  final bool useAccentColor;
-  final Color color;
-  final Color accentColor;
-  final double size;
-
-  @override
-  Widget build(BuildContext context) {
-    return SizedBox.square(
-      dimension: size,
-      child: Center(
-        child: AnimatedSwitcher(
-          duration: kFastAnimation,
-          switchInCurve: Curves.easeOut,
-          switchOutCurve: Curves.easeOut,
-          layoutBuilder: (currentChild, previousChildren) => Stack(
-            alignment: Alignment.center,
-            children: [
-              ...previousChildren,
-              ...?currentChild == null ? null : [currentChild],
-            ],
-          ),
-          transitionBuilder: (child, animation) =>
-              FadeTransition(opacity: animation, child: child),
-          child: isActive
-              ? SizedBox(
-                  key: const ValueKey('upd-active'),
-                  width: size,
-                  height: size,
-                  child: AppCircularProgressIndicator(color: color),
-                )
-              : Icon(
-                  iconData,
-                  key: ValueKey('upd-${iconData.codePoint}-$useAccentColor'),
-                  color: useAccentColor ? accentColor : color,
-                  size: size,
-                ),
-        ),
-      ),
-    );
   }
 }
 
@@ -1320,18 +730,93 @@ class _UpdateNavIcon extends StatelessWidget {
 /// Keeping all four position slots alive in the widget tree lets the outgoing
 /// panel play its exit animation at the same time as the incoming panel slides
 /// in, instead of the old panel instantly disappearing when the key changes.
-class _NavPositionSlot extends StatefulWidget {
-  const _NavPositionSlot({
-    super.key,
-    required this.position,
-    required this.isActive,
-    required this.child,
-  });
+/// Moves the bottom navigation panel up with the soft keyboard, frame by
+/// frame, as a paint-only offset: nothing is laid out again on the way.
+class const _KeyboardLift({required final Widget child})
+    extends StatelessWidget {
+  @override
+  Widget build(BuildContext context) => Transform.translate(
+    offset: Offset(0, -MediaQuery.viewInsetsOf(context).bottom),
+    child: RepaintBoundary(child: child),
+  );
+}
 
-  final NavBarPosition position;
-  final bool isActive;
-  final Widget child;
+/// Keeps the pages clear of the soft keyboard without following its slide.
+///
+/// The keyboard reports a new inset on every frame of its animation. Resizing
+/// the shell for each one relaid out the whole page every frame, which
+/// stuttered on Android. [_KeyboardLift] now carries the bottom panel up
+/// with the keyboard, and the pages give up the keyboard's room in one step
+/// once it has settled, behind the panel and keyboard where it does not
+/// show. A closing keyboard frees the room at once, so the page is already
+/// there as the keyboard slides away.
+class const _KeyboardInsetPages({required final Widget child})
+    extends StatefulWidget {
+  @override
+  State<_KeyboardInsetPages> createState() => _KeyboardInsetPagesState();
+}
 
+class _KeyboardInsetPagesState extends State<_KeyboardInsetPages> {
+  /// Longer than the gap between two frames of the keyboard's slide.
+  static const _settleDelay = Duration(milliseconds: 80);
+
+  double _applied = 0;
+  double _latest = 0;
+  Timer? _settleTimer;
+
+  @override
+  void dispose() {
+    _settleTimer?.cancel();
+    super.dispose();
+  }
+
+  void _settle() {
+    if (!mounted || _latest == _applied) return;
+    final grew = _latest > _applied;
+    setState(() => _applied = _latest);
+    if (!grew) return;
+    // The focused field asked to be shown while the pages were still full
+    // height, so ask again once they have made room.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      FocusManager.instance.primaryFocus?.context
+          ?.findRenderObject()
+          ?.showOnScreen(
+            duration: const Duration(milliseconds: 150),
+            curve: Curves.easeOut,
+          );
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final inset = MediaQuery.viewInsetsOf(context).bottom;
+    if (inset != _latest) {
+      _latest = inset;
+      // Closing (or a shorter keyboard): give the room back now.
+      if (inset < _applied) _applied = 0;
+      _settleTimer?.cancel();
+      _settleTimer = Timer(_settleDelay, _settle);
+    }
+    // The pages' own MediaQuery no longer changes on each frame of the slide,
+    // so retained pages do not rebuild with it.
+    return Padding(
+      padding: EdgeInsets.only(bottom: _applied),
+      child: MediaQuery.removeViewInsets(
+        context: context,
+        removeBottom: true,
+        child: widget.child,
+      ),
+    );
+  }
+}
+
+class const _NavPositionSlot({
+  super.key,
+  required final NavBarPosition position,
+  required final bool isActive,
+  required final Widget child,
+}) extends StatefulWidget {
   @override
   State<_NavPositionSlot> createState() => _NavPositionSlotState();
 }
@@ -1403,489 +888,29 @@ class _NavPositionSlotState extends State<_NavPositionSlot>
   }
 }
 
-class _EdgeSlideTransition extends StatelessWidget {
-  const _EdgeSlideTransition({
-    required this.position,
-    required this.animation,
-    required this.child,
-  });
-
-  final NavBarPosition position;
-  final Animation<double> animation;
-  final Widget child;
-
-  Offset _startOffsetFor(NavBarPosition position) {
-    return switch (position) {
+class const _EdgeSlideTransition({
+  required final NavBarPosition position,
+  required final Animation<double> animation,
+  required final Widget child,
+}) extends StatelessWidget {
+  @override
+  Widget build(BuildContext context) {
+    final startOffset = switch (position) {
       NavBarPosition.left => const Offset(-1, 0),
       NavBarPosition.right => const Offset(1, 0),
       NavBarPosition.top => const Offset(0, -1),
       NavBarPosition.bottom => const Offset(0, 1),
     };
-  }
-
-  @override
-  Widget build(BuildContext context) {
     return AnimatedBuilder(
       animation: animation,
       child: child,
       builder: (context, child) {
-        final startOffset = _startOffsetFor(position);
         final t = animation.value;
         return FractionalTranslation(
-          translation: Offset(
-            startOffset.dx * (1 - t),
-            startOffset.dy * (1 - t),
-          ),
+          translation: startOffset * (1 - t),
           child: Opacity(opacity: 0.68 + (0.32 * t), child: child!),
         );
       },
-    );
-  }
-}
-
-class _NavPanelWithDetachedGradient extends StatelessWidget {
-  const _NavPanelWithDetachedGradient({
-    required this.position,
-    required this.theme,
-    required this.gradientAnimation,
-    required this.panel,
-  });
-
-  final NavBarPosition position;
-  final AppThemeData theme;
-  final GradientAnimation gradientAnimation;
-  final Widget panel;
-
-  bool get _isVertical =>
-      position == NavBarPosition.left || position == NavBarPosition.right;
-
-  Widget _buildDetachedGradient() {
-    return RepaintBoundary(
-      child: _isVertical
-          ? AnimatedGradientBar(
-              theme: theme,
-              animationStyle: gradientAnimation,
-              isVertical: true,
-              width: _kDetachedGradientBarExtent,
-              flipWaveForLeftVertical: position == NavBarPosition.left,
-            )
-          : AnimatedGradientBar(
-              theme: theme,
-              animationStyle: gradientAnimation,
-              isVertical: false,
-              height: _kDetachedGradientBarExtent,
-            ),
-    );
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final gradient = _buildDetachedGradient();
-
-    if (_isVertical) {
-      return Row(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: position == NavBarPosition.left
-            ? [panel, gradient]
-            : [gradient, panel],
-      );
-    }
-
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: position == NavBarPosition.top
-          ? [panel, gradient]
-          : [gradient, panel],
-    );
-  }
-}
-
-/// Custom title bar
-// Visible for tests only: a public wrapper that creates the private title bar.
-// Keeping the implementation class private avoids exporting internal helpers
-// from the scaffold file. Unit tests may need to instantiate just the title bar
-// without constructing the full scaffold, so use this helper.
-Widget buildTitleBarForTest(AppThemeData theme) {
-  return Material(child: _TitleBar(theme: theme));
-}
-
-class _TitleBar extends ConsumerWidget {
-  const _TitleBar({required this.theme});
-
-  final AppThemeData theme;
-
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    // the dragging/ double‑tap region intentionally excludes the window buttons
-    // so that their taps are delivered immediately rather than being delayed by
-    // the ancestor gesture recognizer. an Expanded makes it stretch to take up
-    // all remaining space.
-    return Container(
-      key: const Key('title-bar'),
-      height: 32,
-      decoration: BoxDecoration(
-        color: theme.surface,
-        border: Border(bottom: BorderSide(color: theme.border, width: 0.5)),
-      ),
-      child: Row(
-        children: [
-          Expanded(
-            child: GestureDetector(
-              onPanStart: (_) => windowManager.startDragging(),
-              onDoubleTap: () async {
-                if (await windowManager.isMaximized()) {
-                  await windowManager.unmaximize();
-                } else {
-                  await windowManager.maximize();
-                }
-              },
-              behavior: HitTestBehavior.translucent,
-              child: Row(
-                children: [
-                  // App icon and title
-                  Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 12),
-                    child: Row(
-                      children: [
-                        Icon(Icons.gamepad, size: 16, color: theme.accent),
-                        const SizedBox(width: kElementHSpacing),
-                        Text(
-                          AppConstants.appTitle,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            color: theme.textPrimary,
-                            fontSize: 12,
-                            fontWeight: FontWeight.w500,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-
-                  // Menu button with Import/Export options
-                  _MenuButton(theme: theme),
-                  _SyncButton(theme: theme),
-
-                  const Spacer(),
-                ],
-              ),
-            ),
-          ),
-
-          // Window controls remain outside of the gesture area that handles
-          // double taps so they are responsive immediately.
-          _WindowButton(
-            icon: Icons.remove,
-            theme: theme,
-            onPressed: () => windowManager.minimize(),
-          ),
-          _WindowButton(
-            icon: Icons.crop_square,
-            theme: theme,
-            onPressed: () async {
-              if (await windowManager.isMaximized()) {
-                await windowManager.unmaximize();
-              } else {
-                await windowManager.maximize();
-              }
-            },
-          ),
-          _WindowButton(
-            icon: Icons.close,
-            theme: theme,
-            hoverColor: Colors.red,
-            onPressed: () => windowManager.close(),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-/// Menu button with Import/Export options
-class _MenuButton extends StatefulWidget {
-  const _MenuButton({required this.theme});
-
-  final AppThemeData theme;
-
-  @override
-  State<_MenuButton> createState() => _MenuButtonState();
-}
-
-class _MenuButtonState extends State<_MenuButton> {
-  bool _isHovered = false;
-  bool _isPressed = false;
-
-  Future<void> _openMenu() async {
-    final RenderBox button = context.findRenderObject() as RenderBox;
-    final RenderBox overlay =
-        Navigator.of(context).overlay!.context.findRenderObject() as RenderBox;
-    final RelativeRect position = RelativeRect.fromRect(
-      button.localToGlobal(Offset.zero) & button.size,
-      Offset.zero & overlay.size,
-    );
-
-    final selected = await showAppMenu<String>(
-      context: context,
-      position: position,
-      items: [
-        PopupMenuItem<String>(
-          value: 'import',
-          child: Row(
-            children: [
-              Icon(
-                Icons.file_download,
-                size: 18,
-                color: widget.theme.textPrimary,
-              ),
-              const SizedBox(width: 12),
-              Text(
-                'Import Database',
-                style: TextStyle(color: widget.theme.textPrimary),
-              ),
-            ],
-          ),
-        ),
-        PopupMenuItem<String>(
-          value: 'export',
-          child: Row(
-            children: [
-              Icon(
-                Icons.file_upload,
-                size: 18,
-                color: widget.theme.textPrimary,
-              ),
-              const SizedBox(width: 12),
-              Text(
-                'Export Database',
-                style: TextStyle(color: widget.theme.textPrimary),
-              ),
-            ],
-          ),
-        ),
-        PopupMenuItem<String>(
-          value: 'change_db',
-          child: Row(
-            children: [
-              Icon(Icons.swap_horiz, size: 18, color: widget.theme.textPrimary),
-              const SizedBox(width: 12),
-              Text(
-                'Change Database',
-                style: TextStyle(color: widget.theme.textPrimary),
-              ),
-            ],
-          ),
-        ),
-      ],
-    );
-
-    if (!mounted) return;
-
-    if (selected == 'import') {
-      showImportDialog(context);
-    } else if (selected == 'export') {
-      showExportDialog(context);
-    } else if (selected == 'change_db') {
-      showChangeDatabaseDialog(context, widget.theme);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return MouseRegion(
-      onEnter: (_) => setState(() => _isHovered = true),
-      onExit: (_) => setState(() => _isHovered = false),
-      child: Listener(
-        behavior: HitTestBehavior.translucent,
-        onPointerDown: (_) => setState(() => _isPressed = true),
-        onPointerUp: (_) {
-          if (_isPressed) {
-            _openMenu();
-          }
-          setState(() => _isPressed = false);
-        },
-        onPointerCancel: (_) => setState(() => _isPressed = false),
-        child: Container(
-          width: 36,
-          height: 32,
-          decoration: BoxDecoration(
-            color: _isHovered
-                ? widget.theme.accent.withValues(alpha: 0.2)
-                : Colors.transparent,
-          ),
-          child: Icon(
-            Icons.menu,
-            size: 16,
-            color: _isHovered
-                ? widget.theme.accent
-                : widget.theme.textSecondary,
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _SyncButton extends ConsumerStatefulWidget {
-  const _SyncButton({required this.theme});
-
-  final AppThemeData theme;
-
-  @override
-  ConsumerState<_SyncButton> createState() => _SyncButtonState();
-}
-
-class _SyncButtonState extends ConsumerState<_SyncButton> {
-  bool _isHovered = false;
-  bool _isPressed = false;
-
-  (IconData, Color) _iconForStatus(DeviceSyncStatus status) {
-    switch (status) {
-      case DeviceSyncStatus.discovering:
-        return (Icons.radar, widget.theme.accent);
-      case DeviceSyncStatus.connecting:
-        return (Icons.link, widget.theme.accent);
-      case DeviceSyncStatus.connected:
-        return (Icons.link, widget.theme.secondary);
-      case DeviceSyncStatus.syncing:
-        return (Icons.sync, widget.theme.accent);
-      case DeviceSyncStatus.error:
-        return (Icons.link_off, widget.theme.error);
-      case DeviceSyncStatus.idle:
-        return (Icons.sync_disabled, widget.theme.textSecondary);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final sync = ref.watch(deviceSyncProvider).asData?.value;
-    final enabled = sync?.enabled ?? false;
-    final status = sync?.status ?? DeviceSyncStatus.idle;
-    var (iconData, activeColor) = _iconForStatus(status);
-    final statusText = sync?.statusMessage?.toLowerCase() ?? '';
-    final isUnpairNotice =
-        statusText.contains('removed its pairing') ||
-        statusText.contains('device removed');
-
-    // Surface unpair events as a broken link icon to match sync dialog state.
-    if (isUnpairNotice) {
-      iconData = Icons.link_off;
-      activeColor = widget.theme.textSecondary;
-    }
-
-    // When connected but DB files differ, show a broken link to signal out-of-sync.
-    final hasMismatch = sync?.dbMismatchPeerIds.isNotEmpty ?? false;
-    if (!isUnpairNotice && hasMismatch) {
-      iconData = Icons.link_off;
-      activeColor = Colors.orange;
-    }
-
-    final showBusyIndicator =
-        status == DeviceSyncStatus.syncing ||
-        status == DeviceSyncStatus.discovering ||
-        status == DeviceSyncStatus.connecting;
-
-    return Tooltip(
-      message: 'Device Sync',
-      child: MouseRegion(
-        onEnter: (_) => setState(() => _isHovered = true),
-        onExit: (_) => setState(() => _isHovered = false),
-        child: Listener(
-          behavior: HitTestBehavior.translucent,
-          onPointerDown: (_) => setState(() => _isPressed = true),
-          onPointerUp: (_) {
-            if (_isPressed) {
-              showDeviceSyncDialog(context);
-            }
-            setState(() => _isPressed = false);
-          },
-          onPointerCancel: (_) => setState(() => _isPressed = false),
-          child: Container(
-            width: 36,
-            height: 32,
-            decoration: BoxDecoration(
-              color: _isHovered
-                  ? widget.theme.accent.withValues(alpha: 0.2)
-                  : Colors.transparent,
-            ),
-            child: Center(
-              child: showBusyIndicator
-                  ? SizedBox(
-                      width: 16,
-                      height: 16,
-                      child: AppCircularProgressIndicator(
-                        color: enabled
-                            ? widget.theme.secondary
-                            : widget.theme.textSecondary,
-                        strokeWidth: 2,
-                      ),
-                    )
-                  : Icon(
-                      iconData,
-                      size: 16,
-                      color: enabled
-                          ? (_isHovered
-                                ? activeColor
-                                : activeColor.withValues(alpha: 0.9))
-                          : (_isHovered
-                                ? widget.theme.accent
-                                : widget.theme.textSecondary),
-                    ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-/// Window control button
-class _WindowButton extends StatefulWidget {
-  const _WindowButton({
-    required this.icon,
-    required this.theme,
-    required this.onPressed,
-    this.hoverColor,
-  });
-
-  final IconData icon;
-  final AppThemeData theme;
-  final VoidCallback onPressed;
-  final Color? hoverColor;
-
-  @override
-  State<_WindowButton> createState() => _WindowButtonState();
-}
-
-class _WindowButtonState extends State<_WindowButton> {
-  bool _isHovered = false;
-
-  @override
-  Widget build(BuildContext context) {
-    return MouseRegion(
-      onEnter: (_) => setState(() => _isHovered = true),
-      onExit: (_) => setState(() => _isHovered = false),
-      child: GestureDetector(
-        onTap: widget.onPressed,
-        child: Container(
-          width: 46,
-          height: 32,
-          color: _isHovered
-              ? (widget.hoverColor ?? widget.theme.accent).withValues(
-                  alpha: 0.2,
-                )
-              : Colors.transparent,
-          child: Icon(
-            widget.icon,
-            size: 16,
-            color: _isHovered
-                ? (widget.hoverColor ?? widget.theme.accent)
-                : widget.theme.textSecondary,
-          ),
-        ),
-      ),
     );
   }
 }
@@ -1896,103 +921,41 @@ class _WindowButtonState extends State<_WindowButton> {
 /// provide resize borders. This widget restores that behaviour by placing
 /// thin [MouseRegion] + [GestureDetector] strips at all four edges and four
 /// corners, and calling [windowManager.startResizing] on pointer-down.
-class _LinuxResizeFrame extends StatelessWidget {
-  const _LinuxResizeFrame();
-
+class const _LinuxResizeFrame() extends StatelessWidget {
   static const double _edge = 6.0;
   static const double _corner = 12.0;
 
-  Widget _handle(ResizeEdge edge, MouseCursor cursor) => MouseRegion(
-    cursor: cursor,
-    child: GestureDetector(
-      behavior: HitTestBehavior.translucent,
-      onPanStart: (_) => windowManager.startResizing(edge),
-    ),
-  );
-
-  @override
-  Widget build(BuildContext context) {
-    return Stack(
-      children: [
-        // ── Edges ──────────────────────────────────────────────────────────
-        // Left
-        Positioned(
-          left: 0,
-          top: _corner,
-          bottom: _corner,
-          width: _edge,
-          child: _handle(ResizeEdge.left, SystemMouseCursors.resizeLeftRight),
+  // Edges stop short of the corner squares, so no two handles overlap.
+  Widget _handle(ResizeEdge edge) {
+    final name = edge.name.toLowerCase();
+    final left = name.contains('left'), right = name.contains('right');
+    final top = name.startsWith('top'), bottom = name.startsWith('bottom');
+    final horizontal = left || right, vertical = top || bottom;
+    final corner = horizontal && vertical;
+    return Positioned(
+      left: right ? null : (left ? 0 : _corner),
+      right: left ? null : (right ? 0 : _corner),
+      top: bottom ? null : (top ? 0 : _corner),
+      bottom: top ? null : (bottom ? 0 : _corner),
+      width: corner ? _corner : (horizontal ? _edge : null),
+      height: corner ? _corner : (vertical ? _edge : null),
+      child: MouseRegion(
+        cursor: !corner
+            ? (horizontal
+                  ? SystemMouseCursors.resizeLeftRight
+                  : SystemMouseCursors.resizeUpDown)
+            : left == top
+            ? SystemMouseCursors.resizeUpLeftDownRight
+            : SystemMouseCursors.resizeUpRightDownLeft,
+        child: GestureDetector(
+          behavior: HitTestBehavior.translucent,
+          onPanStart: (_) => windowManager.startResizing(edge),
         ),
-        // Right
-        Positioned(
-          right: 0,
-          top: _corner,
-          bottom: _corner,
-          width: _edge,
-          child: _handle(ResizeEdge.right, SystemMouseCursors.resizeLeftRight),
-        ),
-        // Top
-        Positioned(
-          top: 0,
-          left: _corner,
-          right: _corner,
-          height: _edge,
-          child: _handle(ResizeEdge.top, SystemMouseCursors.resizeUpDown),
-        ),
-        // Bottom
-        Positioned(
-          bottom: 0,
-          left: _corner,
-          right: _corner,
-          height: _edge,
-          child: _handle(ResizeEdge.bottom, SystemMouseCursors.resizeUpDown),
-        ),
-        // ── Corners ────────────────────────────────────────────────────────
-        // Top-left
-        Positioned(
-          top: 0,
-          left: 0,
-          width: _corner,
-          height: _corner,
-          child: _handle(
-            ResizeEdge.topLeft,
-            SystemMouseCursors.resizeUpLeftDownRight,
-          ),
-        ),
-        // Top-right
-        Positioned(
-          top: 0,
-          right: 0,
-          width: _corner,
-          height: _corner,
-          child: _handle(
-            ResizeEdge.topRight,
-            SystemMouseCursors.resizeUpRightDownLeft,
-          ),
-        ),
-        // Bottom-left
-        Positioned(
-          bottom: 0,
-          left: 0,
-          width: _corner,
-          height: _corner,
-          child: _handle(
-            ResizeEdge.bottomLeft,
-            SystemMouseCursors.resizeUpRightDownLeft,
-          ),
-        ),
-        // Bottom-right
-        Positioned(
-          bottom: 0,
-          right: 0,
-          width: _corner,
-          height: _corner,
-          child: _handle(
-            ResizeEdge.bottomRight,
-            SystemMouseCursors.resizeUpLeftDownRight,
-          ),
-        ),
-      ],
+      ),
     );
   }
+
+  @override
+  Widget build(BuildContext context) =>
+      Stack(children: [for (final edge in ResizeEdge.values) _handle(edge)]);
 }

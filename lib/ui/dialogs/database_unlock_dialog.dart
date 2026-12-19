@@ -1,99 +1,76 @@
-﻿/// Dialog prompting user to unlock an encrypted database.
+/// Shared password prompt for encrypted databases and backups.
 library;
 
 import 'package:file_picker/file_picker.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
-import '../../core/theme/app_theme.dart';
+import '../../core/database/sqlite_file.dart';
+import '../../core/services/platform_file_actions.dart';
 import '../widgets/dialog_helpers.dart';
+import '../widgets/notification_system.dart';
 import '../widgets/password_field.dart';
 
-class StartupDatabaseUnlockResult {
-  const StartupDatabaseUnlockResult._({
-    this.password,
-    this.selectedDatabasePath,
-    this.cancelled = false,
-  });
-
+class const StartupDatabaseUnlockResult._({
+  final String? password,
+  final String? selectedDatabasePath,
+  final bool cancelled = false,
+}) {
   const StartupDatabaseUnlockResult.unlock(String value)
     : this._(password: value);
 
   const StartupDatabaseUnlockResult.changeDatabase(String value)
     : this._(selectedDatabasePath: value);
 
-  const StartupDatabaseUnlockResult.cancelled()
-    : this._(cancelled: true);
-
-  final String? password;
-  final String? selectedDatabasePath;
-  final bool cancelled;
+  const StartupDatabaseUnlockResult.cancelled() : this._(cancelled: true);
 }
 
-class _StartupDatabaseSelection {
-  const _StartupDatabaseSelection(this.path);
+class const _StartupDatabaseSelection(final String path);
 
-  final String path;
-}
+class const DatabaseUnlockDialog({
+  super.key,
+  final String title = 'Unlock Database',
+  final String? currentDatabasePath,
+  final bool allowChangeDatabase = false,
 
-class DatabaseUnlockDialog extends StatefulWidget {
-  const DatabaseUnlockDialog({
-    super.key,
-    required this.theme,
-    this.title = 'Unlock Database',
-    this.message =
-        'This database is encrypted. Enter the password to continue.',
-    this.currentDatabasePath,
-    this.allowChangeDatabase = false,
-  });
-
-  final AppThemeData theme;
-  final String title;
-  final String message;
-  final String? currentDatabasePath;
-  final bool allowChangeDatabase;
-
+  /// Reads the password with a biometric check, for a database paired on
+  /// this phone. It is tried once when the dialog opens.
+  final Future<String?> Function()? onBiometricUnlock,
+}) extends StatefulWidget {
   static Future<String?> show(
-    BuildContext context,
-    AppThemeData theme, {
+    BuildContext context, {
     String title = 'Unlock Database',
-    String message = 'This database is encrypted. Enter the password to continue.',
     bool barrierDismissible = false,
-  }) {
-    return showDialog<String?>(
-      context: context,
-      barrierDismissible: barrierDismissible,
-      builder: (_) => DatabaseUnlockDialog(
-        theme: theme,
-        title: title,
-        message: message,
-      ),
-    );
-  }
+    Future<String?> Function()? onBiometricUnlock,
+  }) => showAppDialog<String?>(
+    context: context,
+    barrierDismissible: barrierDismissible,
+    builder: (_) => DatabaseUnlockDialog(
+      title: title,
+      onBiometricUnlock: onBiometricUnlock,
+    ),
+  );
 
   static Future<StartupDatabaseUnlockResult> showForStartup(
-    BuildContext context,
-    AppThemeData theme, {
+    BuildContext context, {
     required String currentDatabasePath,
+    Future<String?> Function()? onBiometricUnlock,
   }) async {
-    final result = await showDialog<Object?>(
+    final result = await showAppDialog<Object?>(
       context: context,
       barrierDismissible: false,
       builder: (_) => DatabaseUnlockDialog(
-        theme: theme,
         currentDatabasePath: currentDatabasePath,
         allowChangeDatabase: true,
+        onBiometricUnlock: onBiometricUnlock,
       ),
     );
 
-    if (result is _StartupDatabaseSelection) {
-      return StartupDatabaseUnlockResult.changeDatabase(result.path);
-    }
-
-    if (result is String) {
-      return StartupDatabaseUnlockResult.unlock(result);
-    }
-
-    return const StartupDatabaseUnlockResult.cancelled();
+    return switch (result) {
+      _StartupDatabaseSelection(:final path) =>
+        StartupDatabaseUnlockResult.changeDatabase(path),
+      final String password => StartupDatabaseUnlockResult.unlock(password),
+      _ => const StartupDatabaseUnlockResult.cancelled(),
+    };
   }
 
   @override
@@ -103,6 +80,23 @@ class DatabaseUnlockDialog extends StatefulWidget {
 class _DatabaseUnlockDialogState extends State<DatabaseUnlockDialog> {
   final _formKey = GlobalKey<FormState>();
   final _passwordController = TextEditingController();
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.onBiometricUnlock != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _unlockBiometric());
+    }
+  }
+
+  Future<void> _unlockBiometric() async {
+    final unlock = widget.onBiometricUnlock;
+    if (unlock == null || !mounted) return;
+    final password = await unlock();
+    if (!mounted) return;
+    // A cancelled check leaves the password field to fall back on.
+    if (password != null) Navigator.of(context).pop(password);
+  }
 
   @override
   void dispose() {
@@ -116,74 +110,68 @@ class _DatabaseUnlockDialogState extends State<DatabaseUnlockDialog> {
   }
 
   Future<void> _changeDatabase() async {
-    final result = await FilePicker.pickFiles(
+    final result = await FilePicker.pickFile(
       dialogTitle: 'Open UniKM Database',
-      type: FileType.custom,
-      allowedExtensions: const ['db', 'enc'],
-      allowMultiple: false,
     );
 
-    final selectedPath = result?.files.single.path;
-    if (!mounted || selectedPath == null || selectedPath.isEmpty) {
+    final selectedPath = result?.path;
+    if (!mounted || selectedPath == null || selectedPath.isEmpty) return;
+
+    final lower = selectedPath.toLowerCase();
+    final hasValidExt = lower.endsWith('.db') || lower.endsWith('.enc');
+    if (!hasValidExt && !await isLikelySqliteFile(selectedPath)) {
+      if (!mounted) return;
+      NotificationManager.instance.error(
+        'Unsupported file type. Please select a .db or .enc file.',
+      );
       return;
     }
 
-    Navigator.of(context).pop(_StartupDatabaseSelection(selectedPath));
+    final kept = await PlatformFileActions.keepPickedFile(
+      selectedPath,
+      subdirectory: 'databases',
+    );
+    if (!mounted) return;
+    Navigator.of(context).pop(_StartupDatabaseSelection(kept));
   }
 
   @override
-  Widget build(BuildContext context) {
-    return ThemedAlertDialog(
-      theme: widget.theme,
-      title: DialogHeader(
-        icon: Icons.lock,
-        title: widget.title,
-        theme: widget.theme,
-      ),
-      titleActions: widget.allowChangeDatabase &&
-              widget.currentDatabasePath != null &&
-              widget.currentDatabasePath!.isNotEmpty
-          ? [
-              Tooltip(
-                message: 'Change database\n${widget.currentDatabasePath!}',
-                child: IconButton(
-                  onPressed: _changeDatabase,
-                  icon: const Icon(Icons.storage),
-                  tooltip: 'Change database',
-                ),
+  Widget build(BuildContext context) => ThemedAlertDialog(
+    maxWidth: kCompactDialogWidth,
+    title: DialogHeader(icon: Icons.lock, title: widget.title),
+    titleActions:
+        widget.allowChangeDatabase &&
+            widget.currentDatabasePath != null &&
+            widget.currentDatabasePath!.isNotEmpty
+        ? [
+            Tooltip(
+              message: 'Change database\n${widget.currentDatabasePath!}',
+              child: IconButton(
+                onPressed: _changeDatabase,
+                icon: const Icon(Icons.storage),
+                tooltip: 'Change database',
               ),
-            ]
-          : null,
-      content: Form(
-        key: _formKey,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Text(widget.message, style: TextStyle(color: widget.theme.textSecondary)),
-            const SizedBox(height: kDialogSpacing),
-            PasswordField(
-              controller: _passwordController,
-              labelText: 'Password',
-              autofocus: true,
-              onFieldSubmitted: (_) => _submit(),
-              validator: (value) {
-                if (value == null || value.isEmpty) return 'Enter your password';
-                return null;
-              },
             ),
-          ],
-        ),
+          ]
+        : null,
+    // The title and the field say enough without a note.
+    content: Form(
+      key: _formKey,
+      child: PasswordField(
+        controller: _passwordController,
+        // The biometric prompt opens first; typing stays one tap away.
+        autofocus: widget.onBiometricUnlock == null,
+        onFieldSubmitted: (_) => _submit(),
+        validator: requiredPassword(message: 'Enter your password'),
       ),
-      actions: [
-        DialogActionBar(
-          theme: widget.theme,
-          onCancel: () => Navigator.of(context).pop(null),
-          onConfirm: _submit,
-          confirmIcon: Icons.lock_open,
-          confirmLabel: 'Unlock',
-        ),
-      ],
-    );
-  }
+    ),
+    actions: [
+      DialogActionBar(
+        onCancel: () => Navigator.of(context).pop(),
+        onConfirm: _submit,
+        confirmIcon: Icons.lock_open,
+        confirmLabel: 'Unlock',
+      ),
+    ],
+  );
 }

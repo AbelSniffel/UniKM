@@ -1,27 +1,33 @@
 library;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
 
 import '../../core/theme/app_theme.dart';
+import '../../shared/time/calendar_date.dart';
 import '../widgets/dialog_helpers.dart';
+import '../widgets/tinted_card.dart';
+import '../../core/utils/format_utils.dart';
 
 const _deadlineExactDateFieldKey = ValueKey('deadline_exact_date_input');
 const _deadlineDaysFieldKey = ValueKey('deadline_days_input');
+// Date entry is reformatted on every keystroke; compile these once.
+final _nonDigitPattern = RegExp(r'\D');
+final _digitPattern = RegExp(r'\d');
 
 Future<DateTime?> showDeadlinePickerDialog({
   required BuildContext context,
-  required AppThemeData theme,
   DateTime? initialDate,
   DateTime? firstDate,
-  DateTime? lastDate,
-  bool useRootNavigator = true,
   DateTime? currentDate,
 }) {
   final today = DateUtils.dateOnly(currentDate ?? DateTime.now());
   final earliestDate = DateUtils.dateOnly(firstDate ?? today);
-  final latestDate = DateUtils.dateOnly(lastDate ?? DateTime(9999, 12, 31));
+  // A far-off default end makes the month pager ~100k pages long, and its
+  // fractional page width then fails Flutter's layout precision assert,
+  // freezing the app.
+  final latestDate = DateTime(today.year + 100, 12, 31);
   final fallbackDate = today.isBefore(earliestDate) ? earliestDate : today;
   final selectedDate = _clampDate(
     DateUtils.dateOnly(initialDate ?? fallbackDate),
@@ -29,11 +35,9 @@ Future<DateTime?> showDeadlinePickerDialog({
     latestDate,
   );
 
-  return showDialog<DateTime>(
+  return showAppDialog<DateTime>(
     context: context,
-    useRootNavigator: useRootNavigator,
     builder: (dialogContext) => _DeadlinePickerDialog(
-      theme: theme,
       initialDate: selectedDate,
       firstDate: earliestDate,
       lastDate: latestDate,
@@ -42,31 +46,19 @@ Future<DateTime?> showDeadlinePickerDialog({
   );
 }
 
-DateTime _clampDate(DateTime value, DateTime firstDate, DateTime lastDate) {
-  if (value.isBefore(firstDate)) {
-    return firstDate;
-  }
-  if (value.isAfter(lastDate)) {
-    return lastDate;
-  }
-  return value;
-}
+DateTime _clampDate(DateTime value, DateTime firstDate, DateTime lastDate) =>
+    value.isBefore(firstDate)
+    ? firstDate
+    : value.isAfter(lastDate)
+    ? lastDate
+    : value;
 
-class _DeadlinePickerDialog extends StatefulWidget {
-  const _DeadlinePickerDialog({
-    required this.theme,
-    required this.initialDate,
-    required this.firstDate,
-    required this.lastDate,
-    required this.currentDate,
-  });
-
-  final AppThemeData theme;
-  final DateTime initialDate;
-  final DateTime firstDate;
-  final DateTime lastDate;
-  final DateTime currentDate;
-
+class const _DeadlinePickerDialog({
+  required final DateTime initialDate,
+  required final DateTime firstDate,
+  required final DateTime lastDate,
+  required final DateTime currentDate,
+}) extends StatefulWidget {
   @override
   State<_DeadlinePickerDialog> createState() => _DeadlinePickerDialogState();
 }
@@ -94,66 +86,42 @@ class _DeadlinePickerDialogState extends State<_DeadlinePickerDialog> {
     super.dispose();
   }
 
-  void _syncExactDateFromSelectedDate() {
-    final text = DateFormat('dd/MM/yyyy').format(_selectedDate);
-    _exactDateController.value = TextEditingValue(
-      text: text,
-      selection: TextSelection.collapsed(offset: text.length),
-    );
-  }
+  static void _setText(TextEditingController controller, String text) =>
+      controller.value = TextEditingValue(
+        text: text,
+        selection: TextSelection.collapsed(offset: text.length),
+      );
 
-  DateTime get _currentDateOnly => DateUtils.dateOnly(widget.currentDate);
-
-  int _daysUntilFromCurrentDate(DateTime date) {
-    final normalizedDate = DateUtils.dateOnly(date);
-    return normalizedDate.difference(_currentDateOnly).inDays;
-  }
+  void _syncExactDateFromSelectedDate() =>
+      _setText(_exactDateController, dayMonthYearFormat.format(_selectedDate));
 
   void _syncDayAmountFromSelectedDate() {
-    final dayAmount = _daysUntilFromCurrentDate(_selectedDate);
-    final text = dayAmount < 0 ? '' : '$dayAmount';
-    _dayAmountController.value = TextEditingValue(
-      text: text,
-      selection: TextSelection.collapsed(offset: text.length),
-    );
+    final dayAmount = calendarDaysUntil(_selectedDate, widget.currentDate);
+    _setText(_dayAmountController, dayAmount < 0 ? '' : '$dayAmount');
   }
 
   void _handleExactDateChanged(String value) {
-    final digits = value.replaceAll(RegExp(r'\D'), '');
-    if (digits.isEmpty) {
-      setState(() => _exactDateError = null);
-      return;
-    }
-
-    final resolution = _resolveExactDateFromDigits(digits);
-    if (resolution.error != null) {
-      setState(() => _exactDateError = resolution.error);
-      return;
-    }
-    if (resolution.date == null) {
-      setState(() => _exactDateError = null);
-      return;
-    }
-
+    final digits = value.replaceAll(_nonDigitPattern, '');
+    final resolution = digits.isEmpty
+        ? (date: null, error: null)
+        : _resolveExactDateFromDigits(digits);
     setState(() {
-      _exactDateError = null;
-      _selectedDate = resolution.date!;
-      _syncDayAmountFromSelectedDate();
+      _exactDateError = resolution.error;
+      if (resolution.date case final date?) {
+        _selectedDate = date;
+        _syncDayAmountFromSelectedDate();
+      }
     });
   }
 
+  /// The date typed so far; null with no error while it is still incomplete.
   ({DateTime? date, String? error}) _resolveExactDateFromDigits(String digits) {
-    var day = _selectedDate.day;
+    if (digits.length < 2) return (date: null, error: null);
+    final day = int.parse(digits.substring(0, 2));
     var month = _selectedDate.month;
     var year = _selectedDate.year;
-
-    if (digits.length >= 2) {
-      day = int.parse(digits.substring(0, 2));
-      if (day < 1 || day > 31) {
-        return (date: null, error: 'Day must be between 01 and 31');
-      }
-    } else {
-      return (date: null, error: null);
+    if (day < 1 || day > 31) {
+      return (date: null, error: 'Day must be between 01 and 31');
     }
 
     if (digits.length >= 4) {
@@ -163,16 +131,17 @@ class _DeadlinePickerDialogState extends State<_DeadlinePickerDialog> {
       }
     }
 
-    if (digits.length >= 8) {
-      year = int.parse(digits.substring(4, 8));
-    }
+    if (digits.length >= 8) year = int.parse(digits.substring(4, 8));
 
     final candidate = DateTime(year, month, day);
-    if (candidate.year != year || candidate.month != month || candidate.day != day) {
+    if (candidate.year != year ||
+        candidate.month != month ||
+        candidate.day != day) {
       return (date: null, error: 'Date is invalid');
     }
 
-    if (candidate.isBefore(widget.firstDate) || candidate.isAfter(widget.lastDate)) {
+    if (candidate.isBefore(widget.firstDate) ||
+        candidate.isAfter(widget.lastDate)) {
       return (date: null, error: 'Date falls outside the allowed range');
     }
 
@@ -192,15 +161,17 @@ class _DeadlinePickerDialogState extends State<_DeadlinePickerDialog> {
       return;
     }
 
-    final computedDate = DateUtils.dateOnly(
-      _currentDateOnly.add(Duration(days: parsedDays)),
+    final computedDate = DateTime(
+      widget.currentDate.year,
+      widget.currentDate.month,
+      widget.currentDate.day + parsedDays,
     );
 
     if (computedDate.isBefore(widget.firstDate) ||
         computedDate.isAfter(widget.lastDate)) {
-      setState(() {
-        _dayAmountError = 'Day amount falls outside the allowed range';
-      });
+      setState(
+        () => _dayAmountError = 'Day amount falls outside the allowed range',
+      );
       return;
     }
 
@@ -224,89 +195,154 @@ class _DeadlinePickerDialogState extends State<_DeadlinePickerDialog> {
 
   @override
   Widget build(BuildContext context) {
-    final formattedDate = DateFormat('dd/MM/yyyy').format(_selectedDate);
+    final theme = context.appTheme;
+    final textScale =
+        MediaQuery.textScalerOf(context).clamp(maxScaleFactor: 3).scale(14) /
+        14;
+    // Keep all six possible weeks visible with compact rows, allowing extra
+    // room for larger text just as the Material calendar does.
+    final calendarHeight =
+        304.0 + (textScale > 1.3 ? 7 * (textScale - 1) * 8 : 0);
+    final exactDate = TextField(
+      key: _deadlineExactDateFieldKey,
+      controller: _exactDateController,
+      keyboardType: TextInputType.datetime,
+      inputFormatters: [_DeadlineDateInputFormatter()],
+      onChanged: _handleExactDateChanged,
+      style: TextStyle(color: theme.textPrimary),
+      decoration: InputDecoration(
+        labelText: 'Exact date',
+        border: theme.resolveInputBorder(labelInside: true),
+        hintText: 'dd/MM/yyyy',
+        // Muted text rather than the fainter hint colour, so it reads.
+        hintStyle: TextStyle(color: theme.textSecondary),
+        errorText: _exactDateError,
+        errorMaxLines: 2,
+        prefixIcon: Icon(
+          Icons.edit_calendar_outlined,
+          color: theme.textHint,
+          size: 18,
+        ),
+      ),
+    );
+    final dayAmount = TextField(
+      key: _deadlineDaysFieldKey,
+      controller: _dayAmountController,
+      keyboardType: TextInputType.number,
+      inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+      onChanged: _handleDayAmountChanged,
+      style: TextStyle(color: theme.textPrimary),
+      decoration: InputDecoration(
+        labelText: 'Expires in',
+        border: theme.resolveInputBorder(labelInside: true),
+        hintText: 'Number',
+        hintStyle: TextStyle(color: theme.textSecondary),
+        errorText: _dayAmountError,
+        errorMaxLines: 2,
+        suffixText: 'days',
+        prefixIcon: Icon(
+          Icons.timelapse_outlined,
+          color: theme.textHint,
+          size: 18,
+        ),
+      ),
+    );
 
     return ThemedAlertDialog(
-      theme: widget.theme,
-      maxWidth: 420,
-      title: DialogHeader(
-        icon: Icons.calendar_today,
-        title: 'Select Deadline',
-        theme: widget.theme,
-      ),
-      content: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          CalendarDatePicker(
-            key: ValueKey(
-              'deadline_calendar_${_selectedDate.year}_${_selectedDate.month}_${_selectedDate.day}',
-            ),
-            initialDate: _selectedDate,
-            firstDate: widget.firstDate,
-            lastDate: widget.lastDate,
-            onDateChanged: _setSelectedDate,
+      maxWidth: 460,
+      title: DialogHeader(icon: Icons.schedule, title: 'Select Deadline'),
+      contentSpacing: 16,
+      contentChildren: [
+        _SelectedDateCard(
+          date: _selectedDate,
+          daysLeft: calendarDaysUntil(_selectedDate, widget.currentDate),
+        ),
+        Container(
+          key: const ValueKey('deadline-calendar-panel'),
+          height: calendarHeight,
+          decoration: BoxDecoration(
+            color: theme.surface,
+            borderRadius: BorderRadius.circular(theme.cornerRadius),
+            border: Border.all(color: theme.border),
           ),
-          const SizedBox(height: kDialogSpacing),
-          TextField(
-            key: _deadlineExactDateFieldKey,
-            controller: _exactDateController,
-            keyboardType: TextInputType.datetime,
-            inputFormatters: [_DeadlineDateInputFormatter()],
-            onChanged: _handleExactDateChanged,
-            style: TextStyle(color: widget.theme.textPrimary),
-            decoration: InputDecoration(
-              labelText: 'Exact date',
-              hintText: 'dd/MM/yyyy',
-              errorText: _exactDateError,
-              prefixIcon: Icon(
-                Icons.edit_calendar_outlined,
-                color: widget.theme.textHint,
-                size: 18,
+          child: DatePickerTheme(
+            data: DatePickerTheme.of(context)
+                .copyWith(todayBorder: BorderSide.none),
+            child: CalendarDatePicker(
+              key: ValueKey(
+                'deadline_calendar_${_selectedDate.year}_${_selectedDate.month}_${_selectedDate.day}',
               ),
+              initialDate: _selectedDate,
+              firstDate: widget.firstDate,
+              lastDate: widget.lastDate,
+              currentDate: widget.currentDate,
+              onDateChanged: _setSelectedDate,
             ),
           ),
-          const SizedBox(height: 12),
-          TextField(
-            key: _deadlineDaysFieldKey,
-            controller: _dayAmountController,
-            keyboardType: TextInputType.number,
-            inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-            onChanged: _handleDayAmountChanged,
-            style: TextStyle(color: widget.theme.textPrimary),
-            decoration: InputDecoration(
-              labelText: 'Expires in days',
-              hintText: 'Enter day amount',
-              errorText: _dayAmountError,
-              suffixText: 'days',
-              prefixIcon: Icon(
-                Icons.timelapse_outlined,
-                color: widget.theme.textHint,
-                size: 18,
-              ),
-            ),
-          ),
-          const SizedBox(height: 8),
-          Text(
-            'Selected deadline: $formattedDate',
-            style: TextStyle(
-              color: widget.theme.textSecondary,
-              fontSize: 12,
-            ),
-          ),
-        ],
-      ),
+        ),
+        // Side by side when both fit, stacked on narrow screens.
+        LayoutBuilder(
+          builder: (context, constraints) =>
+              constraints.maxWidth / textScale >= 360
+              ? Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  spacing: 12,
+                  children: [
+                    Expanded(child: exactDate),
+                    Expanded(child: dayAmount),
+                  ],
+                )
+              : Column(spacing: 12, children: [exactDate, dayAmount]),
+        ),
+      ],
       actions: [
-        TextButton(
+        OutlinedButton(
           onPressed: () => Navigator.of(context).pop(),
           child: const Text('Cancel'),
         ),
-        ElevatedButton.icon(
+        ElevatedButton(
           onPressed: () => Navigator.of(context).pop(_selectedDate),
-          icon: const Icon(Icons.check),
-          label: const Text('Set deadline'),
+          child: const Text('Set deadline'),
         ),
       ],
+    );
+  }
+}
+
+/// The chosen date, tinted by how soon it is due like the game card badges,
+/// with the days left as large as the stats tiles' numbers.
+class const _SelectedDateCard({
+  required final DateTime date,
+  required final int daysLeft,
+}) extends StatelessWidget {
+  @override
+  Widget build(BuildContext context) {
+    final theme = context.appTheme;
+    final color = switch (daysLeft) {
+      < 0 => theme.secondary,
+      <= 7 => theme.deadlineSoon,
+      _ => theme.deadlineNormal,
+    };
+    final formatted = dayMonthYearFormat.format(date);
+    return Semantics(
+      label: 'Selected deadline: $formatted',
+      liveRegion: true,
+      child: TintedCard(
+        key: const ValueKey('deadline-selected-date'),
+        size: TintedCardSize.large,
+        color: color,
+        icon: Icons.event,
+        title: formatted,
+        subtitle: DateFormat.EEEE().format(date),
+        figure: '${daysLeft.abs()}',
+        figureCaption: switch (daysLeft) {
+          0 => 'today',
+          1 => 'day left',
+          -1 => 'day ago',
+          < 0 => 'days ago',
+          _ => 'days left',
+        },
+      ),
     );
   }
 }
@@ -317,7 +353,7 @@ class _DeadlineDateInputFormatter extends TextInputFormatter {
     TextEditingValue oldValue,
     TextEditingValue newValue,
   ) {
-    final digits = newValue.text.replaceAll(RegExp(r'\D'), '');
+    final digits = newValue.text.replaceAll(_nonDigitPattern, '');
     final truncatedDigits = digits.length > 8 ? digits.substring(0, 8) : digits;
     final formatted = _formatDigits(truncatedDigits);
     final digitsBeforeSelection = _countDigitsBeforeSelection(newValue);
@@ -345,21 +381,17 @@ class _DeadlineDateInputFormatter extends TextInputFormatter {
 
   static int _countDigitsBeforeSelection(TextEditingValue value) {
     final end = value.selection.end.clamp(0, value.text.length);
-    return value.text.substring(0, end).replaceAll(RegExp(r'\D'), '').length;
+    return value.text.substring(0, end).replaceAll(_nonDigitPattern, '').length;
   }
 
   static int _selectionIndexForDigits(String formatted, int digitCount) {
-    if (digitCount <= 0) {
-      return 0;
-    }
+    if (digitCount <= 0) return 0;
 
     var seenDigits = 0;
     for (var index = 0; index < formatted.length; index++) {
-      if (RegExp(r'\d').hasMatch(formatted[index])) {
+      if (_digitPattern.hasMatch(formatted[index])) {
         seenDigits++;
-        if (seenDigits == digitCount) {
-          return index + 1;
-        }
+        if (seenDigits == digitCount) return index + 1;
       }
     }
     return formatted.length;

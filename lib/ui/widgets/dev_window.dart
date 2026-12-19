@@ -1,36 +1,39 @@
+import 'dart:math' as math;
+
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
+import 'package:flutter/gestures.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/services/deadline_notification_service.dart';
 import '../../core/settings/settings_model.dart';
+import '../../features/sync/domain/sync_ports.dart';
 import '../../providers/app_providers.dart';
-import '../pages/update_page.dart';
-import '../../core/constants/app_constants.dart';
+import '../../app/application/update_controller.dart';
+import '../dialogs/dialog_gallery.dart';
+import '../../core/theme/app_theme.dart';
+import 'app_action_button.dart';
 import 'app_fps_counter.dart';
+import 'app_tab_bar.dart';
 import 'notification_system.dart';
+import 'update_status_icons.dart';
 
-class DevWindowOverlay extends ConsumerStatefulWidget {
-  const DevWindowOverlay({super.key, required this.onClose});
-  final VoidCallback onClose;
-
+class const DevWindowOverlay({super.key, required final VoidCallback onClose})
+    extends ConsumerStatefulWidget {
   static OverlayEntry? _overlayEntry;
 
+  static void _close() {
+    _overlayEntry?.remove();
+    _overlayEntry = null;
+  }
+
   static void toggle(BuildContext context) {
-    if (_overlayEntry != null) {
-      _overlayEntry?.remove();
-      _overlayEntry = null;
-    } else {
-      _overlayEntry = OverlayEntry(
-        builder: (context) => DevWindowOverlay(
-          onClose: () {
-            _overlayEntry?.remove();
-            _overlayEntry = null;
-          },
-        ),
-      );
-      Overlay.of(context).insert(_overlayEntry!);
-    }
+    if (_overlayEntry != null) return _close();
+    _overlayEntry = OverlayEntry(
+      builder: (context) => const DevWindowOverlay(onClose: _close),
+    );
+    Overlay.of(context).insert(_overlayEntry!);
   }
 
   @override
@@ -41,26 +44,18 @@ class _DevWindowOverlayState extends ConsumerState<DevWindowOverlay> {
   static NotificationHandle? _fetchPreviewHandle;
   static int _fetchPreviewStep = 0;
 
-  Offset position = const Offset(100, 100);
+  final _position = ValueNotifier(const Offset(100, 100));
 
-  static const List<({String title, String message, double progress})>
-  _fetchPreviewStates = [
-    (title: 'Portal 2', message: 'Fetching Steam data (1/4)', progress: 0.18),
-    (
-      title: 'Half-Life 2',
-      message: 'Fetching Steam data (2/4)',
-      progress: 0.42,
-    ),
-    (
-      title: 'Left 4 Dead 2',
-      message: 'Fetching Steam data (3/4)',
-      progress: 0.71,
-    ),
-    (
-      title: 'Team Fortress 2',
-      message: 'Fetching Steam data (4/4)',
-      progress: 0.94,
-    ),
+  /// Where the title row was grabbed, from the panel's corner.
+  Offset? _grab;
+  int _tab = 0;
+  static const _tabCount = 3;
+
+  static const _fetchPreviewStates = [
+    ('Portal 2', 0.18),
+    ('Half-Life 2', 0.42),
+    ('Left 4 Dead 2', 0.71),
+    ('Team Fortress 2', 0.94),
   ];
 
   bool get _hasActiveFetchPreview {
@@ -72,29 +67,35 @@ class _DevWindowOverlayState extends ConsumerState<DevWindowOverlay> {
   }
 
   void _showOrAdvanceFetchPreview() {
-    final nextState =
-        _fetchPreviewStates[_fetchPreviewStep % _fetchPreviewStates.length];
-
+    final count = _fetchPreviewStates.length;
+    final step = _fetchPreviewStep % count;
+    final (title, progress) = _fetchPreviewStates[step];
+    const message = 'Fetching Steam data';
+    final progressLabel = '${step + 1}/$count';
     if (!_hasActiveFetchPreview) {
-      _fetchPreviewHandle = NotificationManager.instance.beginTask(
-        nextState.message,
+      _fetchPreviewHandle = NotificationManager.instance.showHandle(
+        message: message,
         type: NotificationType.steam,
-        title: nextState.title,
-        progress: nextState.progress,
+        title: title,
+        progress: progress,
+        progressLabel: progressLabel,
         actionLabel: 'Cancel',
         onAction: _clearFetchPreview,
+        persistent: true,
+        dedupe: false,
       );
     } else {
       _fetchPreviewHandle!.update(
-        message: nextState.message,
-        title: nextState.title,
-        progress: nextState.progress,
+        message: message,
+        title: title,
+        progress: progress,
+        progressLabel: progressLabel,
         actionLabel: 'Cancel',
         onAction: _clearFetchPreview,
       );
     }
 
-    _fetchPreviewStep = (_fetchPreviewStep + 1) % _fetchPreviewStates.length;
+    _fetchPreviewStep = (step + 1) % count;
     setState(() {});
   }
 
@@ -102,9 +103,7 @@ class _DevWindowOverlayState extends ConsumerState<DevWindowOverlay> {
     _fetchPreviewHandle?.dismiss();
     _fetchPreviewHandle = null;
     _fetchPreviewStep = 0;
-    if (mounted) {
-      setState(() {});
-    }
+    if (mounted) setState(() {});
   }
 
   Future<void> _clearSelectedSteamData() async {
@@ -121,9 +120,7 @@ class _DevWindowOverlayState extends ConsumerState<DevWindowOverlay> {
         );
 
     if (cleared == 0) {
-      NotificationManager.instance.warning(
-        'No selected games were updated',
-      );
+      NotificationManager.instance.warning('No selected games were updated');
       return;
     }
 
@@ -132,540 +129,446 @@ class _DevWindowOverlayState extends ConsumerState<DevWindowOverlay> {
     );
   }
 
-  Future<void> _openWindowsFirewallAllowedApps() async {
-    final launched =
-        await ref.read(deviceSyncProvider.notifier).openWindowsFirewallAllowedApps();
-    if (!launched && mounted) {
+  /// Runs a firewall action and reports its outcome.
+  Future<void> _firewallAction(
+    Future<bool> Function(DeviceSyncNotifier sync) run,
+    String failure, {
+    String? success,
+    String? command,
+  }) async {
+    if (await run(ref.read(deviceSyncProvider.notifier))) {
+      if (success != null) NotificationManager.instance.success(success);
+    } else if (mounted) {
+      // The copy button copies only the command to run manually.
       NotificationManager.instance.error(
-        'Could not open Windows Firewall Allowed Apps.',
+        command == null
+            ? failure
+            : '$failure You may need to run this command manually:\n$command',
+        actionLabel: command == null ? null : 'Copy command',
+        actionIcon: Icons.copy,
+        onAction: command == null
+            ? null
+            : () => Clipboard.setData(ClipboardData(text: command)),
       );
     }
   }
 
-  Future<void> _openWindowsFirewallAdvancedRules() async {
-    final launched = await ref
-        .read(deviceSyncProvider.notifier)
-        .openWindowsFirewallAdvancedSettings();
-    if (!launched && mounted) {
-      NotificationManager.instance.error(
-        'Could not open Windows Firewall Advanced Settings.',
-      );
-    }
+  @override
+  void dispose() {
+    _position.dispose();
+    super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
     final theme = ref.watch(themeProvider);
-    final isWindows = !kIsWeb && defaultTargetPlatform == TargetPlatform.windows;
     final selectedGames = ref.watch(selectedGamesProvider);
     final batchFetchActive = ref.watch(
       batchFetchProvider.select((state) => state.isActive),
     );
-    final showFpsCounter = ref.watch(
-      settingsProvider.select(
-        (s) =>
-            (s[SettingsKeys.showFpsCounter] as bool?) ??
-            DefaultSettings.showFpsCounter,
-      ),
+    final showId = readSetting<bool>(
+      ref.watch(settingsProvider),
+      SettingsKeys.showGameDetailsSkmId,
     );
-    final showGameDetailsSkmId = ref.watch(
-      settingsProvider.select(
-        (s) =>
-            (s[SettingsKeys.showGameDetailsSkmId] as bool?) ??
-            DefaultSettings.showGameDetailsSkmId,
-      ),
-    );
-
-    return Positioned(
-      left: position.dx,
-      top: position.dy,
-      child: Material(
-        color: Colors.transparent,
-        child: Container(
-          width: 365,
-          decoration: BoxDecoration(
-            color: theme.surface.withValues(alpha: 0.98),
-            borderRadius: BorderRadius.circular(theme.cornerRadius),
-            boxShadow: [
-              BoxShadow(
-                color: theme.accent.withValues(alpha: 0.30),
-                blurRadius: 8,
-                spreadRadius: 3,
-                offset: const Offset(0, 0),
-              ),
-            ],
+    final showSyncDeviceId = ref.watch(showSyncDeviceIdProvider);
+    final showSyncStatus = ref.watch(showSyncStatusProvider);
+    final showSeasonal = ref.watch(showSeasonalPatternsProvider);
+    // Plain outlined buttons in the app theme's style.
+    Widget action(String label, IconData icon, VoidCallback? onTap) =>
+        OutlinedButton.icon(
+          onPressed: onTap,
+          icon: Icon(icon),
+          label: Text(label),
+        );
+    // A small label over its actions, which wrap at their own widths.
+    Widget section(String title, List<Widget> actions) => Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      spacing: 4,
+      children: [
+        Text(
+          title,
+          style: Theme.of(context).textTheme.labelMedium!.copyWith(
+            color: theme.textSecondary,
+            fontWeight: FontWeight.w600,
           ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              //  Drag handle / header
-              GestureDetector(
-                onPanUpdate: (d) => setState(() => position += d.delta),
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 4,
-                  ),
-                  decoration: BoxDecoration(
-                    color: theme.accent.withValues(alpha: 0.25),
-                    borderRadius: BorderRadius.vertical(
-                      top: Radius.circular(theme.cornerRadius),
-                    ),
-                  ),
-                  child: Row(
-                    children: [
-                      Icon(Icons.developer_mode, size: 18, color: theme.accent),
-                      const SizedBox(width: kElementHSpacing),
-                      Text(
-                        'Dev Tools',
-                        style: TextStyle(
-                          color: theme.textPrimary,
-                          fontWeight: FontWeight.bold,
-                          fontSize: 13,
-                        ),
-                      ),
-                      const Spacer(),
-                      if (showFpsCounter) ...[
-                        AppFpsCounter(
-                          theme: theme,
-                          style: TextStyle(
-                            color: theme.textSecondary,
-                            fontSize: 11,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                        const SizedBox(width: kElementHSpacing),
-                      ],
-                      _CloseButton(onPressed: widget.onClose, theme: theme),
-                    ],
-                  ),
-                ),
-              ),
+        ),
+        Wrap(spacing: 6, runSpacing: 6, children: actions),
+      ],
+    );
+    Widget settingToggle(String label, IconData icon, String key, bool value) =>
+        AppActionButton(
+          label: label,
+          icon: icon,
+          onTap: () => ref.read(settingsProvider.notifier).set(key, !value),
+          selected: value,
+        );
 
-              //  Body
-              Padding(
-                padding: const EdgeInsets.all(10),
+    List<Widget> contentFor(int tab) => switch (tab) {
+      0 => [
+        section('Send test', [
+          action('In-app preview', Icons.notifications_outlined, () {
+            for (final (type, title) in const [
+              (NotificationType.info, 'Info'),
+              (NotificationType.warning, 'Warning'),
+              (NotificationType.error, 'Error'),
+            ]) {
+              NotificationManager.instance.showHandle(
+                message: 'Test ${type.name} notification from Dev Tools.',
+                type: type,
+                title: title,
+              );
+            }
+          }),
+          action(
+            'OS notification',
+            Icons.desktop_windows_outlined,
+            DeadlineNotificationService.instance.sendTestOsNotification,
+          ),
+        ]),
+        section('Deadlines', [
+          action('Simulate alerts', Icons.timelapse, () async {
+            await DeadlineNotificationService.instance
+                .simulateDeadlineNotifications();
+            NotificationManager.instance.info(
+              'Deadline notifications simulated',
+            );
+          }),
+          action(
+            'Run check',
+            Icons.timer_outlined,
+            () => DeadlineNotificationService.instance.triggerAndRestart(ref),
+          ),
+        ]),
+        section('Steam fetch', [
+          action(
+            _hasActiveFetchPreview ? 'Advance preview' : 'Show preview',
+            Icons.cloud_download_outlined,
+            _showOrAdvanceFetchPreview,
+          ),
+          action(
+            'Clear preview',
+            Icons.close,
+            _hasActiveFetchPreview ? _clearFetchPreview : null,
+          ),
+        ]),
+      ],
+      1 => [
+        section('Update service', [
+          action('Check for updates', Icons.refresh, () {
+            ref.read(updateProvider.notifier).checkForUpdates();
+            NotificationManager.instance.info('Checking for updates');
+          }),
+          action(
+            'Clear state',
+            UpdateStatusIcons.idle,
+            () => ref.read(updateProvider.notifier).clearUpdate(),
+          ),
+        ]),
+        section('Preview update states', [
+          for (final preview in [
+            (UpdatePreviewState.idle, 'Idle', UpdateStatusIcons.idle),
+            (
+              UpdatePreviewState.checking,
+              'Checking',
+              UpdateStatusIcons.checking,
+            ),
+            (
+              UpdatePreviewState.upToDate,
+              'Up to date',
+              UpdateStatusIcons.upToDate,
+            ),
+            (
+              UpdatePreviewState.updateAvailable,
+              'Available',
+              UpdateStatusIcons.available,
+            ),
+            (
+              UpdatePreviewState.downloading,
+              'Downloading',
+              UpdateStatusIcons.downloading,
+            ),
+            (
+              UpdatePreviewState.downloaded,
+              'Downloaded',
+              UpdateStatusIcons.downloaded,
+            ),
+            (UpdatePreviewState.error, 'Error', UpdateStatusIcons.error),
+          ])
+            action(
+              preview.$2,
+              preview.$3,
+              () => ref.read(updateProvider.notifier).previewState(preview.$1),
+            ),
+        ]),
+      ],
+      _ => [
+        section('Display', [
+          settingToggle(
+            'Device ID',
+            Icons.fingerprint,
+            SettingsKeys.showSyncDeviceId,
+            showSyncDeviceId,
+          ),
+          settingToggle(
+            'Sync status',
+            Icons.info_outline,
+            SettingsKeys.showSyncStatus,
+            showSyncStatus,
+          ),
+          settingToggle(
+            'SKM-ID',
+            Icons.tag,
+            SettingsKeys.showGameDetailsSkmId,
+            showId,
+          ),
+          settingToggle(
+            'Seasonal patterns',
+            Icons.celebration_outlined,
+            SettingsKeys.showSeasonalPatterns,
+            showSeasonal,
+          ),
+        ]),
+        section('Library · ${selectedGames.length} selected', [
+          action(
+            'Clear Steam data',
+            Icons.delete_outline,
+            selectedGames.isEmpty || batchFetchActive
+                ? null
+                : _clearSelectedSteamData,
+          ),
+        ]),
+        if (!kIsWeb && defaultTargetPlatform == TargetPlatform.windows)
+          section('Windows firewall', [
+            action(
+              'Allowed apps',
+              Icons.shield_outlined,
+              () => _firewallAction(
+                (sync) => sync.openWindowsFirewallAllowedApps(),
+                'Could not open Windows Firewall Allowed Apps.',
+              ),
+            ),
+            action(
+              'Advanced rules',
+              Icons.admin_panel_settings_outlined,
+              () => _firewallAction(
+                (sync) => sync.openWindowsFirewallAdvancedSettings(),
+                'Could not open Windows Firewall Advanced Settings.',
+              ),
+            ),
+          ]),
+        if (!kIsWeb && defaultTargetPlatform == TargetPlatform.linux)
+          section('Linux firewall', [
+            action(
+              'Grant access',
+              Icons.shield_outlined,
+              () => _firewallAction(
+                (sync) => sync.grantFirewallAccess(),
+                'Could not add firewall rules.',
+                command:
+                    'sudo ufw allow ${SyncPorts.discovery}/udp && sudo ufw allow ${SyncPorts.transfer}/tcp',
+                success:
+                    'Firewall rules added for UniKM (ufw/firewalld/iptables).',
+              ),
+            ),
+            action(
+              'Clear access',
+              Icons.shield_outlined,
+              () => _firewallAction(
+                (sync) => sync.clearLinuxFirewallAccess(),
+                'Could not remove firewall rules.',
+                command:
+                    'sudo ufw delete allow ${SyncPorts.discovery}/udp && sudo ufw delete allow ${SyncPorts.transfer}/tcp',
+                success: 'Firewall rules removed for UniKM.',
+              ),
+            ),
+          ]),
+        section('Dialogs', [
+          Tooltip(
+            message: 'Shortcut: Ctrl+Alt+G',
+            child: action('Open dialog gallery', Icons.grid_view_rounded, () {
+              final navigatorContext = context;
+              widget.onClose();
+              showDialogGallery(navigatorContext);
+            }),
+          ),
+        ]),
+      ],
+    };
+    Widget tabPage(int tab, List<Widget> children) => SingleChildScrollView(
+      key: ValueKey('dev-tools-tab-$tab'),
+      padding: const EdgeInsets.fromLTRB(10, 8, 10, 10),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: 10,
+        children: children,
+      ),
+    );
+
+    return Positioned.fill(
+      child: RepaintBoundary(
+        // Moving only re-positions the panel; its content stays cached.
+        child: CustomSingleChildLayout(
+          delegate: _PanelLayout(_position),
+          child: RepaintBoundary(
+            child: Material(
+              key: const ValueKey('dev-tools-panel'),
+              // The app's main background, like the pages behind it.
+              color: theme.background,
+              elevation: 12,
+              shadowColor: Colors.black.withValues(alpha: 0.35),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(theme.cornerRadius),
+                side: BorderSide(color: theme.border),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: DefaultTextStyle(
+                style: Theme.of(context).textTheme.bodyMedium!
+                    .copyWith(color: theme.textPrimary),
                 child: Column(
+                  mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    //  UPDATES
-                    _SectionHeader(
-                      label: 'Updates',
-                      icon: Icons.system_update,
-                      theme: theme,
-                    ),
-                    const SizedBox(height: 6),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: _DevButton(
-                            label: 'Check',
-                            icon: Icons.refresh,
-                            theme: theme,
-                            onPressed: () {
-                              ref
-                                  .read(updateProvider.notifier)
-                                  .checkForUpdates();
-                              NotificationManager.instance.info(
-                                'Checking for updates',
-                              );
-                            },
-                          ),
-                        ),
-                        const SizedBox(width: 6),
-                        Expanded(
-                          child: _DevButton(
-                            label: 'Clear State',
-                            icon: Icons.clear_all,
-                            theme: theme,
-                            onPressed: () =>
-                                ref.read(updateProvider.notifier).clearUpdate(),
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 6),
-                    Wrap(
-                      spacing: 6,
-                      runSpacing: 6,
-                      children: [
-                        _CompactDevButton(
-                          label: 'Idle',
-                          theme: theme,
-                          onPressed: () => ref
-                              .read(updateProvider.notifier)
-                              .previewState(UpdatePreviewState.idle),
-                        ),
-                        _CompactDevButton(
-                          label: 'Checking',
-                          theme: theme,
-                          onPressed: () => ref
-                              .read(updateProvider.notifier)
-                              .previewState(UpdatePreviewState.checking),
-                        ),
-                        _CompactDevButton(
-                          label: 'Up To Date',
-                          theme: theme,
-                          onPressed: () => ref
-                              .read(updateProvider.notifier)
-                              .previewState(UpdatePreviewState.upToDate),
-                        ),
-                        _CompactDevButton(
-                          label: 'Available',
-                          theme: theme,
-                          onPressed: () => ref
-                              .read(updateProvider.notifier)
-                              .previewState(UpdatePreviewState.updateAvailable),
-                        ),
-                        _CompactDevButton(
-                          label: 'Downloading',
-                          theme: theme,
-                          onPressed: () => ref
-                              .read(updateProvider.notifier)
-                              .previewState(UpdatePreviewState.downloading),
-                        ),
-                        _CompactDevButton(
-                          label: 'Downloaded',
-                          theme: theme,
-                          onPressed: () => ref
-                              .read(updateProvider.notifier)
-                              .previewState(UpdatePreviewState.downloaded),
-                        ),
-                        _CompactDevButton(
-                          label: 'Error',
-                          theme: theme,
-                          onPressed: () => ref
-                              .read(updateProvider.notifier)
-                              .previewState(UpdatePreviewState.error),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 12),
-
-                    //  NOTIFICATIONS
-                    _SectionHeader(
-                      label: 'Notifications',
-                      icon: Icons.notifications_outlined,
-                      theme: theme,
-                    ),
-                    const SizedBox(height: 6),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: _DevButton(
-                            label: 'In-App Notification',
-                            icon: Icons.message_outlined,
-                            theme: theme,
-                            onPressed: () => NotificationManager.instance.info(
-                              'Test in-app notification from Dev Tools.',
-                              title: 'Dev Test',
+                    // One tinted header: the title bar to drag by, and the
+                    // tabs under it.
+                    ColoredBox(
+                      color: theme.accent.withValues(alpha: 0.12),
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(8, 0, 4, 8),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            _dragHandle(theme),
+                            AppTabBar(
+                              selectedIndex: _tab,
+                              onChanged: (index) =>
+                                  setState(() => _tab = index),
+                              tabs: const [
+                                AppTab('Notifications'),
+                                AppTab('Updates'),
+                                AppTab('Tools'),
+                              ],
                             ),
-                          ),
+                          ],
                         ),
-                        const SizedBox(width: 6),
-                        Expanded(
-                          child: _DevButton(
-                            label: 'OS Notify',
-                            icon: Icons.desktop_windows_outlined,
-                            theme: theme,
-                            onPressed: () => DeadlineNotificationService
-                                .instance
-                                .sendTestOsNotification(),
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 6),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: _DevButton(
-                            label: 'Run Deadline Check',
-                            icon: Icons.timer_outlined,
-                            theme: theme,
-                            onPressed: () => DeadlineNotificationService
-                                .instance
-                                .triggerAndRestart(ref),
-                          ),
-                        ),
-                        const SizedBox(width: 6),
-                        Expanded(
-                          child: _DevButton(
-                            label: 'Deadline Sim',
-                            icon: Icons.timelapse,
-                            theme: theme,
-                            onPressed: () async {
-                              await DeadlineNotificationService.instance
-                                  .simulateDeadlineNotifications(ref);
-                              NotificationManager.instance.info(
-                                'Deadline notifications simulated',
-                              );
-                            },
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 6),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: _DevButton(
-                            label: _hasActiveFetchPreview
-                                ? 'Advance Fetch Preview'
-                                : 'Show Fetch Preview',
-                            icon: Icons.cloud_download_outlined,
-                            theme: theme,
-                            onPressed: _showOrAdvanceFetchPreview,
-                          ),
-                        ),
-                      ],
-                    ),
-
-                    if (isWindows) ...[
-                      const SizedBox(height: 12),
-
-                      //  SYNC
-                      _SectionHeader(
-                        label: 'Firewall',
-                        icon: Icons.shield_outlined,
-                        theme: theme,
                       ),
-                      const SizedBox(height: 6),
-                      Row(
+                    ),
+                    // An IndexedStack is as tall as its tallest child; with
+                    // no index it shows none, so the other tabs only keep
+                    // the panel at the tallest tab's height.
+                    Flexible(
+                      child: Stack(
                         children: [
-                          Expanded(
-                            child: _DevButton(
-                              label: 'Allowed Apps',
-                              icon: Icons.shield_outlined,
-                              theme: theme,
-                              onPressed: _openWindowsFirewallAllowedApps,
+                          ExcludeFocus(
+                            child: IndexedStack(
+                              index: null,
+                              children: [
+                                for (var tab = 0; tab < _tabCount; tab++)
+                                  if (tab != _tab)
+                                    tabPage(tab, contentFor(tab)),
+                              ],
                             ),
                           ),
-                          const SizedBox(width: 6),
-                          Expanded(
-                            child: _DevButton(
-                              label: 'Advanced Rules',
-                              icon: Icons.admin_panel_settings_outlined,
-                              theme: theme,
-                              onPressed: _openWindowsFirewallAdvancedRules,
-                            ),
+                          AppTabTransition(
+                            index: _tab,
+                            child: tabPage(_tab, contentFor(_tab)),
                           ),
                         ],
                       ),
-                    ],
-
-                    const SizedBox(height: 12),
-
-                    //  LIBRARY
-                    _SectionHeader(
-                      label: 'Library',
-                      icon: Icons.video_library_outlined,
-                      theme: theme,
-                    ),
-                    const SizedBox(height: 6),
-                    _DevButton(
-                      label: selectedGames.isEmpty
-                          ? 'Clear Selected Steam Data'
-                          : 'Clear Steam Data (${selectedGames.length})',
-                      icon: Icons.delete_outline,
-                      theme: theme,
-                      onPressed: selectedGames.isEmpty || batchFetchActive
-                          ? null
-                          : _clearSelectedSteamData,
-                    ),
-
-                    const SizedBox(height: 12),
-
-                    //  DISPLAY
-                    _SectionHeader(
-                      label: 'Display',
-                      icon: Icons.display_settings_outlined,
-                      theme: theme,
-                    ),
-                    const SizedBox(height: 6),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: _DevButton(
-                            label: showFpsCounter
-                                ? 'Hide FPS'
-                                : 'Show FPS',
-                            icon: showFpsCounter
-                                ? Icons.speed
-                                : Icons.speed_outlined,
-                            theme: theme,
-                            onPressed: () {
-                              ref
-                                  .read(settingsProvider.notifier)
-                                  .setSetting(
-                                    SettingsKeys.showFpsCounter,
-                                    !showFpsCounter,
-                                  );
-                            },
-                          ),
-                        ),
-                        const SizedBox(width: 6),
-                        Expanded(
-                          child: _DevButton(
-                            label: showGameDetailsSkmId
-                                ? 'Hide SKM-ID'
-                                : 'Show SKM-ID',
-                            icon: showGameDetailsSkmId
-                                ? Icons.visibility_off_outlined
-                                : Icons.visibility_outlined,
-                            theme: theme,
-                            onPressed: () {
-                              ref
-                                  .read(settingsProvider.notifier)
-                                  .setSetting(
-                                    SettingsKeys.showGameDetailsSkmId,
-                                    !showGameDetailsSkmId,
-                                  );
-                            },
-                          ),
-                        ),
-                      ],
                     ),
                   ],
                 ),
               ),
-            ],
+            ),
           ),
         ),
       ),
     );
   }
-}
 
-// =============================================================================
-// Helper widgets
-// =============================================================================
-
-class _SectionHeader extends StatelessWidget {
-  const _SectionHeader({
-    required this.label,
-    required this.icon,
-    required this.theme,
-  });
-
-  final String label;
-  final IconData icon;
-  final dynamic theme;
-
-  @override
-  Widget build(BuildContext context) {
-    return Row(
-      children: [
-        Icon(icon, size: 13, color: theme.textSecondary),
-        const SizedBox(width: 5),
-        Text(
-          label.toUpperCase(),
-          style: TextStyle(
-            color: theme.textSecondary,
-            fontSize: 12,
-            fontWeight: FontWeight.w600,
-            letterSpacing: 0.8,
-          ),
+  /// The title row, which drags the panel by the point it was grabbed at.
+  Widget _dragHandle(AppThemeData theme) => MouseRegion(
+    cursor: SystemMouseCursors.move,
+    child: GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      dragStartBehavior: DragStartBehavior.down,
+      onPanStart: (details) =>
+          _grab = details.localPosition + const Offset(8, 0),
+      onPanUpdate: (details) {
+        final grab = _grab;
+        if (grab == null) return;
+        // Absolute pointer tracking keeps events between frames; the layout
+        // keeps the panel on screen.
+        final overlay = context.findRenderObject()! as RenderBox;
+        _position.value = overlay.globalToLocal(details.globalPosition) - grab;
+      },
+      onPanEnd: (_) => _grab = null,
+      onPanCancel: () => _grab = null,
+      child: SizedBox(
+        height: 36,
+        child: Row(
+          spacing: 5,
+          children: [
+            Icon(Icons.tune, color: theme.accent),
+            Expanded(
+              child: Text(
+                'Dev Tools',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontWeight: FontWeight.w600),
+              ),
+            ),
+            // Always measured while Dev Tools is open.
+            AppFpsCounter(),
+            IconButton(
+              tooltip: 'Close Dev Tools',
+              onPressed: widget.onClose,
+              icon: Icon(Icons.close, color: theme.textSecondary),
+              style: IconButton.styleFrom(
+                minimumSize: const Size.square(28),
+                padding: EdgeInsets.zero,
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
+            ),
+          ],
         ),
-        const SizedBox(width: 6),
-        Expanded(child: Divider(height: 1, color: theme.border)),
-      ],
-    );
-  }
-}
-
-class _DevButton extends StatelessWidget {
-  const _DevButton({
-    required this.label,
-    required this.icon,
-    required this.theme,
-    required this.onPressed,
-  });
-
-  final String label;
-  final IconData icon;
-  final dynamic theme;
-  final VoidCallback? onPressed;
-
-  @override
-  Widget build(BuildContext context) {
-    return OutlinedButton.icon(
-      onPressed: onPressed,
-      icon: Icon(icon),
-      label: Text(label, style: const TextStyle(fontSize: 12)),
-    );
-  }
-}
-
-class _CompactDevButton extends StatelessWidget {
-  const _CompactDevButton({
-    required this.label,
-    required this.theme,
-    required this.onPressed,
-  });
-
-  final String label;
-  final dynamic theme;
-  final VoidCallback? onPressed;
-
-  @override
-  Widget build(BuildContext context) {
-    final effectiveColor = theme.accent as Color;
-    return OutlinedButton(
-      onPressed: onPressed,
-      style: OutlinedButton.styleFrom(
-        side: BorderSide(color: effectiveColor.withValues(alpha: 0.35)),
-        foregroundColor: effectiveColor,
-        backgroundColor: effectiveColor.withValues(alpha: 0.05),
-        textStyle: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
       ),
-      child: Text(label),
-    );
-  }
+    ),
+  );
 }
 
-// simple close button with hover effect
-class _CloseButton extends StatefulWidget {
-  const _CloseButton({required this.onPressed, required this.theme});
+/// Places the panel at its dragged position, kept 12 px inside the window
+/// at whatever height its tab gives it.
+class _PanelLayout(final ValueListenable<Offset> position)
+    extends SingleChildLayoutDelegate {
+  this : super(relayout: position);
 
-  final VoidCallback onPressed;
-  final dynamic theme;
-
+  static const _margin = 12.0;
   @override
-  State<_CloseButton> createState() => _CloseButtonState();
-}
-
-class _CloseButtonState extends State<_CloseButton> {
-  bool _hovering = false;
-
-  void _onHover(bool hovering) {
-    if (_hovering != hovering) {
-      setState(() {
-        _hovering = hovering;
-      });
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final bgColor = _hovering
-        ? (widget.theme.accent as Color).withValues(alpha: 0.15)
-        : Colors.transparent;
-    return MouseRegion(
-      onEnter: (_) => _onHover(true),
-      onExit: (_) => _onHover(false),
-      child: GestureDetector(
-        onTap: widget.onPressed,
-        child: Container(
-          padding: const EdgeInsets.all(2),
-          decoration: BoxDecoration(
-            color: bgColor,
-            borderRadius: BorderRadius.circular(12),
-          ),
-          child: Icon(Icons.close, size: 20, color: widget.theme.textPrimary),
-        ),
+  BoxConstraints getConstraintsForChild(BoxConstraints constraints) {
+    final width = math.min(360.0, constraints.maxWidth - _margin * 2);
+    return BoxConstraints(
+      minWidth: math.max(0, width),
+      maxWidth: math.max(0, width),
+      maxHeight: math.max(
+        0,
+        math.min(440.0, constraints.maxHeight - _margin * 2),
       ),
     );
   }
+
+  @override
+  Offset getPositionForChild(Size size, Size childSize) => Offset(
+    position.value.dx.clamp(
+      _margin,
+      math.max(_margin, size.width - childSize.width - _margin),
+    ),
+    position.value.dy.clamp(
+      _margin,
+      math.max(_margin, size.height - childSize.height - _margin),
+    ),
+  );
+
+  @override
+  bool shouldRelayout(_PanelLayout oldDelegate) =>
+      position != oldDelegate.position;
 }

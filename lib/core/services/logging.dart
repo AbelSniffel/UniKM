@@ -18,29 +18,20 @@ class AppLog {
   }
 
   /// Informational messages (emitted in all builds).
-  static void i(String message, {String? name}) {
-    developer.log(message, name: name ?? _defaultName, level: 800);
-  }
+  static void i(String message, {String? name}) =>
+      developer.log(message, name: name ?? _defaultName, level: 800);
 
   /// Warning-level messages (emitted in all builds).
-  static void w(String message, {Object? error, StackTrace? stackTrace, String? name}) {
-    developer.log(
-      message,
-      name: name ?? _defaultName,
-      level: 900,
-      error: error,
-      stackTrace: stackTrace,
-    );
-  }
-
-  /// Error-level messages (emitted in all builds).
-  static void e(String message, {Object? error, StackTrace? stackTrace, String? name}) {
-    developer.log(
-      message,
-      name: name ?? _defaultName,
-      level: 1000,
-      error: error,
-      stackTrace: stackTrace,
-    );
-  }
+  static void w(
+    String message, {
+    Object? error,
+    StackTrace? stackTrace,
+    String? name,
+  }) => developer.log(
+    message,
+    name: name ?? _defaultName,
+    level: 900,
+    error: error,
+    stackTrace: stackTrace,
+  );
 }

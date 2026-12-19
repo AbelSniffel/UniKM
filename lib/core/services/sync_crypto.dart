@@ -20,11 +20,8 @@ import 'package:cryptography/cryptography.dart';
 /// Peer identity verification strategy:
 /// static public-key fingerprints are pinned during pairing and must be
 /// verified by the caller during handshake before deriving/accepting a session.
-class SyncCrypto {
-  SyncCrypto._();
-
+class SyncCrypto._() {
   static final _x25519 = X25519();
-  static final _aesgcm = AesGcm.with256bits();
   static final _hkdf = Hkdf(hmac: Hmac.sha256(), outputLength: 32);
 
   static const _hkdfInfo = 'unikm_sync_v2';
@@ -115,54 +112,5 @@ class SyncCrypto {
       nonce: salt,
       info: utf8.encode(_hkdfInfo),
     );
-  }
-
-  // ── Encrypt / Decrypt ────────────────────────────────────────────────────
-
-  /// Encrypts [plaintext] with AES-256-GCM.
-  ///
-  /// Returns a compact JSON envelope for transmission as a single
-  /// newline-terminated line:
-  ///   `{"n":"<nonce_b64>","c":"<ciphertext+mac_b64>"}`
-  ///
-  /// The 16-byte GCM authentication tag is appended to the ciphertext before
-  /// base64 encoding so the entire authenticated blob is a single field.
-  static Future<String> encrypt(String plaintext, SecretKey key) async {
-    final nonce = _aesgcm.newNonce();
-    final box = await _aesgcm.encrypt(
-      utf8.encode(plaintext),
-      secretKey: key,
-      nonce: nonce,
-    );
-    final combined = Uint8List.fromList([...box.cipherText, ...box.mac.bytes]);
-    return jsonEncode({'n': base64.encode(nonce), 'c': base64.encode(combined)});
-  }
-
-  /// Decrypts an envelope produced by [encrypt].
-  ///
-  /// Throws [ArgumentError] if the envelope is malformed.
-  /// Throws [SecretBoxAuthenticationError] (from the `cryptography` package)
-  /// if the GCM authentication tag does not match — indicating tampered data
-  /// or an incorrect session key.
-  static Future<String> decrypt(String envelope, SecretKey key) async {
-    final Map<String, dynamic> map;
-    try {
-      map = jsonDecode(envelope) as Map<String, dynamic>;
-    } catch (_) {
-      throw ArgumentError('Encrypted envelope is not valid JSON.');
-    }
-    final nonce = base64.decode(map['n'] as String);
-    final combined = base64.decode(map['c'] as String);
-    const macLen = 16;
-    if (combined.length < macLen) {
-      throw ArgumentError('Encrypted envelope is too short.');
-    }
-    final cipherText = combined.sublist(0, combined.length - macLen);
-    final mac = Mac(combined.sublist(combined.length - macLen));
-    final clearBytes = await _aesgcm.decrypt(
-      SecretBox(cipherText, nonce: nonce, mac: mac),
-      secretKey: key,
-    );
-    return utf8.decode(clearBytes);
   }
 }
