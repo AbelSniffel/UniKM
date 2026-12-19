@@ -551,6 +551,9 @@ class GamesNotifier extends Notifier<GamesState> {
   void setShowDlcOnly(bool value) =>
       _setFilter(state.filter.copyWith(showDlcOnly: value));
 
+  void setShowVrOnly(bool value) =>
+      _setFilter(state.filter.copyWith(showVrOnly: value));
+
   void setShowUsedOnly(bool value) =>
       _setFilter(state.filter.copyWith(showUsedOnly: value));
 
@@ -649,6 +652,7 @@ class _ActiveFilters extends Notifier<LibraryFilter> {
     f.tagFilters,
     f.showDeadlineOnly,
     f.showDlcOnly,
+    f.showVrOnly,
     f.showUsedOnly,
     f.showNoPicturesOnly,
     f.showNoTagsOnly,

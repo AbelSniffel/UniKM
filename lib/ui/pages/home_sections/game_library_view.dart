@@ -143,6 +143,7 @@ class _GameLibraryViewState extends ConsumerState<GameLibraryView>
               s.filter.tagFilters.isNotEmpty ||
               s.filter.showDeadlineOnly ||
               s.filter.showDlcOnly ||
+              s.filter.showVrOnly ||
               s.filter.showUsedOnly ||
               s.filter.showNoPicturesOnly ||
               s.filter.showNoTagsOnly,

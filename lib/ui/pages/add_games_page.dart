@@ -477,6 +477,11 @@ class _SingleEntryTabState extends ConsumerState<_SingleEntryTab> {
                 cover: CoverImageCard(
                   key: _coverCardKey,
                   isDlc: _isDlc,
+                  isVrOnly: [
+                    for (final tag in ref.watch(customTagsProvider))
+                      if (_selectedTagIds.contains(tag.id)) tag,
+                    if (steam) ..._fetchedSteamTags,
+                  ].any((tag) => Game.isVrOnlyTag(tag.name)),
                   isUsed: _isUsed,
                   hasDeadline: _hasDeadline,
                   deadlineDate: _deadlineDate,

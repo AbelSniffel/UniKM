@@ -10,5 +10,9 @@ class SessionValue<T>(final T initialValue) extends Notifier<T> {
 
   void set(T value) => state = value;
 
+  /// False once the provider is disposed, as when its container closes,
+  /// after which [set] throws.
+  bool get mounted => ref.mounted;
+
   void reset() => state = initialValue;
 }

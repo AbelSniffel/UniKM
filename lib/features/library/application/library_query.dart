@@ -9,6 +9,7 @@ class const LibraryFilter({
   final List<int> tagFilters = const [],
   final bool showDeadlineOnly = false,
   final bool showDlcOnly = false,
+  final bool showVrOnly = false,
   final bool showUsedOnly = false,
   final bool showNoPicturesOnly = false,
   final bool showNoTagsOnly = false,
@@ -21,6 +22,7 @@ class const LibraryFilter({
     List<int>? tagFilters,
     bool? showDeadlineOnly,
     bool? showDlcOnly,
+    bool? showVrOnly,
     bool? showUsedOnly,
     bool? showNoPicturesOnly,
     bool? showNoTagsOnly,
@@ -32,6 +34,7 @@ class const LibraryFilter({
     tagFilters: tagFilters ?? this.tagFilters,
     showDeadlineOnly: showDeadlineOnly ?? this.showDeadlineOnly,
     showDlcOnly: showDlcOnly ?? this.showDlcOnly,
+    showVrOnly: showVrOnly ?? this.showVrOnly,
     showUsedOnly: showUsedOnly ?? this.showUsedOnly,
     showNoPicturesOnly: showNoPicturesOnly ?? this.showNoPicturesOnly,
     showNoTagsOnly: showNoTagsOnly ?? this.showNoTagsOnly,
@@ -131,6 +134,7 @@ class LibraryQueryIndex(List<Game> games, {LibraryQueryIndex? previous}) {
         tagFilters.isEmpty &&
         !filter.showDeadlineOnly &&
         !filter.showDlcOnly &&
+        !filter.showVrOnly &&
         !filter.showUsedOnly &&
         !filter.showNoPicturesOnly &&
         !filter.showNoTagsOnly) {
@@ -154,6 +158,7 @@ class LibraryQueryIndex(List<Game> games, {LibraryQueryIndex? previous}) {
         }
         return (!filter.showDeadlineOnly || game.hasDeadline) &&
             (!filter.showDlcOnly || game.isDlc) &&
+            (!filter.showVrOnly || game.isVrOnly) &&
             (!filter.showUsedOnly || game.isUsed) &&
             (!filter.showNoPicturesOnly || !game.hasCoverImage) &&
             (!filter.showNoTagsOnly || game.tags.isEmpty);

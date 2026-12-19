@@ -74,6 +74,14 @@ class Game({
   /// Check if game has a cover image
   bool get hasCoverImage => coverImage.isNotEmpty;
 
+  /// Whether a "VR Only" tag, as Steam gives it, marks the game as playable
+  /// only in VR.
+  bool get isVrOnly => tags.any((tag) => isVrOnlyTag(tag.name));
+
+  /// Whether the tag [name] is "VR Only", in any case.
+  static bool isVrOnlyTag(String name) =>
+      name.trim().toLowerCase() == 'vr only';
+
   /// Get review rating for a given score (static helper for external use)
   static String reviewRatingFor(int score) {
     if (score >= 95) return 'Overwhelmingly Positive';

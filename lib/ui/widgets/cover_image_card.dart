@@ -28,6 +28,9 @@ class const CoverImageCard({
   required final TextEditingController controller,
   required final VoidCallback onChanged,
   final bool isDlc = false,
+
+  /// Shows the VR chip, under the DLC chip when both show.
+  final bool isVrOnly = false,
   final bool isUsed = false,
   final bool hasDeadline = false,
   final DateTime? deadlineDate,
@@ -270,12 +273,13 @@ class _CoverImageCardState extends State<CoverImageCard> {
           bottom: 8,
           child: GameCardBadges.deadlineBadge(theme, widget.deadlineDate),
         ),
-      if (widget.isDlc)
-        Positioned(
-          right: 5,
-          top: 5,
-          child: IgnorePointer(child: GameCardBadges.dlcChip(theme)),
-        ),
+      if (GameCardBadges.coverChips(
+            theme,
+            isDlc: widget.isDlc,
+            isVrOnly: widget.isVrOnly,
+          )
+          case final chips?)
+        Positioned(right: 5, top: 5, child: IgnorePointer(child: chips)),
     ],
   );
 

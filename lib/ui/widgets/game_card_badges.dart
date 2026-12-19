@@ -170,6 +170,43 @@ abstract final class GameCardBadges {
     ),
   );
 
+  /// The VR chip, as tall as the DLC chip and as wide as the platform chip.
+  static Widget vrChip(AppThemeData theme) => Container(
+    key: const ValueKey('vr-chip'),
+    height: 26,
+    constraints: const BoxConstraints(minWidth: kPlatformBadgeHeight),
+    alignment: Alignment.center,
+    decoration: BoxDecoration(
+      color: theme.accent.withValues(alpha: 0.95),
+      borderRadius: chipBorderRadius(theme, 20.0),
+    ),
+    child: Text(
+      'VR',
+      style: TextStyle(
+        color: theme.primaryButtonText,
+        fontSize: 11,
+        fontWeight: FontWeight.w700,
+        letterSpacing: 0.5,
+        decoration: TextDecoration.none,
+      ),
+    ),
+  );
+
+  /// The DLC and VR chips down the top right of a cover, 4 apart and
+  /// centred on each other, as on library cards; null when neither shows.
+  static Widget? coverChips(
+    AppThemeData theme, {
+    required bool isDlc,
+    required bool isVrOnly,
+  }) {
+    if (!isDlc && !isVrOnly) return null;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      spacing: 4,
+      children: [if (isDlc) dlcChip(theme), if (isVrOnly) vrChip(theme)],
+    );
+  }
+
   static IconData _ratingIconFor(int score, int reviewCount) {
     if (reviewCount == 0) return Icons.help_outline_rounded;
     if (score >= 95) return Icons.auto_awesome_rounded;

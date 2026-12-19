@@ -103,10 +103,11 @@ abstract final class CoverImages {
   ///
   /// Other databases sharing the folder may still point at the old paths, so
   /// a missing old file is looked up in [root] by title or file name, and
-  /// files no game here uses move to [root] unchanged.
+  /// files no game here uses move to [root] unchanged. A cover found nowhere
+  /// is gone, so its path is cleared rather than looked for on every open.
   ///
   /// [onProgress] gets (covers done, covers total), first with 0 done, only
-  /// when there is something to move.
+  /// when there is a file to move.
   static Future<void> migrateLegacyFolders(
     AppDatabase db, {
     Directory? root,
@@ -135,7 +136,10 @@ abstract final class CoverImages {
     for (final (:old, row: _) in pending) {
       uses.update(old.path, (n) => n + 1, ifAbsent: () => 1);
     }
-    if (pending.isNotEmpty ||
+    final exists = {
+      for (final path in uses.keys) path: await File(path).exists(),
+    };
+    if (exists.containsValue(true) ||
         legacy.any((path) => Directory(path).existsSync())) {
       onProgress?.call(0, pending.length);
     }
@@ -148,7 +152,7 @@ abstract final class CoverImages {
       final title = row.read(games.title)!;
       final ext = p.extension(old.path);
       File? target;
-      if (await old.exists()) {
+      if (exists[old.path]!) {
         target = uses[old.path] == 1
             ? await _renameInto(dir, title, ext, old)
             : null;
@@ -165,7 +169,8 @@ abstract final class CoverImages {
           }
         }
       }
-      if (target != null) updates[row.read(games.id)!] = target.path;
+      // Not found anywhere: the game shows no cover, as it already did.
+      updates[row.read(games.id)!] = target?.path ?? '';
     }
 
     if (updates.isNotEmpty) {

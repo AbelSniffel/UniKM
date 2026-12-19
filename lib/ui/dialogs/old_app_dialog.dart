@@ -30,7 +30,9 @@ Future<void> showOldAppDialogIfInstalled(
     if (!await OldAndroidApp.isInstalled() || !context.mounted) return;
     await showOldAppDialog(context, closeWhenUninstalled: true);
   } finally {
-    showing.set(false);
+    // The providers may be gone by now, as when the app closes during the
+    // check.
+    if (showing.mounted) showing.set(false);
   }
 }
 

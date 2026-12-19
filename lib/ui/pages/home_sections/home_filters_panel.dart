@@ -58,6 +58,11 @@ final List<HomeFilterOption> homeFilterOptions = [
     set: (n, v) => n.setShowDlcOnly(v),
   ),
   (
+    label: 'VR Only',
+    isOn: (s) => s.showVrOnly,
+    set: (n, v) => n.setShowVrOnly(v),
+  ),
+  (
     label: 'Used',
     isOn: (s) => s.showUsedOnly,
     set: (n, v) => n.setShowUsedOnly(v),

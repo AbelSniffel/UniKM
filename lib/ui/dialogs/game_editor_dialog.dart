@@ -574,6 +574,10 @@ class _GameEditorDialogState extends ConsumerState<GameEditorDialog> {
       heading: 'Game Editor',
       cover: CoverImageCard(
         isDlc: _isDlc,
+        isVrOnly: tags.any(
+          (tag) =>
+              _selectedTagIds.contains(tag.id) && Game.isVrOnlyTag(tag.name),
+        ),
         isUsed: _isUsed,
         hasDeadline: _hasDeadline,
         deadlineDate: _deadlineDate,

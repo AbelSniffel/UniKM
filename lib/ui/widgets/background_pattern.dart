@@ -216,12 +216,12 @@ class _RenderPanelPatternSurface(
     }
   }
 
-  /// The window height Christmas's scene is sized for. While the window is
-  /// dragged to new heights, frame after frame, the scene keeps the size it
-  /// had, standing on the moving bottom edge, and is drawn at its new size
-  /// once the drag rests for [_sceneSettle]: redrawing the scene at every
-  /// step of a drag made each frame several times slower on a weak GPU. A
-  /// single change, like maximizing, resizes it at once.
+  /// The window height Christmas's and Halloween's scenes are sized for.
+  /// While the window is dragged to new heights, frame after frame, the
+  /// scene keeps the size it had, standing on the moving bottom edge, and is
+  /// drawn at its new size once the drag rests for [_sceneSettle]: redrawing
+  /// the scene at every step of a drag made each frame several times slower
+  /// on a weak GPU. A single change, like maximizing, resizes it at once.
   static double? _sceneHeight;
   static DateTime? _heightChangedAt;
   static Timer? _sceneTimer;
@@ -449,20 +449,20 @@ class _RenderPanelPatternSurface(
     final pattern = _pattern;
     final recorder = ui.PictureRecorder();
     // Hold the new tiles before letting go of the old, to keep shared ones.
+    final sceneHeight = switch (pattern.style) {
+      NavPanelOverlayStyle.christmas ||
+      NavPanelOverlayStyle.halloween => _sceneHeightFor(window.height),
+      _ => null,
+    };
     final tiles = _PatternTiles.paint(
       Canvas(recorder),
       pattern,
-      _pattern._layers(
-        window,
-        sceneHeight: pattern.style == NavPanelOverlayStyle.christmas
-            ? _sceneHeightFor(window.height)
-            : null,
-      ),
+      _pattern._layers(window, sceneHeight: sceneHeight),
       recorded,
       _pixelRatio,
     );
     final animated = <_Animated>[];
-    for (final motion in _pattern._motions(window)) {
+    for (final motion in _pattern._motions(window, sceneHeight: sceneHeight)) {
       final span = motion.span;
       final reach = Rect.fromLTRB(
         recorded.left - math.max(0.0, span.dx),
@@ -773,11 +773,15 @@ class const BackgroundPatternPainter({
   /// tiles: Christmas's and Halloween's scenes on the bottom edge, with
   /// Halloween's webs in the top corners; other styles' one layer, fixed to
   /// the window's origin.
-  /// Christmas's scene is sized for a window [sceneHeight] tall, while a
-  /// drag settles; the window's own height by default.
+  /// Christmas's and Halloween's scenes are sized for a window
+  /// [sceneHeight] tall, while a drag settles; the window's own height by
+  /// default.
   List<_Layer> _layers(Size window, {double? sceneHeight}) => switch (style) {
     NavPanelOverlayStyle.christmas => _ground(window, sceneHeight),
-    NavPanelOverlayStyle.halloween => [..._graveyard(window), ..._webs(window)],
+    NavPanelOverlayStyle.halloween => [
+      ..._graveyard(window, sceneHeight),
+      ..._webs(window),
+    ],
     _ => [
       (
         id: #field,
@@ -809,9 +813,10 @@ class const BackgroundPatternPainter({
   }
 
   /// The scale of Christmas's ground and Halloween's graveyard in a
-  /// [window]: Christmas's big tree is 10% taller.
-  static double _sceneSize(Size window) =>
-      math.min(window.height * 0.55, 420.0) / 1.95;
+  /// [window], or in one [sceneHeight] tall while a drag settles:
+  /// Christmas's big tree is 10% taller.
+  static double _sceneSize(Size window, [double? sceneHeight]) =>
+      math.min((sceneHeight ?? window.height) * 0.55, 420.0) / 1.95;
 
   /// The largest [_sceneSize], in windows at least about 764 px tall.
   static const _largestScene = 420.0 / 1.95;
@@ -826,9 +831,7 @@ class const BackgroundPatternPainter({
   /// enough, so a resize moves its tiles rather than redrawing them; only
   /// the top row, whose stars stay clear of the lights, follows its height.
   List<_Layer> _ground(Size window, [double? sceneHeight]) {
-    final size = _sceneSize(
-      sceneHeight == null ? window : Size(window.width, sceneHeight),
-    );
+    final size = _sceneSize(window, sceneHeight);
     // Up to the topper's glow; stars stay clear of the lights.
     return _scene(
       window,
@@ -916,7 +919,8 @@ class const BackgroundPatternPainter({
   /// bats drifting sideways, its jack-o'-lanterns flickering, its ghosts
   /// floating up and down and its spider bobbing on its thread; none for
   /// other styles.
-  List<_Motion> _motions(Size window) => switch (style) {
+  /// Halloween's are placed for a scene [sceneHeight] tall, as [_layers].
+  List<_Motion> _motions(Size window, {double? sceneHeight}) => switch (style) {
     NavPanelOverlayStyle.christmas => [
       for (final (index, flurry) in _flurries.indexed)
         (
@@ -944,12 +948,12 @@ class const BackgroundPatternPainter({
       ),
     ],
     NavPanelOverlayStyle.halloween => [
-      _fog(window),
-      _lanternGlow(window),
-      _ghosts(window, 0),
-      _ghosts(window, 1),
+      _fog(window, sceneHeight),
+      _lanternGlow(window, sceneHeight),
+      _ghosts(window, 0, sceneHeight),
+      _ghosts(window, 1, sceneHeight),
       for (var swarm = 0; swarm < _swarms.length; swarm++)
-        _swarm(window, swarm),
+        _swarm(window, swarm, sceneHeight),
       _spider(window),
     ],
     _ => const [],
@@ -1195,8 +1199,8 @@ class const BackgroundPatternPainter({
   /// gravestones with a big bare tree, smaller bare trees further out, an
   /// iron fence and jack-o'-lanterns in front. Like Christmas's ground, only
   /// its size follows the window.
-  List<_Layer> _graveyard(Size window) {
-    final size = _sceneSize(window);
+  List<_Layer> _graveyard(Size window, [double? sceneHeight]) {
+    final size = _sceneSize(window, sceneHeight);
     // Up to the moon's glow.
     return _scene(
       window,
@@ -1637,8 +1641,8 @@ class const BackgroundPatternPainter({
   /// Halloween's jack-o'-lanterns' carved faces and glow, in each of three
   /// [phase]s of flicker: all burning brightly in phase 0, each its own
   /// dimmer in the others.
-  _Motion _lanternGlow(Size window) {
-    final size = _sceneSize(window);
+  _Motion _lanternGlow(Size window, [double? sceneHeight]) {
+    final size = _sceneSize(window, sceneHeight);
     return (
       phases: [
         for (var phase = 0; phase < 3; phase++)
@@ -1703,8 +1707,8 @@ class const BackgroundPatternPainter({
 
   /// Halloween's fog: soft banks along the ground, each fading upwards,
   /// drifting slowly left and repeating after [_fogPeriod].
-  _Motion _fog(Size window) {
-    final size = _sceneSize(window);
+  _Motion _fog(Size window, [double? sceneHeight]) {
+    final size = _sceneSize(window, sceneHeight);
     return (
       phases: [
         (
@@ -1769,11 +1773,13 @@ class const BackgroundPatternPainter({
     (cell: 170.0, size: 26.0, cols: 9, speed: -15.0, alpha: 1.0, fill: 0.1),
   ];
 
-  _Motion _swarm(Size window, int swarm) {
+  _Motion _swarm(Size window, int swarm, [double? sceneHeight]) {
     final (:cell, :cols, :speed, size: _, alpha: _, fill: _) = _swarms[swarm];
     final period = cell * cols;
     // Down to just above the hill.
-    final rows = ((window.height - _sceneSize(window) * 0.9) / cell).floor();
+    final rows =
+        ((window.height - _sceneSize(window, sceneHeight) * 0.9) / cell)
+            .floor();
     return (
       phases: [
         (
@@ -1969,8 +1975,8 @@ class const BackgroundPatternPainter({
   }
 
   /// One [group] of Halloween's ghosts, floating up and down by [_hover].
-  _Motion _ghosts(Size window, int group) {
-    final size = _sceneSize(window);
+  _Motion _ghosts(Size window, int group, [double? sceneHeight]) {
+    final size = _sceneSize(window, sceneHeight);
     final every = _hoverEvery[group];
     return (
       phases: [

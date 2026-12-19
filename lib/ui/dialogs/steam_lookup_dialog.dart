@@ -13,6 +13,7 @@ import '../../core/services/steam_service.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/utils/steam_page.dart';
 import '../../models/game.dart';
+import '../widgets/game_card_badges.dart';
 import '../../providers/app_providers.dart';
 import '../widgets/app_progress_indicator.dart';
 import '../widgets/tag_list.dart';
@@ -591,7 +592,18 @@ class _SteamLookupDialogState extends ConsumerState<SteamLookupDialog> {
           child: AspectRatio(
             aspectRatio: _coverAspect,
             child: result != null
-                ? _LoadingCover(cover: _coverFor(result))
+                ? Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      _LoadingCover(cover: _coverFor(result)),
+                      if (result.tags.any(Game.isVrOnlyTag))
+                        Positioned(
+                          right: 5,
+                          top: 5,
+                          child: GameCardBadges.vrChip(theme),
+                        ),
+                    ],
+                  )
                 : DecoratedBox(
                     // An empty field's fill and outline, so the banner
                     // shows through.

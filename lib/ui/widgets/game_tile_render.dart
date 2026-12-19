@@ -775,12 +775,14 @@ class RenderGameTile({
   BorderRadius _radius(double extent) =>
       GameCardBadges.chipBorderRadius(_data.theme, extent);
 
-  /// A text chip [height] tall.
+  /// A text chip [height] tall. Given a [width], it is that wide with its
+  /// text centred, wider only when the text alone would not fit.
   _Chip _labelChip(
     String label,
     Color color,
     Color textColor, {
     double height = 26,
+    double width = 0,
     GameTileSlot? slot,
   }) {
     final text = _text(
@@ -793,13 +795,19 @@ class RenderGameTile({
         decoration: TextDecoration.none,
       ),
     );
+    final chipWidth = width > 0 ? math.max(width, text.width) : text.width + 12;
     return _Chip(
-      Size(text.width + 12, height),
+      Size(chipWidth, height),
       BoxDecoration(
         color: color.withValues(alpha: 0.95),
         borderRadius: _radius(20.0),
       ),
-      [(text, Offset(6, (height - text.height) / 2))],
+      [
+        (
+          text,
+          Offset((chipWidth - text.width) / 2, (height - text.height) / 2),
+        ),
+      ],
       slot: slot,
     );
   }
@@ -817,6 +825,15 @@ class RenderGameTile({
     _data.theme.accent,
     _data.theme.primaryButtonText,
     height: height,
+  );
+
+  /// The VR chip, as wide as the platform chip of its card: [width].
+  _Chip _vrChip({required double width, double height = 26}) => _labelChip(
+    'VR',
+    _data.theme.accent,
+    _data.theme.primaryButtonText,
+    height: height,
+    width: width,
   );
 
   /// A square chip around [icon], a glyph of its own size when it is not
@@ -1055,6 +1072,7 @@ class RenderGameTile({
       if (d.showNew) _newChip(height: kBadgeHeight),
       if (d.showDeadline && game.hasDeadline) _deadlineChip(iconOnly: true),
       if (game.isDlc) _dlcChip(height: kBadgeHeight),
+      if (game.isVrOnly) _vrChip(width: kBadgeHeight, height: kBadgeHeight),
     ];
     _fetchIconPainters = {
       for (final icon in _fetchIcons)
@@ -1274,7 +1292,7 @@ class RenderGameTile({
   }
 
   /// The grid card: the cover, NEW top left, deadline and title
-  /// bottom left, platform, rating and DLC top right.
+  /// bottom left, platform, rating, DLC and VR top right.
   void _layoutGrid() {
     final d = _data;
     final game = d.game;
@@ -1304,7 +1322,7 @@ class RenderGameTile({
     _chips = [...chips, ...right];
   }
 
-  /// The top right chips, platform, rating and DLC, and the width of the
+  /// The top right chips, platform, rating, DLC and VR, and the width of the
   /// column they make.
   (List<_Chip>, double) _sideChips() {
     final d = _data;
@@ -1318,6 +1336,7 @@ class RenderGameTile({
           borderRadius: d.showPlatform ? _radius(20.0) : null,
         ),
       if (d.game.isDlc) _dlcChip(),
+      if (d.game.isVrOnly) _vrChip(width: kPlatformBadgeHeight),
     ];
     return (
       chips,
@@ -1337,7 +1356,7 @@ class RenderGameTile({
 
   /// The list card: the cover on the left, NEW over it and the
   /// deadline at its bottom; right of it the title, the tag row at the
-  /// bottom, and platform, rating and DLC down the right.
+  /// bottom, and platform, rating, DLC and VR down the right.
   void _layoutList() {
     final d = _data;
     final game = d.game;
